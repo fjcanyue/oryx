@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use merman::svg::{RootBackgroundPostprocessor, SvgPipeline, SvgRenderOptions};
 use merman::{
-    Engine, MermaidConfig, OperationControl, ParseOptions, RenderError, RenderOutput,
-    RenderRequest, Renderer, SvgRequest,
+    MermaidEngine, OperationControl, ParseOptions, RenderError, RenderOutput, RenderRequest,
+    Renderer, SourcePresentationConfig, SvgRequest,
 };
 
 use crate::doc::mermaid_theme::MermaidAppearance;
@@ -53,7 +53,8 @@ impl std::fmt::Display for MermaidError {
 /// already resolve to — rides `fontFamily`, and the family-level
 /// diagram config merges in at the top level beside them. One JSON
 /// object, one owner: everything the host owes the renderer crosses
-/// here.
+/// here. The renderer wraps it in a `SourcePresentationConfig`, the
+/// type its full source engine takes since 0.10.
 fn site_config(presentation: &MermaidPresentation) -> serde_json::Value {
     let mut variables = presentation.theme_variables.to_json();
     variables.insert(
@@ -98,7 +99,7 @@ pub struct MermaidRender {
 
 /// The renderer identity: bump it when the pinned Merman version or
 /// its output behavior changes and every old entry misses.
-pub const RENDERER_VERSION: &str = "oryx-merman-0.8-v1";
+pub const RENDERER_VERSION: &str = "oryx-merman-0.11-v1";
 
 /// The theme policy identity: bump it when the palette projection or
 /// the theme-variable mapping changes, so every old entry misses. The
@@ -190,9 +191,9 @@ pub fn render(
     }
     let key = cache_key(source, presentation);
     let renderer = Renderer::new()
-        .with_engine(
-            Engine::new().with_site_config(MermaidConfig::from_value(site_config(presentation))),
-        )
+        .with_presentation_engine(MermaidEngine::new().with_site_config(
+            SourcePresentationConfig::from_value(site_config(presentation)),
+        ))
         .with_parse_options(ParseOptions::strict());
     let output = renderer
         .render(RenderRequest::svg(
@@ -554,7 +555,7 @@ mod tests {
     /// straight out of a debug dump.
     #[test]
     fn the_renderer_identity_names_the_pinned_line() {
-        assert_eq!(RENDERER_VERSION, "oryx-merman-0.8-v1");
+        assert_eq!(RENDERER_VERSION, "oryx-merman-0.11-v1");
     }
 
     /// Both palettes rasterize through Oryx's own decode path, and the

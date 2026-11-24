@@ -8,7 +8,7 @@ description = "Fast editor for markdown and code, reader for ebooks and comics"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/wmahfoudh/oryx"
-# Merman 0.7 (edition 2024) sets the floor; Oryx itself stays on 2021.
+# Merman 0.11 (edition 2024) sets the floor; Oryx itself stays on 2021.
 rust-version = "1.95"
 
 [dependencies]
@@ -29,12 +29,13 @@ html5ever = "0.39"
 ignore = "0.4.33"
 markup5ever_rcdom = "0.39"
 # The diagram renderer: parity-oriented Mermaid, SVG out. `complete-svg`
-# keeps the SVG path on the Cytoscape layout engine and math labels; the
-# defaults would add the ELK layered engine, whose translated Eclipse ELK
-# sources are EPL-2.0 — incompatible with Oryx's GPL-3.0-only binary
-# distribution — and the binary-export features would drag a second
-# resvg/usvg stack in beside Oryx's own.
-merman = { version = "=0.8.0", default-features = false, features = ["all-diagrams", "complete-svg"] }
+# keeps the SVG path on the Cytoscape layout engine, and `math` keeps the
+# formula labels: it is named on its own because the aggregate implied it
+# up to 0.9 and stopped in 0.10. The defaults would add the ELK layered
+# engine, whose translated Eclipse ELK sources are EPL-2.0 — incompatible
+# with Oryx's GPL-3.0-only binary distribution — and the binary-export
+# features would drag a second resvg/usvg stack in beside Oryx's own.
+merman = { version = "=0.11.0", default-features = false, features = ["all-diagrams", "complete-svg", "math"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "rayon"] }
 # The X11 keyboard libraries, loaded before winit does, for a plain line
 # when one is missing.
