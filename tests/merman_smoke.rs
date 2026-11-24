@@ -3,7 +3,7 @@
 //! set (`complete-svg` plus `math`, no ELK) before any production code
 //! names the crate.
 
-use merman::svg::{RootBackgroundPostprocessor, SvgPipeline, SvgRenderOptions};
+use merman::svg::{SvgOutputPolicy, SvgPipelinePreset, SvgRenderOptions};
 use merman::{
     MermaidEngine, OperationControl, ParseOptions, RenderOutput, RenderRequest, Renderer,
     SourcePresentationConfig, SvgRequest,
@@ -23,8 +23,12 @@ fn a_trivial_flowchart_renders_through_the_resvg_safe_pipeline() {
         SvgRequest {
             options: SvgRenderOptions::default(),
             pipeline: Some(
-                SvgPipeline::resvg_safe()
-                    .with_postprocessor(RootBackgroundPostprocessor::new("#ffffff")),
+                SvgOutputPolicy {
+                    preset: SvgPipelinePreset::ResvgSafe,
+                    root_background_color: Some("#ffffff".to_string()),
+                    ..SvgOutputPolicy::default()
+                }
+                .pipeline(),
             ),
             ..SvgRequest::default()
         },

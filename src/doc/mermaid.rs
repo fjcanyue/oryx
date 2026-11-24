@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use merman::svg::{RootBackgroundPostprocessor, SvgPipeline, SvgRenderOptions};
+use merman::svg::{SvgOutputPolicy, SvgPipelinePreset, SvgRenderOptions};
 use merman::{
     MermaidEngine, OperationControl, ParseOptions, RenderError, RenderOutput, RenderRequest,
     Renderer, SourcePresentationConfig, SvgRequest,
@@ -78,7 +78,12 @@ fn site_config(presentation: &MermaidPresentation) -> serde_json::Value {
 /// accessibility ids) and the resvg-safe pipeline — the output Oryx's
 /// consumer, resvg/usvg, needs — with the palette's canvas painted
 /// behind the diagram, because the reading surface must never show
-/// through a diagram's own ground. The environment keeps the request's
+/// through a diagram's own ground — and the canvas rides the pipeline's
+/// output policy, not a host postprocessor: the policy registers the
+/// same root-background pass under a contract that keeps the renderer's
+/// formula evidence intact, where a postprocessor of the host's own is
+/// an opaque edit after the formulas were sealed, and every diagram
+/// carrying one fails to render. The environment keeps the request's
 /// deterministic defaults — headless layout — with one exchange: text is
 /// measured at the widths Oryx's own embedded faces paint, since the
 /// resvg-safe output clips a label to the box its measurement sizes.
@@ -89,9 +94,14 @@ fn svg_request(presentation: &MermaidPresentation, diagram_id: &str) -> SvgReque
             diagram_id: Some(diagram_id.to_string()),
             ..SvgRenderOptions::default()
         },
-        pipeline: Some(SvgPipeline::resvg_safe().with_postprocessor(
-            RootBackgroundPostprocessor::new(hex_string(presentation.palette.canvas)),
-        )),
+        pipeline: Some(
+            SvgOutputPolicy {
+                preset: SvgPipelinePreset::ResvgSafe,
+                root_background_color: Some(hex_string(presentation.palette.canvas)),
+                ..SvgOutputPolicy::default()
+            }
+            .pipeline(),
+        ),
         ..SvgRequest::default()
     }
 }
@@ -702,6 +712,35 @@ mod tests {
             label.width
         );
         assert!(label.width > 100.0, "not Merman's 88.9 estimate");
+    }
+
+    /// Formula labels typeset: `math` is named beside `complete-svg`
+    /// because the aggregates stopped implying it in 0.10, and the canvas
+    /// rides the pipeline's output policy because a root background hung
+    /// on the pipeline as a postprocessor of Oryx's own is an opaque edit
+    /// after the formulas are sealed — the renderer then refuses the
+    /// whole diagram. What reaches Oryx is paths, the resvg-safe way.
+    #[test]
+    fn formula_labels_typeset_through_the_resvg_safe_pipeline() {
+        let presentation = light_presentation();
+        let out = render(
+            "flowchart LR\n    A[\"$$x^2 + y^2 = z^2$$\"] --> B[\"$$\\int_0^1 f(x)\\,dx$$\"]",
+            &presentation,
+        )
+        .expect("a diagram with formulas renders");
+        let svg = std::str::from_utf8(&out.svg).unwrap();
+        assert_eq!(
+            svg.matches("merman-prepared-math-native").count(),
+            2,
+            "each formula is typeset natively"
+        );
+        assert!(!svg.contains("$$"), "no formula is left as its source text");
+        assert_eq!(svg.matches("<foreignObject").count(), 0);
+        assert!(
+            svg.contains(&hex_string(presentation.palette.canvas)),
+            "the canvas paints"
+        );
+        crate::doc::images::decode(&out.svg).expect("Oryx's own raster path accepts the svg");
     }
 
     /// The renderer identity names the pinned engine line: a stale
