@@ -34,14 +34,21 @@ pub struct FontStore {
 /// its fixed advance without a shaping pass.
 pub(crate) static CODE_REGULAR: &[u8] =
     include_bytes!("../../assets/fonts/CourierPrime_Regular.ttf");
+/// The bold code face bytes.
+pub(crate) static CODE_BOLD: &[u8] = include_bytes!("../../assets/fonts/CourierPrime_Bold.ttf");
+/// The body face at its two weights, named for the readers of their
+/// advance widths (the diagram text measurer); the obliques that follow
+/// them share these advances.
+pub(crate) static BODY_REGULAR: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
+pub(crate) static BODY_BOLD: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans-Bold.ttf");
 
 pub(crate) static EMBEDDED: &[&[u8]] = &[
-    include_bytes!("../../assets/fonts/DejaVuSans.ttf"),
-    include_bytes!("../../assets/fonts/DejaVuSans-Bold.ttf"),
+    BODY_REGULAR,
+    BODY_BOLD,
     include_bytes!("../../assets/fonts/DejaVuSans-Oblique.ttf"),
     include_bytes!("../../assets/fonts/DejaVuSans-BoldOblique.ttf"),
     CODE_REGULAR,
-    include_bytes!("../../assets/fonts/CourierPrime_Bold.ttf"),
+    CODE_BOLD,
     include_bytes!("../../assets/fonts/CourierPrime_Italic.ttf"),
     include_bytes!("../../assets/fonts/CourierPrime_BoldItalic.ttf"),
     include_bytes!("../../assets/fonts/Amiri-Regular.ttf"),

@@ -13,7 +13,6 @@ use merman::{
 };
 
 use crate::doc::mermaid_theme::MermaidAppearance;
-use crate::style::fonts::BODY_FAMILY;
 use crate::style::theme::hex_string;
 
 pub use crate::doc::mermaid_theme::MermaidPresentation;
@@ -55,13 +54,18 @@ impl std::fmt::Display for MermaidError {
 /// object, one owner: everything the host owes the renderer crosses
 /// here. The renderer wraps it in a `SourcePresentationConfig`, the
 /// type its full source engine takes since 0.10.
+///
+/// The font sits at both levels: the theme variable is the one most
+/// families read, and the top-level key is the one the rest — GitGraph's
+/// commit labels among them — read in its place, where they would
+/// otherwise fall to Mermaid's own stack and paint in whatever the
+/// machine has.
 fn site_config(presentation: &MermaidPresentation) -> serde_json::Value {
+    let body_font = serde_json::Value::String(crate::doc::mermaid_text::BODY_STACK.to_string());
     let mut variables = presentation.theme_variables.to_json();
-    variables.insert(
-        "fontFamily".to_string(),
-        serde_json::Value::String(format!("\"{BODY_FAMILY}\", sans-serif")),
-    );
+    variables.insert("fontFamily".to_string(), body_font.clone());
     let mut root = presentation.family_config.clone();
+    root.insert("fontFamily".to_string(), body_font);
     root.insert(
         "themeVariables".to_string(),
         serde_json::Value::Object(variables),
@@ -74,10 +78,13 @@ fn site_config(presentation: &MermaidPresentation) -> serde_json::Value {
 /// accessibility ids) and the resvg-safe pipeline — the output Oryx's
 /// consumer, resvg/usvg, needs — with the palette's canvas painted
 /// behind the diagram, because the reading surface must never show
-/// through a diagram's own ground. The environment stays the request
-/// default: deterministic text metrics, headless layout.
+/// through a diagram's own ground. The environment keeps the request's
+/// deterministic defaults — headless layout — with one exchange: text is
+/// measured at the widths Oryx's own embedded faces paint, since the
+/// resvg-safe output clips a label to the box its measurement sizes.
 fn svg_request(presentation: &MermaidPresentation, diagram_id: &str) -> SvgRequest {
     SvgRequest {
+        environment: crate::doc::mermaid_text::svg_environment(),
         options: SvgRenderOptions {
             diagram_id: Some(diagram_id.to_string()),
             ..SvgRenderOptions::default()
@@ -292,7 +299,9 @@ fn dimensions(svg: &str) -> Result<(f32, f32), MermaidError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doc::mermaid_text::{BODY_STACK, PROFILE_NAME};
     use crate::doc::mermaid_theme::SERIES_SLOTS;
+    use crate::style::fonts::BODY_FAMILY;
     use crate::style::theme::{parse_hex, Rgba, Theme};
 
     fn rendered(source: &str) -> MermaidRender {
@@ -519,6 +528,11 @@ mod tests {
             Some("\"DejaVu Sans\", sans-serif")
         );
         assert_eq!(
+            config.get("fontFamily").and_then(serde_json::Value::as_str),
+            Some(BODY_STACK),
+            "the top-level key names the same face for the families that read it there"
+        );
+        assert_eq!(
             variables
                 .get("tertiaryColor")
                 .and_then(serde_json::Value::as_str),
@@ -548,6 +562,146 @@ mod tests {
         );
         let pipeline = request.pipeline.expect("the pipeline is explicit");
         assert_eq!(pipeline.preset(), SvgPipelinePreset::ResvgSafe);
+        assert!(
+            request
+                .environment
+                .text_measurement_routes()
+                .iter()
+                .all(|route| route.primary.profile().as_str() == PROFILE_NAME),
+            "text is measured at the embedded faces' widths"
+        );
+    }
+
+    /// One clipped label of the resvg-safe output: the viewport Merman
+    /// sized with its measurement, and the line of text inside it.
+    #[derive(Debug)]
+    struct LabelViewport {
+        width: f64,
+        text: String,
+        style: merman::svg::TextStyle,
+    }
+
+    /// Reads every `overflow: hidden` label viewport out of a rendered
+    /// svg: the State, ER and Class labels, each a nested `<svg>` holding
+    /// one centered `<text>`.
+    fn label_viewports(svg: &str) -> Vec<LabelViewport> {
+        let mut found = Vec::new();
+        let mut rest = svg;
+        while let Some(start) = rest.find("<svg ") {
+            let Some(open_end) = rest[start..].find('>') else {
+                break;
+            };
+            let open = &rest[start..start + open_end];
+            let after = &rest[start + open_end + 1..];
+            // The document root is no label: look inside it.
+            if !open.contains("overflow:hidden") {
+                rest = after;
+                continue;
+            }
+            let Some(close) = after.find("</svg>") else {
+                break;
+            };
+            let inner = &after[..close];
+            let Some(at) = inner.find("<text") else {
+                rest = &after[close..];
+                continue;
+            };
+            let tag = &inner[at..];
+            let Some(end) = tag.find('>') else {
+                break;
+            };
+            let attributes = &tag[..end];
+            let body = &tag[end + 1..];
+            // One plain line: a label with markup inside is not one of
+            // the single-line labels this reads.
+            let Some(text) = body.split("</text>").next() else {
+                break;
+            };
+            if !text.contains('<') {
+                let css = |property: &str| -> Option<String> {
+                    let value = attributes.split_once(property)?.1;
+                    let end = value.find([';', '"']).unwrap_or(value.len());
+                    Some(value[..end].trim().to_string())
+                };
+                let width = open
+                    .split_once("width=\"")
+                    .and_then(|(_, value)| value.split('"').next())
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .expect("the viewport carries a width");
+                found.push(LabelViewport {
+                    width,
+                    text: text.to_string(),
+                    style: merman::svg::TextStyle {
+                        font_family: Some(BODY_STACK.to_string()),
+                        font_size: css("font-size:")
+                            .and_then(|size| size.trim_end_matches("px").parse().ok())
+                            .unwrap_or(16.0),
+                        font_weight: css("font-weight:"),
+                        font_style: css("font-style:"),
+                    },
+                });
+            }
+            rest = &after[close..];
+        }
+        found
+    }
+
+    /// The regression 0.11 brought in: the resvg-safe output sizes each
+    /// State, ER and Class label's viewport with the text measurement
+    /// and clips the label to it. Laid out at Merman's own estimate the
+    /// labels painted a fifth wider in DejaVu Sans and lost their first
+    /// and last glyphs; laid out at the embedded faces' advances, every
+    /// viewport holds its whole line — in the three families that clip,
+    /// at the bold weight the class title uses as at the regular one.
+    #[test]
+    fn every_clipped_label_viewport_holds_its_line() {
+        for source in [
+            "stateDiagram-v2\n    [*] --> Draft\n    Draft --> Review: submit\n    \
+             Review --> Draft: request changes",
+            "erDiagram\n    USER ||--o{ SESSION : starts\n    \
+             BOOKMARK ||--o{ DOCUMENT : contains",
+            "classDiagram\n    class Reader {\n        +open(path)\n    }\n    \
+             Reader ..> Layout : feeds blocks",
+        ] {
+            let out = render(source, &light_presentation()).expect("the diagram renders");
+            let svg = std::str::from_utf8(&out.svg).unwrap();
+            let labels = label_viewports(svg);
+            assert!(
+                !labels.is_empty(),
+                "the family clips its labels: {svg:.120}"
+            );
+            for label in &labels {
+                let line = crate::doc::mermaid_text::line_width_px(&label.text, &label.style)
+                    - crate::doc::mermaid_text::INK_SLACK_PX;
+                assert!(
+                    label.width + 0.01 >= line,
+                    "the viewport {:.2} holds {:?} at its {:.2} painted: {label:?}",
+                    label.width,
+                    label.text,
+                    line
+                );
+            }
+        }
+        // The measurer is what sizes the viewport: the state transition
+        // label's viewport sits within half a pixel of the width the
+        // embedded face gives it — 116.8 against the estimate's 88.9.
+        let out = render(
+            "stateDiagram-v2\n    Draft --> Review: request changes",
+            &light_presentation(),
+        )
+        .expect("the state diagram renders");
+        let svg = std::str::from_utf8(&out.svg).unwrap();
+        let label = label_viewports(svg)
+            .into_iter()
+            .find(|label| label.text == "request changes")
+            .expect("the transition label has a viewport");
+        let measured = crate::doc::mermaid_text::line_width_px(&label.text, &label.style);
+        assert!(
+            (label.width - measured).abs() <= 0.5,
+            "the viewport {:.2} is the measured width {measured:.2}",
+            label.width
+        );
+        assert!(label.width > 100.0, "not Merman's 88.9 estimate");
     }
 
     /// The renderer identity names the pinned engine line: a stale

@@ -9,6 +9,7 @@ pub mod kindle;
 pub mod load;
 pub mod markdown;
 pub mod mermaid;
+mod mermaid_text;
 pub mod mermaid_theme;
 pub mod model;
 pub mod stream;
