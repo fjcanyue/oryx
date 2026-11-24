@@ -1,7 +1,7 @@
 # Mermaid diagrams
 
 Every diagram kind Oryx renders, in one file. The renderer is Merman,
-native Rust tracking mermaid.js 11.15; as a separate implementation,
+native Rust tracking mermaid.js 12.3.0; as a separate implementation,
 the newest syntax forms may still differ from the JavaScript library.
 
 ## Flowchart

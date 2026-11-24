@@ -72,13 +72,13 @@ fn timed(label: &str, source: &str) {
             out.width as u32,
             out.height as u32
         ),
-        // Merman 0.8 admits rendering work through fixed internal
-        // budgets; the 30-node branching stress figure sits just
-        // (0.04%) over the foreignObject fallback cascade's 2^24
-        // match-work ceiling, so it lands in the error panel instead
-        // of timing. The ceiling is an internal const with no
-        // resource-policy override, so record it and move on rather
-        // than gate the report; every other failure stays hard.
+        // Merman admits rendering work through fixed internal budgets.
+        // The 30-node branching stress figure sat 0.04% over one under
+        // 0.8 and landed in the error panel; 0.11 lifts that false
+        // rejection and the figure renders. A larger one can still be
+        // refused, and the ceilings are internal consts with no
+        // resource-policy override, so record a refusal and move on
+        // rather than gate the report; every other failure stays hard.
         Err(oryx::doc::mermaid::MermaidError::Render(msg)) if msg.contains("resource limit") => {
             println!("{label}: SKIPPED ({msg})")
         }

@@ -55,6 +55,51 @@ parallel back-and-forth state edges tightly; per the migration design
 no offset patching happens host-side. Fixtures judged 7–9/10 readable;
 `state_cjk_business_flow` 7/10, every other fixture 9–10/10.
 
+## Merman 0.11.0 — PASS (2026-11-24)
+
+Upgraded from 0.8.0; the compatibility baseline moves from mermaid.js
+12.1.0 to 12.3.0. The same checklist, judged on the dumped artifacts
+under both palettes:
+
+- every fixture renders and rasterizes through Oryx's own `decode`;
+  no native `<foreignObject>`;
+- state names and transition labels read in both palettes. Under 0.8
+  the dark palette had painted them `#28253D` on `#21222C` — the
+  Mermaid 12 default theme's text color, a regression the 0.8 gate
+  missed because it looked at separation and overlap only. 0.11
+  derives them from `textColor` again.
+- `state_back_edge`: the round-trip labels `submit` and `request
+  changes` are separate, and every label is whole;
+- `state_cjk_business_flow`: the long CJK labels wrap inside their
+  backgrounds, no severe overlap.
+
+Sizes against 0.8: 18 of the 22 dumps changed, all through the layout
+of labels. The three families whose labels the resvg-safe output clips
+— State, ER, Class — now measure their text with Oryx's embedded faces
+(`src/doc/mermaid_text.rs`), so a label takes the width it paints at:
+`state_back_edge` 259 → 307, `class_basic` 153 → 191, `er_basic`
+363 → 381. The rest moved by a few pixels (`flowchart_cjk_long`
+1516 → 1519, `sequence_cjk` 659 → 661, `mindmap_cjk` 583x392 →
+594x397).
+
+Two behaviors of 0.11's output needed the adapter changed, beyond the
+engine API (`MermaidEngine`, `SourcePresentationConfig`):
+
+- **Label viewports.** The resvg-safe output clips each State, ER and
+  Class label to the box Merman's text estimate sizes, and the
+  estimate runs about a fifth narrower than DejaVu Sans. Under the
+  estimate every such label lost its first and last glyphs (`submit`
+  read `ubmi`, `BOOKMARK` read `)OOKMAR`); labels are now measured at
+  the embedded faces' own advances.
+- **Formulas.** `math` is named beside `complete-svg` (the aggregate
+  stopped implying it in 0.10), and the canvas moved from a host
+  postprocessor to `SvgOutputPolicy`: a postprocessor of the host's
+  own is an opaque edit after the formulas are sealed, and the
+  renderer then refuses the whole diagram.
+
+The 30-node branching stress figure of `tests/mermaid_perf.rs`, which
+0.8 rejected 0.04% over its selector budget, renders again.
+
 ## Throughput (2026-09-22, Windows, release, one core of the dev box)
 
 `cargo test --release --test mermaid_perf -- --ignored --nocapture`:

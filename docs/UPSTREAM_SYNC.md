@@ -7,7 +7,7 @@
 - 本次功能基线：上游 **v1.2.2**，提交 `1d73917`（`chore: recipes for 1.2.2`，随标签 `v1.2.2`）。
 - 合并前的本地提交：`3003c9d`；双方共同祖先：`b1c29aa`（v1.2.0 后的维护提交）。
 - 本次对象来自 `.source/oryx` 的 Git 仓库，以 `git fetch <本地路径> +main:refs/remotes/upstream/main` 更新，绕开 GitHub fetch 的 SSL 中断。
-- 包版本随上游为 `1.2.2`，本地 Mermaid 使用 Merman `=0.8.0`，最低 Rust 版本仍为 **1.95**，不能退回上游的 1.89；`rust-toolchain.toml` 随上游钉在 1.99.0。
+- 包版本随上游为 `1.2.2`，本地 Mermaid 使用 Merman `=0.11.0`，最低 Rust 版本仍为 **1.95**，不能退回上游的 1.89；`rust-toolchain.toml` 随上游钉在 1.99.0。
 - 上游 1.2.2 的按键重构（`keymap::Press`，非拉丁布局）与本 fork 的 `sidebar_search_key`/`SearchInFiles` 在 `app.rs` 的按键阶梯里合流：fork 的调用统一改传上游的 `key` 变量（有修饰键时为 Latin 键，否则为逻辑键）。上游 `Regex` 命令（find bar 的 `Alt+R`）与 fork sidebar 搜索的 `Alt+R` 作用域不同，共存。
 - `sidebar::fit` 采纳上游 widths 闭包（一次 shaping 的性能修复）；fork 的 `fit_with_source_len`（搜索高亮需要字节前缀长度）保留 measure 闭包签名，两者并存。
 
@@ -79,7 +79,7 @@ Windows 上默认并发编译多个测试程序可能耗尽提交内存并报“
 
 | 扩展 | 主要独立代码 | 与上游接触的位置 | 升级时重点验证 |
 | --- | --- | --- | --- |
-| Mermaid | `src/doc/mermaid.rs`、`src/doc/mermaid_theme.rs` | `BlockKind`、Markdown 解析、媒体缓存、布局、HTML/PDF 导出 | 新增文档遍历是否覆盖 Mermaid；异步渲染、中文、主题切换、复制与导出 |
+| Mermaid | `src/doc/mermaid.rs`、`src/doc/mermaid_text.rs`、`src/doc/mermaid_theme.rs` | `BlockKind`、Markdown 解析、媒体缓存、布局、HTML/PDF 导出 | 新增文档遍历是否覆盖 Mermaid；异步渲染、中文、主题切换、复制与导出 |
 | Workspace search | `src/workspace_search/`、`src/ui/sidebar_search.rs` | `src/app.rs`、`src/ui/sidebar.rs`、快捷键表 | 焦点/IME、搜索根目录、未保存缓冲区、结果跳转、侧栏刷新与第二窗口 |
 | Fork 工程维护 | `docs/UPSTREAM_SYNC.md`、`.github/workflows/fork-ci.yml` | Git 配置、工具链、发布流程 | Rust 最低版本、锁文件、测试门禁、标签来源 |
 
