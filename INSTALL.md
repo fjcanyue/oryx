@@ -86,7 +86,7 @@ On X11, Oryx also needs the keyboard library `libxkbcommon-x11`. The deb and the
 
 ## Building from source
 
-You need Rust 1.95 or later (this fork renders Mermaid diagrams with Merman 0.8, which needs it). If you use rustup, it installs the version named in `rust-toolchain.toml` by itself. On Linux, the build also needs a C compiler, `pkg-config` and the development files of OpenSSL:
+You need Rust 1.95 or later (this fork renders Mermaid diagrams with Merman 0.11, which needs it). If you use rustup, it installs the version named in `rust-toolchain.toml` by itself. On Linux, the build also needs a C compiler, `pkg-config` and the development files of OpenSSL:
 
 - Debian and Ubuntu: `sudo apt-get install pkg-config libssl-dev`
 - Fedora: `sudo dnf install pkgconf perl-FindBin perl-IPC-Cmd openssl-devel`
