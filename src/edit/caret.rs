@@ -6,8 +6,9 @@
 //! text and code files, where display bytes equal source bytes.
 
 use crate::doc::model::{BlockKind, Document, Span};
-use crate::layout::{metrics, LayoutDoc, TextRef, TextRun};
+use crate::layout::{length_f32, metrics, DocY, LayoutDoc, TextRef, TextRun};
 use crate::style::fonts::FontStore;
+use crate::style::highlight::LONG_LINE;
 use crate::ui::selection::{self, ModelPos, Selection, MARKER_SPAN};
 use std::ops::Range;
 
@@ -288,8 +289,17 @@ pub fn word_left(text: &str, at: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CaretBox {
     pub x: f32,
-    pub y: f32,
+    pub y: DocY,
     pub h: f32,
+}
+
+/// The face of the text at the caret: what a text drawn beside the
+/// caret is set in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Face<'a> {
+    pub family: &'a str,
+    pub size: f32,
+    pub weight: u16,
 }
 
 /// One mappable run on a visual line: laid-out text whose display
@@ -305,7 +315,7 @@ struct MappedRun {
 
 /// A visual line: the mappable runs sharing a y, in x order.
 struct Line {
-    y: f32,
+    y: DocY,
     h: f32,
     start: usize,
     end: usize,
@@ -443,7 +453,7 @@ pub fn selection_range(doc: &Document, sel: &Selection) -> Option<std::ops::Rang
 
 /// The visual lines of every mappable run, in reading order.
 fn lines_of(lay: &LayoutDoc, doc: &Document) -> Vec<Line> {
-    let mut flat: Vec<(f32, f32, MappedRun)> = Vec::new();
+    let mut flat: Vec<(DocY, f32, MappedRun)> = Vec::new();
     for (index, run) in lay.runs.iter().enumerate() {
         let Some((start, len)) = run_source(doc, run) else {
             continue;
@@ -499,7 +509,7 @@ fn lines_of(lay: &LayoutDoc, doc: &Document) -> Vec<Line> {
 /// the page here, so a reader returns to the line they were editing
 /// rather than to the one they came in from. None when the layout has
 /// not placed that far, which the pending target answers instead.
-pub fn row_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<f32> {
+pub fn row_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<DocY> {
     let lines = lines_of(lay, doc);
     locate(&lines, offset).map(|i| lines[i].y)
 }
@@ -509,12 +519,18 @@ pub fn row_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<f32> {
 /// paragraph starts on, whatever markup opens it. None for a line that
 /// draws no text, an image, a rule or a blank line, and for a row
 /// outside what the layout holds right now.
-pub fn line_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<f32> {
+pub fn line_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<DocY> {
     line_run(lay, doc, offset).map(|run| run.y)
 }
 
 /// The highest run the page draws for the source line holding `offset`.
 fn line_run<'l>(lay: &'l LayoutDoc, doc: &Document, offset: usize) -> Option<&'l TextRun> {
+    // A code block has no span for a run to answer by, so its lines
+    // have no run here. Said before the search for the line's ends,
+    // which would read a file of one line whole.
+    if doc.is_one_code_block() {
+        return None;
+    }
     let source = &doc.source;
     // A remembered offset may fall inside a character after an edit.
     let mut offset = offset.min(source.len());
@@ -549,7 +565,7 @@ fn line_run<'l>(lay: &'l LayoutDoc, doc: &Document, offset: usize) -> Option<&'l
 /// top and a height, for a row whose bytes are not the source's own, so
 /// that `lines_of` does not hold it: a line of a code block that keeps a
 /// copy of its text, placed by the block table, or a row of a table.
-fn copied_row(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<(f32, f32)> {
+fn copied_row(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<(DocY, f32)> {
     let source = &doc.source;
     let offset = clamp(doc, offset);
     // The line's end lies inside the block the line belongs to, where
@@ -578,10 +594,10 @@ fn copied_row(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<(f32, f3
 fn first_copied_row(
     lay: &LayoutDoc,
     doc: &Document,
-    view_top: f32,
-    bottom: f32,
-) -> Option<(f32, usize)> {
-    let mut first: Option<(f32, f32, usize)> = None;
+    view_top: DocY,
+    bottom: DocY,
+) -> Option<(DocY, usize)> {
+    let mut first: Option<(DocY, f32, usize)> = None;
     // The spans of the block of the last run looked at: a table's cells
     // are collected once, not once per run.
     let mut spans: Option<(usize, Vec<&Span>)> = None;
@@ -589,7 +605,7 @@ fn first_copied_row(
         let TextRef::Model { start: at, .. } = run.text else {
             continue;
         };
-        if run.y < view_top || run.y + metrics::LINE_HEIGHT * run.size > bottom {
+        if run.y < view_top || run.y + DocY::from(metrics::LINE_HEIGHT * run.size) > bottom {
             continue;
         }
         if first.is_some_and(|(y, x, _)| (y, x) <= (run.y, run.x)) {
@@ -654,7 +670,7 @@ fn run_spans(kind: &BlockKind) -> Vec<&Span> {
 /// that fits in the view, which shows whole, for a line of the block's
 /// own, and for a code block whose lines answer, which places its last
 /// line. Asked only for a line that draws no row.
-pub fn tall_block_end(lay: &LayoutDoc, doc: &Document, offset: usize, view_h: f32) -> Option<f32> {
+pub fn tall_block_end(lay: &LayoutDoc, doc: &Document, offset: usize, view_h: f32) -> Option<DocY> {
     let index = doc.block_at_offset(offset)?;
     let block = &doc.blocks[index];
     if offset < block.range.end {
@@ -665,7 +681,7 @@ pub fn tall_block_end(lay: &LayoutDoc, doc: &Document, offset: usize, view_h: f3
         return None;
     }
     let span = lay.block_span(index)?;
-    (span.end - span.start > view_h).then_some(span.end)
+    (span.end - span.start > DocY::from(view_h)).then_some(span.end)
 }
 
 /// The bottom of a tall image whose top the page is scrolled past, for
@@ -674,7 +690,12 @@ pub fn tall_block_end(lay: &LayoutDoc, doc: &Document, offset: usize, view_h: f3
 /// the screen across the crossing. None while the image's top is in
 /// view or below it, where the top is the place, and for any other
 /// line.
-pub fn image_bottom(lay: &LayoutDoc, doc: &Document, offset: usize, scroll_y: f32) -> Option<f32> {
+pub fn image_bottom(
+    lay: &LayoutDoc,
+    doc: &Document,
+    offset: usize,
+    scroll_y: DocY,
+) -> Option<DocY> {
     let index = doc.block_at_offset(offset)?;
     let block = &doc.blocks[index];
     if offset >= block.range.end || !matches!(block.kind, BlockKind::Image { .. }) {
@@ -694,7 +715,7 @@ pub fn place_box(
     doc: &Document,
     offset: usize,
     view_h: f32,
-) -> Option<(f32, f32)> {
+) -> Option<(DocY, f32)> {
     let lines = lines_of(lay, doc);
     if let Some(i) = locate(&lines, offset) {
         return Some((lines[i].y, lines[i].h));
@@ -703,7 +724,7 @@ pub fn place_box(
         return Some(row);
     }
     match rowless(lay, doc, offset, view_h)? {
-        Rowless::Line(span) => Some((span.start, span.end - span.start)),
+        Rowless::Line(span) => Some((span.start, length_f32(span.end - span.start))),
         Rowless::Block(span) => Some((span.start, 0.0)),
         Rowless::End(y) => Some((y, 0.0)),
     }
@@ -712,17 +733,17 @@ pub fn place_box(
 /// Where an offset without a row stands.
 enum Rowless {
     /// An empty line of a file that is one block of lines, by its index.
-    Line(Range<f32>),
+    Line(Range<DocY>),
     /// The whole block the offset belongs to.
-    Block(Range<f32>),
+    Block(Range<DocY>),
     /// The bottom of a block taller than the view, for a line after it.
-    End(f32),
+    End(DocY),
 }
 
 impl Rowless {
     /// A line shows when it is whole inside the view, as a row does; a
     /// block shows when any part of it is.
-    fn shows(&self, view_top: f32, bottom: f32) -> bool {
+    fn shows(&self, view_top: DocY, bottom: DocY) -> bool {
         match self {
             Rowless::Line(span) => span.start >= view_top && span.end <= bottom,
             Rowless::Block(span) => span.end >= view_top && span.start < bottom,
@@ -736,12 +757,17 @@ fn rowless(lay: &LayoutDoc, doc: &Document, offset: usize, view_h: f32) -> Optio
     if doc.code_file || doc.plain_file {
         // The line table answers by a binary search; a count of the
         // newlines from the top grew with the file on every crossing.
-        let line = match &doc.blocks[block].kind {
-            BlockKind::CodeBlock { lines, .. } => lines.row_at(&doc.source, offset),
+        // A place inside a line of more than `LONG_LINE` bytes is
+        // seated on the first row of its piece.
+        let place = match &doc.blocks[block].kind {
+            BlockKind::CodeBlock { lines, .. } => lines.row_at(&doc.source, offset).map(|line| {
+                let start = lines.line_range(line).map_or(offset, |range| range.start);
+                (line, offset.saturating_sub(start))
+            }),
             _ => None,
         };
-        if let Some(seat) = line.and_then(|line| lay.code_line_seat(block, line)) {
-            return Some(Rowless::Line(seat.y..seat.y + seat.height));
+        if let Some(seat) = place.and_then(|(line, byte)| lay.code_seat_at(block, line, byte)) {
+            return Some(Rowless::Line(seat.y..seat.y + DocY::from(seat.height)));
         }
     }
     if let Some(end) = tall_block_end(lay, doc, offset, view_h) {
@@ -754,12 +780,12 @@ fn rowless(lay: &LayoutDoc, doc: &Document, offset: usize, view_h: f32) -> Optio
 /// crossing so the line keeps its place on the screen. A row the
 /// reader scrolled away from answers with the nearest edge, so it
 /// comes back whole inside the view.
-pub fn held(row_y: f32, row_h: f32, scroll_y: f32, view_h: f32) -> f32 {
-    (row_y - scroll_y).clamp(0.0, (view_h - row_h).max(0.0))
+pub fn held(row_y: DocY, row_h: f32, scroll_y: DocY, view_h: f32) -> DocY {
+    (row_y - scroll_y).clamp(0.0, DocY::from((view_h - row_h).max(0.0)))
 }
 
 /// The scroll that stands a line `below` the top of the view.
-pub fn seated(row_y: f32, below: f32) -> f32 {
+pub fn seated(row_y: DocY, below: DocY) -> DocY {
     row_y - below
 }
 
@@ -1070,9 +1096,9 @@ impl Caret {
                     }
                     _ => {
                         let goal_y = if motion == Motion::PageUp {
-                            line.y - page_h
+                            line.y - DocY::from(page_h)
                         } else {
-                            line.y + page_h
+                            line.y + DocY::from(page_h)
                         };
                         lines
                             .iter()
@@ -1089,6 +1115,39 @@ impl Caret {
                     goal: Some(x),
                 }
             }
+        }
+    }
+
+    /// The face of the text the caret is in: its run's, on the line
+    /// `geometry` finds. On a blank line after text it is the first
+    /// run's of the text line before it, the face the caret's advance
+    /// there is measured in (`line_prefix_advance`). On a page with no
+    /// row, and on a blank row above the first text line, it is the
+    /// code face. It is asked where `geometry` placed the caret.
+    pub fn face<'a>(self, lay: &'a LayoutDoc, doc: &Document) -> Face<'a> {
+        let offset = self.offset;
+        let lines = lines_of(lay, doc);
+        let run = match locate(&lines, offset) {
+            Some(li) => run_at(&lines[li], offset),
+            None => lines
+                .iter()
+                .rfind(|l| l.end < offset)
+                .and_then(|line| line.runs.first()),
+        };
+        match run {
+            Some(run) => {
+                let text_run = &lay.runs[run.index];
+                Face {
+                    family: lay.run_family(text_run),
+                    size: text_run.size,
+                    weight: text_run.weight,
+                }
+            }
+            None => Face {
+                family: &lay.code_family,
+                size: lay.code_size,
+                weight: 400,
+            },
         }
     }
 
@@ -1138,10 +1197,10 @@ impl Caret {
                 return None;
             }
             let x = line.runs.first().map_or(0.0, |r| r.x)
-                + line_prefix_advance(fonts, lay, doc, line, offset);
+                + line_prefix_advance(fonts, lay, doc, line, offset)?;
             return Some(CaretBox {
                 x,
-                y: line.y + line.h * gap as f32,
+                y: line.y + DocY::from(line.h) * gap as DocY,
                 h: line.h,
             });
         }
@@ -1157,10 +1216,10 @@ impl Caret {
             return None;
         }
         let x = below.runs.first().map_or(0.0, |r| r.x)
-            + line_prefix_advance(fonts, lay, doc, below, offset);
+            + line_prefix_advance(fonts, lay, doc, below, offset)?;
         Some(CaretBox {
             x,
-            y: below.y - below.h * gap as f32,
+            y: below.y - DocY::from(below.h) * gap as DocY,
             h: below.h,
         })
     }
@@ -1205,6 +1264,9 @@ fn line_held(lay: &LayoutDoc, doc: &Document, offset: usize) -> bool {
 /// stand, from the block table, advanced over the whitespace before it.
 /// The line counts newlines from the block's start, so the offset
 /// after the final newline stands one row below the last line.
+/// The layout of a big file also holds no row for a moment after an
+/// edit: the text before the caret is advanced over as the whitespace
+/// is. None when that text is not to be shaped (`shaped_start`).
 fn seat_without_rows(
     fonts: &mut FontStore,
     lay: &LayoutDoc,
@@ -1212,6 +1274,7 @@ fn seat_without_rows(
     offset: usize,
 ) -> Option<CaretBox> {
     let offset = offset.min(doc.source.len());
+    let prefix = &doc.source[shaped_start(&doc.source, offset)?..offset];
     let block = model_pos(doc, offset).map_or(0, |pos| pos.block);
     let base = match doc.blocks.get(block).map(|b| &b.kind) {
         Some(BlockKind::CodeBlock { lines, .. }) if !lines.is_empty() => {
@@ -1221,8 +1284,6 @@ fn seat_without_rows(
     };
     let line = doc.source[base.min(offset)..offset].matches('\n').count();
     let seat = lay.code_line_seat(block, line)?;
-    let head = &doc.source[..offset];
-    let prefix = &head[head.rfind('\n').map_or(0, |i| i + 1)..];
     Some(CaretBox {
         x: seat.x + whitespace_advance(fonts, lay, prefix),
         y: seat.y,
@@ -1230,19 +1291,72 @@ fn seat_without_rows(
     })
 }
 
+/// The start of the line `offset` is on. None for a line longer than
+/// `LONG_LINE`, which the layout places in pieces: such a line can be
+/// as long as the file, and shaping it to seat a caret takes more
+/// memory than the machine has.
+fn short_line_start(source: &str, offset: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let head = bytes.get(..offset)?;
+    // One byte more than the bound, for the line break before a line
+    // of exactly `LONG_LINE` bytes.
+    let from = offset.saturating_sub(LONG_LINE + 1);
+    let start = match head[from..].iter().rposition(|&byte| byte == b'\n') {
+        Some(at) => from + at + 1,
+        None if offset <= LONG_LINE => 0,
+        None => return None,
+    };
+    let room = LONG_LINE - (offset - start);
+    let tail = &bytes[offset..];
+    let ends = tail.len() <= room || tail[..=room].contains(&b'\n');
+    ends.then_some(start)
+}
+
+/// The most whitespace shaped to advance a caret over it. A blank line
+/// longer than that gives no seat.
+const BLANK_SHAPED: usize = 1 << 20;
+
+/// The start of the line `offset` is on, when only whitespace stands
+/// between the two, at most `BLANK_SHAPED` bytes of it. A line of
+/// spaces draws no row whatever its length, so its caret is seated by
+/// the whitespace before it.
+fn blank_start(source: &str, offset: usize) -> Option<usize> {
+    let head = source.get(..offset)?;
+    let mut start = offset;
+    for c in head.chars().rev() {
+        if c == '\n' {
+            break;
+        }
+        if !c.is_whitespace() || offset - start >= BLANK_SHAPED {
+            return None;
+        }
+        start -= c.len_utf8();
+    }
+    Some(start)
+}
+
+/// The start of the line `offset` is on, when the text from there to
+/// `offset` can be shaped to advance a caret over it: any text of a
+/// line of at most `LONG_LINE` bytes, and whitespace alone in a longer
+/// line. None for the text of a longer line.
+fn shaped_start(source: &str, offset: usize) -> Option<usize> {
+    short_line_start(source, offset).or_else(|| blank_start(source, offset))
+}
+
 /// A click on a page the layout holds no glyphs for: the line whose
 /// row is under y, the first above them all and the last below, at
 /// its start, or at its end when x is past the whitespace it holds.
+/// None on a line whose text is not to be shaped (`shaped_start`).
 fn blank_page_at(
     fonts: &mut FontStore,
     lay: &LayoutDoc,
     doc: &Document,
     x: f32,
-    y: f32,
+    y: DocY,
 ) -> Option<usize> {
     let source = &doc.source;
     let first = lay.code_line_seat(0, 0)?;
-    let row = ((y - first.y) / first.height).floor().max(0.0) as usize;
+    let row = ((y - first.y) / DocY::from(first.height)).floor().max(0.0) as usize;
     let line = row.min(source.matches('\n').count());
     let mut start = 0;
     for _ in 0..line {
@@ -1252,7 +1366,7 @@ fn blank_page_at(
         .find('\n')
         .map_or(source.len(), |i| start + i);
     let seat = lay.code_line_seat(0, line)?;
-    let text = &source[start..end];
+    let text = &source[shaped_start(source, end)?..end];
     if !text.is_empty() && x > seat.x + whitespace_advance(fonts, lay, text) {
         Some(end)
     } else {
@@ -1276,30 +1390,34 @@ fn whitespace_advance(fonts: &mut FontStore, lay: &LayoutDoc, text: &str) -> f32
 /// The advance of the caret line's own prefix on a line the layout
 /// holds no glyphs for: the whitespace Enter carried onto it, shaped
 /// in the face of the anchor line's first run so a tab advances as a
-/// tab. Zero with nothing before the caret on its line.
+/// tab. Zero with nothing before the caret on its line. None when the
+/// text before the offset is not to be shaped (`shaped_start`): the
+/// text of a line longer than `LONG_LINE`, of which the layout holds
+/// only some pieces, is not a blank line to advance over.
 fn line_prefix_advance(
     fonts: &mut FontStore,
     lay: &LayoutDoc,
     doc: &Document,
     anchor: &Line,
     offset: usize,
-) -> f32 {
-    let head = &doc.source[..offset];
-    let prefix = &head[head.rfind('\n').map_or(0, |i| i + 1)..];
+) -> Option<f32> {
+    let prefix = &doc.source[shaped_start(&doc.source, offset)?..offset];
     if prefix.is_empty() {
-        return 0.0;
+        return Some(0.0);
     }
     let Some(run) = anchor.runs.first() else {
-        return 0.0;
+        return Some(0.0);
     };
     let text_run = &lay.runs[run.index];
     let family = lay.run_family(text_run);
     let buffer = selection::shape_run(fonts, text_run, prefix, family);
-    buffer
-        .layout_runs()
-        .next()
-        .and_then(|line| line.glyphs.last())
-        .map_or(0.0, |g| g.x + g.w)
+    Some(
+        buffer
+            .layout_runs()
+            .next()
+            .and_then(|line| line.glyphs.last())
+            .map_or(0.0, |g| g.x + g.w),
+    )
 }
 
 /// Places the caret from a click, in document coordinates. A click on
@@ -1312,13 +1430,16 @@ pub fn place(
     doc: &Document,
     fonts: &mut FontStore,
     x: f32,
-    y: f32,
+    y: DocY,
 ) -> Option<Caret> {
     let lines = lines_of(lay, doc);
     if lines.is_empty() {
         return blank_page_at(fonts, lay, doc, x, y).map(Caret::at);
     }
-    if let Some(li) = lines.iter().position(|l| y >= l.y && y < l.y + l.h) {
+    if let Some(li) = lines
+        .iter()
+        .position(|l| y >= l.y && y < l.y + DocY::from(l.h))
+    {
         return Some(Caret::at(offset_at_x(fonts, lay, doc, &lines[li], x)));
     }
     if let Some(offset) = blank_line_at(fonts, lay, doc, &lines, x, y) {
@@ -1328,9 +1449,9 @@ pub fn place(
         .iter()
         .enumerate()
         .min_by(|a, b| {
-            (a.1.y + a.1.h / 2.0 - y)
+            (a.1.y + DocY::from(a.1.h / 2.0) - y)
                 .abs()
-                .total_cmp(&(b.1.y + b.1.h / 2.0 - y).abs())
+                .total_cmp(&(b.1.y + DocY::from(b.1.h / 2.0) - y).abs())
         })
         .map(|(i, _)| i)?;
     Some(Caret::at(offset_at_x(fonts, lay, doc, &lines[li], x)))
@@ -1348,7 +1469,7 @@ fn blank_line_at(
     doc: &Document,
     lines: &[Line],
     x: f32,
-    y: f32,
+    y: DocY,
 ) -> Option<usize> {
     let source = &doc.source;
     // The starts of the source lines in `range` that own no row.
@@ -1371,16 +1492,19 @@ fn blank_line_at(
         }
         out
     };
-    let seat = |anchor: &Line, start: usize, fonts: &mut FontStore| -> usize {
+    // None for the text of a line longer than `LONG_LINE`, which is
+    // not a blank line.
+    let seat = |anchor: &Line, start: usize, fonts: &mut FontStore| -> Option<usize> {
         let end = start + source[start..].find('\n').unwrap_or(source.len() - start);
         let x0 = anchor.runs.first().map_or(0.0, |r| r.x);
-        if end > start && x > x0 + line_prefix_advance(fonts, lay, doc, anchor, end) {
+        let advance = line_prefix_advance(fonts, lay, doc, anchor, end)?;
+        Some(if end > start && x > x0 + advance {
             end
         } else {
             start
-        }
+        })
     };
-    if let Some(li) = lines.iter().rposition(|l| l.y + l.h <= y) {
+    if let Some(li) = lines.iter().rposition(|l| l.y + DocY::from(l.h) <= y) {
         let line = &lines[li];
         let until = lines.get(li + 1).map_or(source.len(), |next| next.start);
         // The row's own newline first, then one start per blank line.
@@ -1389,18 +1513,18 @@ fn blank_line_at(
         if blanks.is_empty() {
             return None;
         }
-        let row = ((y - line.y) / line.h).floor() as usize;
+        let row = ((y - line.y) / DocY::from(line.h)).floor() as usize;
         let j = row.saturating_sub(1).min(blanks.len() - 1);
-        return Some(seat(line, blanks[j], fonts));
+        return seat(line, blanks[j], fonts);
     }
     let below = lines.first()?;
     let blanks = starts(0..below.start);
     if blanks.is_empty() {
         return None;
     }
-    let gap = ((below.y - y) / below.h).floor() as usize + 1;
+    let gap = ((below.y - y) / DocY::from(below.h)).floor() as usize + 1;
     let j = blanks.len().saturating_sub(gap);
-    Some(seat(below, blanks[j], fonts))
+    seat(below, blanks[j], fonts)
 }
 
 /// The landing offset on entering edit mode, in precedence order: the
@@ -1415,7 +1539,7 @@ pub fn landing(
     doc: &Document,
     selection: Option<&Selection>,
     remembered: Option<usize>,
-    view_top: f32,
+    view_top: DocY,
     view_h: f32,
 ) -> usize {
     if let Some(sel) = selection {
@@ -1425,9 +1549,9 @@ pub fn landing(
         }
     }
     let lines = lines_of(lay, doc);
-    let bottom = view_top + view_h;
+    let bottom = view_top + DocY::from(view_h);
     if let Some(offset) = remembered.map(|offset| clamp(doc, offset)) {
-        let whole = |y: f32, h: f32| y >= view_top && y + h <= bottom;
+        let whole = |y: DocY, h: f32| y >= view_top && y + DocY::from(h) <= bottom;
         let shows = match locate(&lines, offset) {
             Some(li) => whole(lines[li].y, lines[li].h),
             None => match copied_row(lay, doc, offset) {
@@ -1446,7 +1570,7 @@ pub fn landing(
     // source's own bytes and the others.
     let whole = lines
         .iter()
-        .find(|l| l.y >= view_top && l.y + l.h <= bottom);
+        .find(|l| l.y >= view_top && l.y + DocY::from(l.h) <= bottom);
     let copied = first_copied_row(lay, doc, view_top, bottom);
     match (whole, copied) {
         (Some(line), Some((y, offset))) => return if y < line.y { offset } else { line.start },
@@ -1454,7 +1578,9 @@ pub fn landing(
         (None, Some((_, offset))) => return offset,
         (None, None) => {}
     }
-    let cut = lines.iter().find(|l| l.y + l.h > view_top && l.y < bottom);
+    let cut = lines
+        .iter()
+        .find(|l| l.y + DocY::from(l.h) > view_top && l.y < bottom);
     if let Some(line) = cut {
         return line.start;
     }
@@ -1472,11 +1598,11 @@ pub fn landing(
 
 /// The scroll that keeps the caret in view: unchanged while the caret
 /// is visible, otherwise the minimal move that reveals it.
-pub fn snap(scroll_y: f32, view_h: f32, caret: CaretBox) -> f32 {
+pub fn snap(scroll_y: DocY, view_h: f32, caret: CaretBox) -> DocY {
     if caret.y < scroll_y {
         caret.y
-    } else if caret.y + caret.h > scroll_y + view_h {
-        caret.y + caret.h - view_h
+    } else if caret.y + DocY::from(caret.h) > scroll_y + DocY::from(view_h) {
+        caret.y + DocY::from(caret.h) - DocY::from(view_h)
     } else {
         scroll_y
     }
@@ -1794,10 +1920,10 @@ mod tests {
             .geometry(&l, &doc, &mut fonts)
             .expect("the row after the final newline");
         assert!(
-            (after.y - (abc.y + h)).abs() < 0.5,
+            (after.y - (abc.y + DocY::from(h))).abs() < 0.5,
             "one row below the last line: {} vs {}",
             after.y,
-            abc.y + h
+            abc.y + DocY::from(h)
         );
         assert!((after.x - abc.x).abs() < 0.5, "at the line's start");
         let two = code_doc("abc\n\n");
@@ -1806,11 +1932,60 @@ mod tests {
             .geometry(&l2, &two, &mut f2)
             .expect("the row after two newlines");
         assert!(
-            (third.y - (abc.y + 2.0 * h)).abs() < 0.5,
+            (third.y - (abc.y + DocY::from(2.0 * h))).abs() < 0.5,
             "two rows below: {} vs {}",
             third.y,
-            abc.y + 2.0 * h
+            abc.y + DocY::from(2.0 * h)
         );
+    }
+
+    /// The composing text of an input method is drawn in the face of
+    /// the text at the caret: the run's own, a heading's larger size
+    /// included.
+    #[test]
+    fn the_face_at_the_caret_is_its_runs() {
+        let doc = md_doc("# Title\n\nbody text\n");
+        let (l, _) = lay_of(&doc);
+        let (title, body) = (run(&l, &doc, "Title"), run(&l, &doc, "body text"));
+        assert!(title.size > body.size, "a heading is larger");
+        for (needle, run) in [("itle", title), ("ody", body)] {
+            let face = Caret::at(at(&doc, needle)).face(&l, &doc);
+            assert_eq!(face.family, l.run_family(run), "{needle}");
+            assert_eq!((face.size, face.weight), (run.size, run.weight), "{needle}");
+        }
+    }
+
+    /// The blank line after a line that ends in bold: the face is the
+    /// one of that line's first run, which the caret's own advance on
+    /// the blank line is measured in, not the bold of its end.
+    #[test]
+    fn the_face_on_a_blank_line_is_the_first_runs_of_the_line_before() {
+        let doc = md_doc("plain **bold**\n\nnext\n");
+        let (l, _) = lay_of(&doc);
+        let bold = run(&l, &doc, "bold");
+        assert_eq!(bold.weight, 700, "the line ends in bold");
+        let blank = at(&doc, "\n\nnext") + 1;
+        let face = Caret::at(blank).face(&l, &doc);
+        assert_eq!(face.weight, 400, "the first run of the line before");
+    }
+
+    /// On a blank line the face is the one of the text line before it,
+    /// as the caret's own advance there. With no row at all it is the
+    /// code face.
+    #[test]
+    fn the_face_on_a_blank_line_and_on_an_empty_page() {
+        let doc = code_doc("alpha\n\nbeta\n");
+        let (l, _) = lay_of(&doc);
+        let alpha = run(&l, &doc, "alpha");
+        let face = Caret::at(6).face(&l, &doc);
+        assert_eq!(face.family, l.run_family(alpha));
+        assert_eq!((face.size, face.weight), (alpha.size, alpha.weight));
+
+        let empty = code_doc("");
+        let (le, _) = lay_of(&empty);
+        let face = Caret::at(0).face(&le, &empty);
+        assert_eq!(face.family, le.code_family.as_str());
+        assert_eq!((face.size, face.weight), (le.code_size, 400));
     }
 
     /// A page with no text at all, the untitled note as it opens or a
@@ -1844,19 +2019,19 @@ mod tests {
             .geometry(&lb, &blank, &mut fb)
             .expect("the second blank line");
         assert!(
-            (second.y - (a.y + h)).abs() < 0.5,
+            (second.y - (a.y + DocY::from(h))).abs() < 0.5,
             "one row per line: {} vs {}",
             second.y,
-            a.y + h
+            a.y + DocY::from(h)
         );
         let after = Caret::at(2)
             .geometry(&lb, &blank, &mut fb)
             .expect("after the final newline");
         assert!(
-            (after.y - (second.y + h)).abs() < 0.5,
+            (after.y - (second.y + DocY::from(h))).abs() < 0.5,
             "after the final newline the caret stands on a row of its own: {} vs {}",
             after.y,
-            second.y + h
+            second.y + DocY::from(h)
         );
 
         let spaced = code_doc("   ");
@@ -1887,24 +2062,24 @@ mod tests {
         let h = metrics::LINE_HEIGHT * a.size;
         let blank = code_doc("\n\n");
         let (lb, mut fb) = lay_of(&blank);
-        let mut click = |y: f32| place(&lb, &blank, &mut fb, a.x + 3.0, y).map(|c| c.offset);
-        assert_eq!(click(a.y + h * 0.5), Some(0));
-        assert_eq!(click(a.y + h * 1.5), Some(1));
-        assert_eq!(click(a.y + h * 2.5), Some(2));
+        let mut click = |y: DocY| place(&lb, &blank, &mut fb, a.x + 3.0, y).map(|c| c.offset);
+        assert_eq!(click(a.y + DocY::from(h * 0.5)), Some(0));
+        assert_eq!(click(a.y + DocY::from(h * 1.5)), Some(1));
+        assert_eq!(click(a.y + DocY::from(h * 2.5)), Some(2));
         assert_eq!(
-            click(a.y + h * 9.0),
+            click(a.y + DocY::from(h * 9.0)),
             Some(2),
             "below everything: the last line"
         );
         assert_eq!(
-            click(a.y - h * 9.0),
+            click(a.y - DocY::from(h * 9.0)),
             Some(0),
             "above everything: the first line"
         );
         let empty = code_doc("");
         let (le, mut fe) = lay_of(&empty);
         assert_eq!(
-            place(&le, &empty, &mut fe, a.x + 3.0, a.y + h * 0.5).map(|c| c.offset),
+            place(&le, &empty, &mut fe, a.x + 3.0, a.y + DocY::from(h * 0.5)).map(|c| c.offset),
             Some(0),
             "the empty page itself"
         );
@@ -2153,7 +2328,7 @@ mod tests {
         let doc = code_doc(&source);
         let (l, mut fonts) = lay_of(&doc);
         let advance = run(&l, &doc, "line 01").y - run(&l, &doc, "line 00").y;
-        let page = advance * 10.0;
+        let page = (advance * 10.0) as f32;
         let c =
             Caret::at(at(&doc, "line 02") + 3).step(Motion::PageDown, &l, &doc, &mut fonts, page);
         assert_eq!(c.offset, at(&doc, "line 12") + 3);
@@ -2222,9 +2397,9 @@ mod tests {
         let (l, mut fonts) = lay_of(&doc);
         let a = run(&l, &doc, "alpha");
         let h = metrics::LINE_HEIGHT * a.size;
-        let mid = |rows: f32| a.y + h * rows + h / 2.0;
+        let mid = |rows: f32| a.y + DocY::from(h * rows) + DocY::from(h / 2.0);
         let click =
-            |x: f32, y: f32, fonts: &mut FontStore| place(&l, &doc, fonts, x, y).unwrap().offset;
+            |x: f32, y: DocY, fonts: &mut FontStore| place(&l, &doc, fonts, x, y).unwrap().offset;
         assert_eq!(
             click(a.x + 3.0, mid(1.0), &mut fonts),
             6,
@@ -2251,34 +2426,34 @@ mod tests {
         let (l, mut fonts) = lay_of(&doc);
         let a = run(&l, &doc, "alpha");
         let h = metrics::LINE_HEIGHT * a.size;
-        let c = place(&l, &doc, &mut fonts, 0.0, a.y + h * 1.5).unwrap();
+        let c = place(&l, &doc, &mut fonts, 0.0, a.y + DocY::from(h * 1.5)).unwrap();
         assert_eq!(
             c.offset, 6,
             "a line of spaces, clicked at the margin: its start"
         );
-        let c = place(&l, &doc, &mut fonts, a.x + 900.0, a.y + h * 1.5).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x + 900.0, a.y + DocY::from(h * 1.5)).unwrap();
         assert_eq!(c.offset, 9, "clicked past its spaces: its end");
 
         let doc = code_doc("\n\nalpha\n");
         let (l, mut fonts) = lay_of(&doc);
         let a = run(&l, &doc, "alpha");
         let h = metrics::LINE_HEIGHT * a.size;
-        let c = place(&l, &doc, &mut fonts, a.x, a.y - h * 0.5).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x, a.y - DocY::from(h * 0.5)).unwrap();
         assert_eq!(c.offset, 1, "the blank line just above the first row");
-        let c = place(&l, &doc, &mut fonts, a.x, a.y - h * 1.5).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x, a.y - DocY::from(h * 1.5)).unwrap();
         assert_eq!(c.offset, 0, "the blank first line");
-        let c = place(&l, &doc, &mut fonts, a.x, a.y - h * 9.0).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x, a.y - DocY::from(h * 9.0)).unwrap();
         assert_eq!(c.offset, 0, "above everything: the first line");
 
         let doc = code_doc("alpha\n\n\n");
         let (l, mut fonts) = lay_of(&doc);
         let a = run(&l, &doc, "alpha");
         let h = metrics::LINE_HEIGHT * a.size;
-        let c = place(&l, &doc, &mut fonts, a.x, a.y + h * 1.5).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x, a.y + DocY::from(h * 1.5)).unwrap();
         assert_eq!(c.offset, 6, "the blank line after the last row");
-        let c = place(&l, &doc, &mut fonts, a.x, a.y + h * 2.5).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x, a.y + DocY::from(h * 2.5)).unwrap();
         assert_eq!(c.offset, 7, "the last blank line");
-        let c = place(&l, &doc, &mut fonts, a.x, a.y + h * 9.0).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x, a.y + DocY::from(h * 9.0)).unwrap();
         assert_eq!(
             c.offset, 7,
             "below everything: the last line, not the row after the final newline"
@@ -2288,7 +2463,7 @@ mod tests {
         let (l, mut fonts) = lay_of(&doc);
         let a = run(&l, &doc, "alpha");
         let h = metrics::LINE_HEIGHT * a.size;
-        let c = place(&l, &doc, &mut fonts, a.x + 900.0, a.y + h * 9.0).unwrap();
+        let c = place(&l, &doc, &mut fonts, a.x + 900.0, a.y + DocY::from(h * 9.0)).unwrap();
         assert_eq!(
             c.offset, 5,
             "no blank line below: the last row's end as before"
@@ -2412,12 +2587,12 @@ mod tests {
                 .geometry(&l, &doc, &mut f)
                 .expect("a seat on the empty row");
             assert!(
-                (seat.y - (b.y + rows * h)).abs() < 0.5 && (seat.x - b.x).abs() < 0.5,
+                (seat.y - (b.y + DocY::from(rows * h))).abs() < 0.5 && (seat.x - b.x).abs() < 0.5,
                 "offset {offset} {rows} rows below b: {} {} vs {} {}",
                 seat.x,
                 seat.y,
                 b.x,
-                b.y + rows * h
+                b.y + DocY::from(rows * h)
             );
         }
     }
@@ -2492,7 +2667,7 @@ mod tests {
             None,
             Some(at(&doc, "line 12")),
             view_top,
-            advance * 6.0,
+            (advance * 6.0) as f32,
         );
         assert_eq!(got, at(&doc, "line 12"));
     }
@@ -2510,7 +2685,7 @@ mod tests {
             None,
             Some(at(&doc, "line 25")),
             view_top,
-            advance * 6.0,
+            (advance * 6.0) as f32,
         );
         assert_eq!(
             got,
@@ -2524,6 +2699,221 @@ mod tests {
         let doc = text_doc("");
         let (l, _fonts) = lay_of(&doc);
         assert_eq!(landing(&l, &doc, None, None, 0.0, 500.0), 0);
+    }
+
+    /// A layout that holds no row of a file with text, as right after
+    /// an edit of a big file starts a new pass.
+    fn no_rows_yet(doc: &Document) -> (LayoutDoc, FontStore) {
+        let (mut l, fonts) = lay_of(doc);
+        l.runs.clear();
+        (l, fonts)
+    }
+
+    /// A line of words longer than `LONG_LINE`, with a short line
+    /// before it and one after it.
+    fn around_a_long_line() -> String {
+        format!("short\n{}\nlast", "word ".repeat(LONG_LINE / 5 + 1))
+    }
+
+    #[test]
+    fn a_caret_in_a_long_line_has_no_seat_while_the_layout_holds_no_row() {
+        let source = around_a_long_line();
+        let doc = text_doc(&source);
+        let (l, mut fonts) = no_rows_yet(&doc);
+        let long_end = source.len() - "\nlast".len();
+        for offset in [long_end, long_end - 7, "short\n".len() + 3] {
+            assert_eq!(
+                Caret::at(offset).geometry(&l, &doc, &mut fonts),
+                None,
+                "the line at {offset} is not shaped to seat a caret"
+            );
+        }
+    }
+
+    #[test]
+    fn a_caret_in_a_short_line_is_seated_while_the_layout_holds_no_row() {
+        let source = around_a_long_line();
+        let doc = text_doc(&source);
+        let (l, mut fonts) = no_rows_yet(&doc);
+        let first = l.code_line_seat(0, 0).expect("the table has the block");
+        let seat = Caret::at("short".len())
+            .geometry(&l, &doc, &mut fonts)
+            .expect("a short line is advanced over");
+        assert!(seat.x > first.x, "advanced over the word");
+        assert_eq!(seat.y, first.y, "on the first row");
+        assert!(
+            Caret::at(source.len())
+                .geometry(&l, &doc, &mut fonts)
+                .is_some(),
+            "the short line after the long one"
+        );
+    }
+
+    /// A layout that holds the rows of one short line only, as when
+    /// the pieces of a long line around the caret are not placed yet.
+    fn only_the_row_of(doc: &Document, text: &str) -> (LayoutDoc, FontStore) {
+        let (mut l, fonts) = lay_of(doc);
+        let kept: Vec<bool> = l.runs.iter().map(|r| l.run_text(doc, r) == text).collect();
+        let mut kept = kept.into_iter();
+        l.runs.retain(|_| kept.next().unwrap_or(false));
+        assert_eq!(l.runs.len(), 1, "one run shows {text:?}");
+        (l, fonts)
+    }
+
+    #[test]
+    fn a_caret_in_a_long_line_has_no_seat_under_the_row_of_another_line() {
+        let source = format!("short\n{}", "word ".repeat(LONG_LINE / 5 + 1));
+        let doc = text_doc(&source);
+        let (l, mut fonts) = only_the_row_of(&doc, "short");
+        assert_eq!(
+            Caret::at(source.len()).geometry(&l, &doc, &mut fonts),
+            None,
+            "the long line is not a blank line under the row"
+        );
+    }
+
+    #[test]
+    fn a_click_above_the_rows_does_not_take_a_long_line_for_a_blank_one() {
+        let source = format!("{}\nlast", "word ".repeat(LONG_LINE / 5 + 1));
+        let doc = text_doc(&source);
+        let (l, mut fonts) = only_the_row_of(&doc, "last");
+        let row = l.runs[0].clone();
+        let placed = place(&l, &doc, &mut fonts, row.x + 2000.0, row.y - 5.0);
+        assert_eq!(
+            placed,
+            Some(Caret::at(source.len())),
+            "the nearest row answers, at its end"
+        );
+    }
+
+    /// A line of spaces longer than `LONG_LINE` between two lines.
+    fn around_a_line_of_spaces() -> String {
+        format!("first line\n{}\nlast line\n", " ".repeat(LONG_LINE + 808))
+    }
+
+    #[test]
+    fn a_caret_on_a_long_line_of_spaces_is_seated() {
+        let source = around_a_line_of_spaces();
+        let doc = text_doc(&source);
+        let (l, mut fonts) = lay_of(&doc);
+        let first = run(&l, &doc, "first line");
+        let (start, end) = ("first line\n".len(), source.len() - "\nlast line\n".len());
+        for offset in [start, start + 400, end] {
+            let seat = Caret::at(offset)
+                .geometry(&l, &doc, &mut fonts)
+                .unwrap_or_else(|| panic!("a blank line seats its caret at {offset}"));
+            assert!(seat.y > first.y, "under the first line, at {offset}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_long_line_of_spaces_lands_on_it() {
+        let source = around_a_line_of_spaces();
+        let doc = text_doc(&source);
+        let (l, mut fonts) = lay_of(&doc);
+        let (first, last) = (run(&l, &doc, "first line"), run(&l, &doc, "last line"));
+        let (start, end) = ("first line\n".len(), source.len() - "\nlast line\n".len());
+        let between = (first.y + last.y) / 2.0 + 2.0;
+        let placed = place(&l, &doc, &mut fonts, first.x + 300.0, between)
+            .expect("a click between two rows is placed");
+        assert!(
+            (start..=end).contains(&placed.offset),
+            "on the line of spaces, not on {:?}",
+            &source[placed.offset.saturating_sub(10)..placed.offset]
+        );
+    }
+
+    #[test]
+    fn a_page_of_spaces_seats_its_caret_and_takes_a_click() {
+        let source = " ".repeat(LONG_LINE + 808);
+        let doc = text_doc(&source);
+        let (l, mut fonts) = lay_of(&doc);
+        assert!(
+            lines_of(&l, &doc).is_empty(),
+            "the fixture draws no row: the blank page's seat answers"
+        );
+        assert!(Caret::at(0).geometry(&l, &doc, &mut fonts).is_some());
+        assert!(Caret::at(source.len())
+            .geometry(&l, &doc, &mut fonts)
+            .is_some());
+        let seat = l.code_line_seat(0, 0).expect("the table has the block");
+        assert!(place(&l, &doc, &mut fonts, seat.x + 300.0, seat.y + 2.0).is_some());
+    }
+
+    #[test]
+    fn whitespace_alone_is_shaped_past_the_long_line_bound() {
+        let spaces = " ".repeat(LONG_LINE + 1);
+        let source = format!("ab\n{spaces}\n{spaces}x{spaces}\n\u{3000}\u{a0}\t");
+        let second = "ab\n".len();
+        let third = second + spaces.len() + 1;
+        assert_eq!(shaped_start(&source, second + spaces.len()), Some(second));
+        assert_eq!(shaped_start(&source, second + 5), Some(second));
+        assert_eq!(
+            shaped_start(&source, third + 5),
+            Some(third),
+            "the whitespace that opens a long line with text"
+        );
+        assert_eq!(
+            shaped_start(&source, third + spaces.len() + 1),
+            None,
+            "text before the offset in a long line"
+        );
+        assert_eq!(
+            shaped_start(&source, third + 2 * spaces.len() + 1),
+            None,
+            "whitespace after the text of a long line"
+        );
+        let last = third + 2 * spaces.len() + 2;
+        assert_eq!(
+            blank_start(&source, source.len()),
+            Some(last),
+            "whitespace of several bytes is walked by character"
+        );
+        let giant = " ".repeat(BLANK_SHAPED + 1);
+        assert_eq!(blank_start(&giant, giant.len()), None);
+        assert_eq!(blank_start(&giant, BLANK_SHAPED), Some(0));
+    }
+
+    #[test]
+    fn the_start_of_a_line_is_found_up_to_the_long_line_bound() {
+        let at_bound = "x".repeat(LONG_LINE);
+        let source = format!("ab\n{at_bound}\n{at_bound}y\ncd");
+        let second = "ab\n".len();
+        let third = second + LONG_LINE + 1;
+        assert_eq!(short_line_start(&source, 1), Some(0));
+        assert_eq!(short_line_start(&source, second), Some(second));
+        assert_eq!(short_line_start(&source, second + LONG_LINE), Some(second));
+        assert_eq!(short_line_start(&source, third), None);
+        assert_eq!(short_line_start(&source, third + LONG_LINE + 1), None);
+        assert_eq!(
+            short_line_start(&source, source.len()),
+            Some(source.len() - 2)
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_long_line_is_not_placed_while_the_layout_holds_no_row() {
+        let source = "word ".repeat(LONG_LINE / 5 + 1);
+        let doc = text_doc(&source);
+        let (l, mut fonts) = no_rows_yet(&doc);
+        let first = l.code_line_seat(0, 0).expect("the table has the block");
+        assert_eq!(
+            place(&l, &doc, &mut fonts, first.x + 500.0, first.y + 1.0),
+            None,
+            "the line under the click is not shaped to place a caret"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_short_line_is_placed_while_the_layout_holds_no_row() {
+        let doc = text_doc("one two three");
+        let (l, mut fonts) = no_rows_yet(&doc);
+        let first = l.code_line_seat(0, 0).expect("the table has the block");
+        assert_eq!(
+            place(&l, &doc, &mut fonts, first.x + 2000.0, first.y + 1.0),
+            Some(Caret::at(doc.source.len())),
+            "past the text of a short line, its end"
+        );
     }
 
     #[test]
@@ -2595,7 +2985,7 @@ mod tests {
             None,
             Some(source.len() + 500),
             view_top,
-            advance * 6.0,
+            (advance * 6.0) as f32,
         );
         assert_eq!(
             got,
@@ -2630,12 +3020,93 @@ mod tests {
     }
 
     /// The top of the first run whose text starts with `text`.
-    fn run_top(l: &LayoutDoc, doc: &Document, text: &str) -> f32 {
+    fn run_top(l: &LayoutDoc, doc: &Document, text: &str) -> DocY {
         l.runs
             .iter()
             .find(|run| l.run_text(doc, run).starts_with(text))
             .unwrap_or_else(|| panic!("no run starts with {text:?}"))
             .y
+    }
+
+    /// `line_top` as it read every document before a document of one
+    /// code block answered without the search: the reference of the
+    /// test below.
+    fn top_by_search(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<DocY> {
+        let source = &doc.source;
+        let mut offset = offset.min(source.len());
+        while !source.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let start = source[..offset].rfind('\n').map_or(0, |at| at + 1);
+        let end = source[offset..]
+            .find('\n')
+            .map_or(source.len(), |at| offset + at);
+        let block = doc.block_at_offset(end)?;
+        let spans = run_spans(&doc.blocks[block].kind);
+        let mut top: Option<&TextRun> = None;
+        for run in lay.runs.iter().filter(|run| run.block == block) {
+            let TextRef::Model { start: at, len } = run.text else {
+                continue;
+            };
+            let Some(span) = spans.get(run.span) else {
+                continue;
+            };
+            let shown = shown_source(span, source, at as usize, len as usize);
+            if shown.start < end && start < shown.end && top.is_none_or(|top| run.y < top.y) {
+                top = Some(run);
+            }
+        }
+        top.map(|run| run.y)
+    }
+
+    #[test]
+    fn the_top_of_a_line_is_the_one_the_search_gave() {
+        let code = "fn a() {}\n\n  \nlet é = 1;\nlast";
+        let docs = [
+            load::code_document(Some("rust"), code),
+            load::code_document(None, ""),
+            load::text_document(code),
+            load::text_document("one line and no break"),
+            load::text_document("a\n\n\n"),
+            md_doc("```rust\nlet a = 1;\n\nlet b = 2;\n```\n"),
+            md_doc(
+                "# Title\n\nA paragraph\nof two lines.\n\n```\ncode\n```\n\n- item\n\n| a |\n|---|\n| b |\n",
+            ),
+        ];
+        for doc in &docs {
+            let (l, _) = lay_of(doc);
+            for offset in 0..=doc.source.len() + 1 {
+                assert_eq!(
+                    line_top(&l, doc, offset),
+                    top_by_search(&l, doc, offset),
+                    "offset {offset} of {:?}",
+                    &doc.source[..]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_top_of_a_line_in_a_file_of_one_line_does_not_read_the_line() {
+        let text = "word ".repeat(1 << 20);
+        let doc = load::text_document(&text);
+        let l = LayoutDoc::default();
+        let at = text.len() / 2;
+        // The cost of reading the line once, the measure of the bound.
+        let clock = std::time::Instant::now();
+        for _ in 0..4 {
+            assert_eq!(std::hint::black_box(&text[..]).rfind('\n'), None);
+        }
+        let once = clock.elapsed() / 4;
+        let clock = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(line_top(&l, &doc, std::hint::black_box(at)), None);
+        }
+        let asked = clock.elapsed();
+        assert!(
+            asked < once * 10,
+            "a hundred tops cost {asked:?}, and reading the line once {once:?}"
+        );
     }
 
     #[test]
@@ -2784,7 +3255,7 @@ mod tests {
         assert_eq!(tall_block_end(&l, &doc, blank, 600.0), Some(span.end));
         assert_eq!(place_box(&l, &doc, blank, 600.0), Some((span.end, 0.0)));
         assert_eq!(
-            tall_block_end(&l, &doc, blank, span.end - span.start + 1.0),
+            tall_block_end(&l, &doc, blank, (span.end - span.start + 1.0) as f32),
             None,
             "a table that fits in the view shows whole"
         );
@@ -2844,7 +3315,7 @@ mod tests {
         let (doc, l) = image_page();
         let image = at(&doc, "![oryx]");
         let place = l.images.first().expect("the image is placed");
-        let bottom = place.y + place.height;
+        let bottom = place.y + DocY::from(place.height);
         assert_eq!(
             image_bottom(&l, &doc, image, place.y + 40.0),
             Some(bottom),
@@ -2860,10 +3331,10 @@ mod tests {
             None,
             "a text line"
         );
-        let row_h = 30.0;
+        let row_h = 30.0_f32;
         assert_eq!(
-            held(bottom - row_h, row_h, place.y + 40.0, 2000.0),
-            place.height - 70.0,
+            held(bottom - DocY::from(row_h), row_h, place.y + 40.0, 2000.0),
+            DocY::from(place.height - 70.0),
             "the row ending at the bottom, held at its height"
         );
     }

@@ -22,6 +22,105 @@ Workspace search in the sidebar's Files tab, built on ripgrep's own search crate
 - Plain queries are literal; `Alt+R` (or the `.*` toggle) switches to regular expressions in ripgrep's Rust `regex` flavor — linear-time, without backreferences and lookarounds (the in-document `Ctrl+F` keeps `fancy-regex` with them).
 - `Enter` (or a click) opens the file at the match, verified against the line as the search read it; a file changed since lands on its line rather than nowhere. Binary files are skipped on their first NUL byte, and a file with unsaved edits is searched as it stands in the editor, not as it lies on disk.
 
+## v1.4.0
+
+This is a feature release focused on big files. Most of the rendering engine has been refactored for better performance and lower memory usage on big files. Oryx now stays responsive in a file of 200 MB: you can scroll, jump, search and type while it is still working on the file, and a small dot tells you when it is busy. Oryx now opens a file of one very long line, such as a big JSON file, in about a second. New in this release: you can type Chinese, Japanese and Korean with an input method, the Windows zip is a portable copy that you can carry on a USB stick, and a new page compares Oryx with other editors, with its strengths and its weaknesses. In books, text alignment and line breaks are now respected. Three crashes and several display bugs were fixed in markdown pages.
+
+### New features
+
+#### Big files
+
+- A small dot now shows in the bottom right corner while Oryx is busy with the open file: reading it, measuring it, coloring it, counting its words or exporting it to PDF. You can read and type meanwhile. The dot goes out when the work is done.
+
+#### Documentation
+
+- A new page, [PERFORMANCE.md](PERFORMANCE.md), compares this release with the previous one and Oryx with other editors, with its strengths and its weaknesses. Before, the README had the figures of the latest release only.
+- When you press `F1`, the quick reference now opens with three links: the shortcuts, the markdown syntax and the math reference. Before, the links were in a sentence.
+
+#### Editing
+
+- You can now type Chinese, Japanese and Korean with an input method, in the editor and in the text fields. To use it, turn on `Input method` in the settings (`Ctrl+,`). Before, input methods were not supported. It was tested on Linux and on Windows (not on the Mac, for the moment).
+
+#### Windows
+
+- You can now carry Oryx on a USB stick. The Windows zip is a portable copy: unzip it and run `oryx.exe`. The settings, the place in each book, the notes, the themes and the downloaded images are in the `data` folder next to `oryx.exe`. Before, they were in your user folder on each computer. More details in [INSTALL.md](INSTALL.md#portable-copy).
+- The zip is now named `oryx-<version>-windows-x86_64-portable.zip`. `install.ps1` is still in it, and an installed copy works as before.
+- If you ran the zip without installing it, Oryx now starts with fresh settings. Your old files are in `%APPDATA%\oryx\config` (`config.toml` and `positions.toml`) and in `%APPDATA%\oryx\themes`. Copy them into `data\config` and `data\themes`.
+
+### Fixes
+
+#### Big files
+
+Oryx now measures a big code file faster when you open it, change the zoom or the width of the window: 6 s for a 194 MB playlist and 2 s for a 200 MB Rust file. Before, 21 s and 34 s. A new window height no longer starts the measure again.
+
+After a jump in a big code or text file, Oryx now shows the text at once while it still measures the file: `Ctrl+End` right after the open, Go to line, a zoom step far down the file, page keys past the first screens. A letter you type there shows at once too. Before, the page stayed blank until the measure reached the place, 4 s in the playlist and 20 s in the same file as text.
+
+While Oryx measures a big file, you can now drag the scrollbar to any place of the file: drop the thumb at the middle and you are at the middle of the file. Before, the scrollbar covered only the part measured so far, and the thumb moved up by itself.
+
+A big code file with long lines is now as fast far down as at its top. Before, a page key at the end of the playlist took 0.4 s, and the editor used more than half a processor core there while you typed nothing. A zoom step while Oryx colors a big code file no longer blocks the window. Before, it could take more than five minutes on a 200 MB file.
+
+A double click, a selection with the mouse and `Ctrl+A` are now faster in a big file. In a 200 MB Rust file, a double click takes 0.02 s and `Ctrl+A` 0.01 s. Before, 0.47 s and 0.14 s.
+
+Far down a very big file, the rows are now evenly spaced and the line numbers are on their lines. Before, past a few million lines of a 200 MB file, the rows were 16 and 32 px apart in turn.
+
+#### The view while Oryx measures a big file
+
+While Oryx measures a big file, the view now stays where you last put it: with the wheel, the scrollbar, a page key, `Ctrl+End`, Go to line, a search step, a click or a typed letter. Before, the view could go back to a place you had asked for earlier, seconds later, when the measure reached it.
+
+A search typed during the measure now shows its match, and `F1` opens the help page at its top. `Alt+Left` or `Alt+Right` inside the file is done when the measure ends, and the text stays on screen meanwhile. Before, the view went to the line you had asked for, the help page opened at its end, and the page went blank.
+
+After `Ctrl+End` in a big file you are reading, you now stay at the end of the file when you change the zoom or open the sidebar during the measure, and `Ctrl+E` puts the caret at the end. Before, the view ended in the middle of the file, and `Ctrl+E` put the caret at the top.
+
+When a big file changes on disk during the measure, Oryx still does Go to line, `Ctrl+End` and F5, in the new text. When the file gets shorter above the place you are reading, Oryx shows the end of the file. Before, the view stayed at the top or stopped in the middle of the file.
+
+#### Files of one very long line
+
+Oryx no longer blocks on a file of one very long line, such as a big JSON file. It now shows a one-line 200 MB file in one second and is ready after 3 s, with 260 MB of memory. Before, the window showed nothing and read no key for more than a minute and a half, and Oryx used 813 MB.
+
+In the editor, a key, Enter, an undo and `Ctrl+A` now take less than 0.1 s in such a file. Before, each key blocked the window for 20 s in a 33 MB file, and `Ctrl+A` for more than five minutes in an 8 MB file.
+
+Oryx no longer blocks the window while it exports such a file to PDF. The count of pages moves from the start, and `Escape` cancels at once. The export of the 200 MB file now uses about 500 MB of memory. Before, 1.9 GB.
+
+#### Search and replace
+
+Oryx no longer blocks the window when you search or use Replace All in a big code or text file. In the 194 MB playlist, a single common letter in the search bar now gets its answer in under a second, and a word replaced from the top of the file to its bottom takes under a second too. Before, the search blocked the window for minutes and Replace All for 48 seconds.
+
+When you search a page, a typed space now finds a no-break space too. Before, it found only a plain space.
+
+After a scroll, the other occurrences of the selected word are now highlighted down to the last line of the view. Before, the lower lines could stay plain until you scrolled further.
+
+#### Markdown pages
+
+Oryx no longer crashes in three cases: a file opened at a line inside a folded section, as in `oryx notes.md:6`, a definition list with a tab before its colon, and a list item that holds a link definition followed by a line of spaces.
+
+Each line of a centered or right-aligned paragraph is now in its place: at a zoom step, with justification on, and when the paragraph holds superscripts, subscripts, footnote marks or larger inline code. Before, some lines moved sideways, stayed at the left or filled the width.
+
+A formula or a small picture after a subscript, a superscript or a footnote mark now comes after the last word of its line. Before, it was drawn over the words or over the mark. A word after a formula now keeps its space at the end of a line.
+
+Oryx now uses about 110 MB of memory for a markdown paragraph of 2.9 MB. Before, 1.7 GB, and more than 6 GB at a high zoom.
+
+With justification on, a line that holds a thin space or an em space now has even gaps. A line of spaces or tabs after a link definition is now read as a blank line.
+
+#### Books
+
+Text aligned to the right, such as a date or a signature, is now at the right. A centered paragraph has each line centered, with justification on too. Before, these were at the left or filled the width.
+
+Each line break now starts a new line, and a blank line between two paragraphs is shown. Before, the lines of a poem or an address ran together, and the empty line of an FB2 book was dropped.
+
+Two words joined by a no-break space now stay on the same line, such as "Mr." and the name after it, or a word and its `?` in a French book.
+
+In some books, a blank line followed each line of a code listing. The lines are now one under the other.
+
+#### Editor and dialogs
+
+`Alt+Escape` in the Go to line field, or in the field that asks for a file's path, now closes the field as `Escape` does. Before, it quit Oryx or left the editor. Enter held in the Go to line field no longer adds empty lines after Oryx goes to the line.
+
+In the editor, F5 now leaves the view where it is. Before, the view jumped to the line of the caret. `Alt+Left` in a file that was deleted from disk now goes back inside its text, which Oryx still has. Before, it asked to save and opened the previous file.
+
+On Linux without a desktop portal and without zenity, when you answer Save to the unsaved-changes question on a note or on piped text, Oryx now does what the question announced once you have given the path: it quits, opens the file, or starts the new file or note. Before, the text was saved and nothing followed.
+
+The case key (`Ctrl+U`) now changes the first word of a footnote's text. The rows of the settings dialog and of the export dialog now start with a capital letter.
+
 ## v1.3.0
 
 This is a feature release, about the editor and the math. New in this release: the syntax colors now follow each key when you type, where they came about half a second later. Formulas accept the TeX commands Wikipedia uses, and a new page teaches the math notation and lists the commands. An image alone in its paragraph is centered. The page scrolls when you select with the mouse past the top or the bottom of the window. You can create a file from the command line, and update the AppImage in place. Formulas are now typeset in table cells and in footnotes. Several crashes are fixed: in the PDF export, in formulas and in the editor. On Linux, the file dialogs now work on a system without a desktop environment.

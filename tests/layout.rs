@@ -8,12 +8,13 @@ use oryx::doc::model::{BlockKind, Document, Marker, SpanScript};
 use oryx::doc::stream::{self, Swap};
 use oryx::layout::{
     code_lines_in, layout, layout_begin, layout_extend, layout_more, layout_step, metrics,
-    recolor_batch, recolor_code_lines, window_to, DecoRect, DirectionMode, LayoutDoc, MathGlyph,
-    ShapePool, TextRef, TextRun, ViewConfig,
+    recolor_batch, recolor_code_lines, window_to, DecoRect, DirectionMode, DocY, LayoutDoc,
+    MathGlyph, ShapePool, TextRef, TextRun, ViewConfig,
 };
 use oryx::style::fonts::{FontStore, ARABIC_FAMILY, BODY_FAMILY, CODE_FAMILY, HEBREW_FAMILY};
 use oryx::style::highlight::{self, Arrival};
 use oryx::style::theme::Theme;
+use oryx::ui::settings;
 
 fn fonts() -> FontStore {
     FontStore::new()
@@ -151,8 +152,8 @@ fn paragraphs_separated_lines_flush() {
         "alpha beta gamma delta epsilon zeta eta theta\n\nsecond paragraph",
         320.0,
     );
-    let tops: Vec<f32> = l.runs.iter().map(|r| r.y).collect();
-    let mut gaps: Vec<f32> = Vec::new();
+    let tops: Vec<DocY> = l.runs.iter().map(|r| r.y).collect();
+    let mut gaps: Vec<DocY> = Vec::new();
     for pair in tops.windows(2) {
         if pair[1] > pair[0] {
             gaps.push(pair[1] - pair[0]);
@@ -334,10 +335,10 @@ fn code_lines_wrap_inside_the_panel() {
     let bottom = l
         .runs
         .iter()
-        .map(|r| r.y + 1.5 * r.size)
-        .fold(0.0, f32::max);
+        .map(|r| r.y + DocY::from(1.5 * r.size))
+        .fold(0.0, DocY::max);
     assert!(
-        panel.y + panel.height >= bottom - 0.5,
+        panel.y + panel.height >= (bottom - 0.5),
         "panel covers the wrapped lines"
     );
 }
@@ -491,7 +492,7 @@ fn task_items_draw_checkboxes() {
         "box side {}",
         fill.width
     );
-    assert_eq!(fill.width, fill.height, "the box is square");
+    assert_eq!(DocY::from(fill.width), fill.height, "the box is square");
     let outline = l
         .rects
         .iter()
@@ -603,7 +604,7 @@ fn underline_and_mark_emit_their_rects() {
         l.rects.iter().any(|r| {
             r.color == lined.color
                 && r.y > lined.baseline
-                && r.y < lined.baseline + 0.3 * lined.size
+                && r.y < lined.baseline + DocY::from(0.3 * lined.size)
                 && (r.x - lined.x).abs() < 1.0
                 && (r.width - lined.width).abs() < 2.0
         }),
@@ -857,7 +858,7 @@ fn a_column_is_as_wide_as_its_formula() {
     assert_math_in_rows(&l);
     let row = l.table_rows[1];
     assert!(
-        row.bottom - row.top < 2.5 * metrics::LINE_HEIGHT * cfg().body_size,
+        row.bottom - row.top < DocY::from(2.5 * metrics::LINE_HEIGHT * cfg().body_size),
         "the formula on one line of the cell"
     );
 }
@@ -1106,24 +1107,30 @@ fn a_hard_break_before_a_formula_starts_a_new_line() {
         x.bottom
     );
     let band = l.table_rows[1].bottom - l.table_rows[1].top;
-    assert!(band > 1.6 * lh && band < 2.6 * lh, "two lines: {band}");
+    assert!(
+        band > DocY::from(1.6 * lh) && band < DocY::from(2.6 * lh),
+        "two lines: {band}"
+    );
 
     let (doc, l) = lay2("| a |\n|---|\n| text<br>$y$ |\n", 800.0);
     let text = find_text(&l, &doc, "text");
     let y = glyph_of(&l, '\u{1D466}');
     assert!(
-        y.top >= text.y + lh - 0.01,
+        y.top >= text.y + DocY::from(lh) - 0.01,
         "y below the text: {} against {}",
         y.top,
-        text.y + lh
+        text.y + DocY::from(lh)
     );
     let band = l.table_rows[1].bottom - l.table_rows[1].top;
-    assert!(band < 2.6 * lh, "no empty line: {band}");
+    assert!(band < DocY::from(2.6 * lh), "no empty line: {band}");
 
     let (doc, l) = lay2("text<br>$y$ after\n", 800.0);
     let text = find_text(&l, &doc, "text");
     let y = glyph_of(&l, '\u{1D466}');
-    assert!(y.top >= text.y + lh - 0.01, "paragraph: y below the text");
+    assert!(
+        y.top >= text.y + DocY::from(lh) - 0.01,
+        "paragraph: y below the text"
+    );
     let after = l
         .runs
         .iter()
@@ -1157,9 +1164,9 @@ fn text_after_a_formula_and_a_hard_break_starts_the_next_line() {
     );
     assert!(more.y >= x.bottom - 0.01, "below the formula");
     assert!(
-        more.y + lh <= l.table_rows[1].bottom + 0.01,
+        more.y + DocY::from(lh) <= l.table_rows[1].bottom + 0.01,
         "inside the row: {} against {}",
-        more.y + lh,
+        more.y + DocY::from(lh),
         l.table_rows[1].bottom
     );
 
@@ -1171,12 +1178,15 @@ fn text_after_a_formula_and_a_hard_break_starts_the_next_line() {
         find_word(&l, &doc, "Next"),
     );
     assert!((more.x - some.x).abs() < 1.0, "at the margin: {}", more.x);
-    assert!(more.y >= some.y + lh - 0.01, "below the first line");
     assert!(
-        next.y >= more.y + lh - 0.01,
+        more.y >= some.y + DocY::from(lh) - 0.01,
+        "below the first line"
+    );
+    assert!(
+        next.y >= more.y + DocY::from(lh) - 0.01,
         "the next paragraph below: {} against {}",
         next.y,
-        more.y + lh
+        more.y + DocY::from(lh)
     );
 }
 
@@ -1198,12 +1208,12 @@ fn a_break_that_opens_a_paragraph_leaves_a_blank_line_before_a_formula_too() {
     let plain = drop("Before\n\n<br>Line one\n");
     let formula = drop("Before\n\n<br>Line one $x$\n");
     assert!(
-        (formula - plain).abs() < 0.2 * lh,
+        (formula - plain).abs() < DocY::from(0.2 * lh),
         "as the paragraph without a formula: {formula} against {plain}"
     );
     let two = drop("Before\n\n<br><br>Line one $x$\n");
     assert!(
-        (two - formula - lh).abs() < 0.2 * lh,
+        (two - formula - DocY::from(lh)).abs() < DocY::from(0.2 * lh),
         "a second break, a second blank line: {two} against {formula}"
     );
 }
@@ -1218,13 +1228,13 @@ fn two_hard_breaks_between_two_formulas_leave_a_blank_line() {
     let one = gap("| a |\n|---|\n| $x$<br>$y$ |\n");
     let two = gap("| a |\n|---|\n| $x$<br><br>$y$ |\n");
     assert!(
-        (two - one - lh).abs() < 0.2 * lh,
+        (two - one - DocY::from(lh)).abs() < DocY::from(0.2 * lh),
         "a line more: {two} against {one}"
     );
     let two = gap("$x$<br><br>$y$\n");
     let one = gap("$x$<br>$y$\n");
     assert!(
-        (two - one - lh).abs() < 0.2 * lh,
+        (two - one - DocY::from(lh)).abs() < DocY::from(0.2 * lh),
         "in a paragraph: {two} against {one}"
     );
 }
@@ -1340,7 +1350,9 @@ fn table_columns_follow_their_alignment_marks() {
     let mut lines: Vec<f32> = l
         .rects
         .iter()
-        .filter(|r| r.color == t.blocks.table_border && r.stroke == 0.0 && r.height > r.width)
+        .filter(|r| {
+            r.color == t.blocks.table_border && r.stroke == 0.0 && r.height > DocY::from(r.width)
+        })
         .map(|r| r.x)
         .collect();
     lines.sort_by(f32::total_cmp);
@@ -1526,7 +1538,11 @@ fn link_at_returns_target_inside_run() {
         .iter()
         .find(|r| l.run_link(&doc, r).is_some())
         .unwrap();
-    let hit = l.link_at(&doc, link.x + link.width / 2.0, link.y + link.size / 2.0);
+    let hit = l.link_at(
+        &doc,
+        link.x + link.width / 2.0,
+        link.y + DocY::from(link.size / 2.0),
+    );
     assert_eq!(hit, Some("https://a.tld"));
 }
 
@@ -1598,11 +1614,11 @@ fn a_missing_inline_image_shows_its_alt_inside_the_box() {
         img.x + img.width
     );
     assert!(
-        run.baseline > img.y && run.baseline <= img.y + img.height,
+        run.baseline > img.y && run.baseline <= img.y + DocY::from(img.height),
         "on the box's line: baseline {} in {}..{}",
         run.baseline,
         img.y,
-        img.y + img.height
+        img.y + DocY::from(img.height)
     );
     let t = Theme::default_dark();
     assert!(
@@ -1716,6 +1732,488 @@ fn align_left_and_center_hold_under_a_forced_rtl_direction() {
     assert!((mid - 400.0).abs() < 2.0, "centered, mid {mid}");
 }
 
+/// The left and right ends of each visual line of `l`, top to bottom.
+fn line_spans(l: &LayoutDoc) -> Vec<(f32, f32)> {
+    let mut lines: Vec<(DocY, f32, f32)> = Vec::new();
+    for r in &l.runs {
+        match lines.iter_mut().find(|line| line.0 == r.y) {
+            Some(line) => {
+                line.1 = line.1.min(r.x);
+                line.2 = line.2.max(r.x + r.width);
+            }
+            None => lines.push((r.y, r.x, r.x + r.width)),
+        }
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines
+        .into_iter()
+        .map(|(_, left, right)| (left, right))
+        .collect()
+}
+
+/// At a zoom step the row's height is not exact in binary, and
+/// cosmic-text adds up the line tops of a paragraph in f32: a line can
+/// start a rounding above the bottom of the line before it. Each line
+/// of a centered or right-aligned paragraph is still placed on its own
+/// (the third read of Task 418, finding 1).
+#[test]
+fn each_line_of_an_aligned_paragraph_is_placed_on_its_own_at_a_zoom_step() {
+    let words: Vec<String> = (0..160)
+        .map(|i| format!("{}{i}", "x".repeat([3, 2, 12, 25, 1, 18, 1, 3][i % 8])))
+        .collect();
+    let text = words.join(" ");
+    let mut zoom = 1.0;
+    for _ in 0..5 {
+        zoom = settings::step_zoom(zoom, settings::ZOOM_STEP);
+        let c = ViewConfig { zoom, ..cfg() };
+        for (align, at) in [("center", 0.5_f32), ("right", 1.0)] {
+            let lay_at = |source: &str| {
+                let doc = markdown::parse(source);
+                let mut media = MediaCache::offline(PathBuf::from("."));
+                layout(
+                    &doc,
+                    &Theme::default_dark(),
+                    &mut fonts(),
+                    &mut media,
+                    &c,
+                    1000.0,
+                )
+            };
+            let one = lay_at(&format!("<p align=\"{align}\">x</p>"));
+            let mark = one.runs[0].x + one.runs[0].width * at;
+            let lines = line_spans(&lay_at(&format!("<p align=\"{align}\">\n{text}\n</p>\n")));
+            assert!(lines.len() > 10, "zoom {zoom}: {} lines", lines.len());
+            for (n, (left, right)) in lines.iter().enumerate() {
+                let place = left + (right - left) * at;
+                assert!(
+                    (place - mark).abs() < 1.0,
+                    "zoom {zoom}, {align}, line {n}: at {place}, not {mark}"
+                );
+            }
+        }
+    }
+}
+
+/// The left and right ends of each visual line of block `block` in `l`,
+/// top to bottom, its runs and the pills behind its inline code. A
+/// raised or lowered run has a top of its own, so the runs are grouped
+/// by baseline: a run sits at most 0.3 of the body size above its line's
+/// baseline and 0.12 below it, and the next line's baseline is 1.5 body
+/// sizes down. A pill is 0.8 of the line high, its middle about 0.35 of
+/// the body size above the baseline, and reaches 3 px past its text.
+fn line_spans_by_baseline(l: &LayoutDoc, block: usize, body: f32) -> Vec<(f32, f32)> {
+    let mut runs: Vec<&TextRun> = l.runs.iter().filter(|r| r.block == block).collect();
+    runs.sort_by(|a, b| a.baseline.total_cmp(&b.baseline));
+    let mut lines: Vec<(DocY, f32, f32)> = Vec::new();
+    for r in runs {
+        match lines.last_mut() {
+            Some(line) if r.baseline - line.0 < DocY::from(0.6 * body) => {
+                line.1 = line.1.min(r.x);
+                line.2 = line.2.max(r.x + r.width);
+            }
+            _ => lines.push((r.baseline, r.x, r.x + r.width)),
+        }
+    }
+    for rect in l.rects.iter().filter(|r| r.height < DocY::from(1.5 * body)) {
+        let middle = rect.y + rect.height / 2.0;
+        // The line's baseline here is its first run's, the highest of
+        // the line: a superscript's when one leads.
+        if let Some(line) = lines.iter_mut().find(|line| {
+            let lowest = line.0 + DocY::from(0.42 * body);
+            middle > line.0 - DocY::from(0.9 * body) && middle < lowest
+        }) {
+            line.1 = line.1.min(rect.x);
+            line.2 = line.2.max(rect.x + rect.width);
+        }
+    }
+    lines
+        .into_iter()
+        .map(|(_, left, right)| (left, right))
+        .collect()
+}
+
+/// Each line of block `block` of the layout of `body` in a centered and
+/// a right-aligned division, against the place of one word aligned the
+/// same way. The zooms are 1.0 and five steps up. A line wider than the
+/// content stays where it is, as `align_lines` leaves it: a pill reaches
+/// 3 px past the text, so a full line that starts or ends with inline
+/// code is one.
+fn assert_each_aligned_line_in_place(body: &str, notes: &str, base: ViewConfig) {
+    let mut zoom = 1.0;
+    for step in 0..6 {
+        if step > 0 {
+            zoom = settings::step_zoom(zoom, settings::ZOOM_STEP);
+        }
+        let c = ViewConfig {
+            zoom,
+            ..base.clone()
+        };
+        for (align, at) in [("center", 0.5_f32), ("right", 1.0)] {
+            let lay_at = |source: &str| {
+                let doc = markdown::parse(source);
+                let mut media = MediaCache::offline(PathBuf::from("."));
+                let l = layout(
+                    &doc,
+                    &Theme::default_dark(),
+                    &mut fonts(),
+                    &mut media,
+                    &c,
+                    1000.0,
+                );
+                (doc, l)
+            };
+            let (_, one) = lay_at(&format!("<div align=\"{align}\">\n\nx\n\n</div>\n"));
+            let mark = one.runs[0].x + one.runs[0].width * at;
+            let (_, left_one) = lay_at("x\n");
+            let (_, right_one) = lay_at("<div align=\"right\">\n\nx\n\n</div>\n");
+            let content = right_one.runs[0].x + right_one.runs[0].width - left_one.runs[0].x;
+            let (doc, l) = lay_at(&format!(
+                "<div align=\"{align}\">\n\n{body}\n\n</div>\n\n{notes}"
+            ));
+            let block = doc
+                .blocks
+                .iter()
+                .position(|b| matches!(b.kind, BlockKind::Paragraph { .. }))
+                .expect("the aligned paragraph");
+            let lines = line_spans_by_baseline(&l, block, c.body_size * zoom);
+            assert!(
+                lines.len() > 4,
+                "zoom {zoom}, {align}: {} lines",
+                lines.len()
+            );
+            let placed = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, (left, right))| right - left <= content + 0.5);
+            let mut checked = 0;
+            for (n, (left, right)) in placed {
+                let place = left + (right - left) * at;
+                assert!(
+                    (place - mark).abs() < 1.0,
+                    "zoom {zoom}, {align}, line {n} of {}: at {place}, not {mark}",
+                    lines.len()
+                );
+                checked += 1;
+            }
+            assert!(checked > 4, "zoom {zoom}, {align}: {checked} lines placed");
+        }
+    }
+}
+
+/// A raised or lowered run starts above or below its line's top, and its
+/// box reached the line before or after it: the paragraph became one
+/// group and its short last line was not aligned (the fourth read of
+/// Task 418, finding 3).
+#[test]
+fn superscripts_subscripts_and_footnote_marks_keep_each_aligned_line_in_place() {
+    let words: Vec<String> = (0..200)
+        .map(|i| match i % 6 {
+            0 => format!("x<sup>{i}</sup>"),
+            2 => format!("y<sub>{i}</sub>"),
+            4 => format!("z[^n{i}]"),
+            _ => format!("w{i}"),
+        })
+        .collect();
+    let notes: String = (0..200)
+        .filter(|i| i % 6 == 4)
+        .map(|i| format!("[^n{i}]: Note {i}.\n"))
+        .collect();
+    assert_each_aligned_line_in_place(&words.join(" "), &notes, cfg());
+}
+
+/// Inline code larger than the body text had a box of 1.5 times its own
+/// size, taller than the body's line, which reached the next line (the
+/// fourth read of Task 418, finding 4).
+#[test]
+fn larger_inline_code_keeps_each_aligned_line_in_place() {
+    let words: Vec<String> = (0..150)
+        .map(|i| match i % 3 {
+            0 => format!("`code {i}`"),
+            1 => format!("text{i} more"),
+            _ => format!("plain{i}"),
+        })
+        .collect();
+    let base = ViewConfig {
+        body_size: 14.0,
+        code_size: 20.0,
+        ..cfg()
+    };
+    assert_each_aligned_line_in_place(&words.join(" "), "", base);
+}
+
+/// The runs whose box was right keep it, to the bit: a plain run of the
+/// text, a list's marker and a code line have no rise and a line height
+/// of 1.5 times their size, the box `align_lines` read before Task 429.
+#[test]
+fn plain_runs_markers_and_code_lines_keep_their_box_for_alignment() {
+    let doc = markdown::parse(
+        "A plain line with **bold** and *italic* words.\n\n- an item\n- another\n\n1. first\n\n```rust\nfn main() {}\n```\n",
+    );
+    let l = lay_doc(&doc, 800.0, &mut fonts());
+    assert!(l.runs.len() > 8, "{} runs", l.runs.len());
+    for r in &l.runs {
+        assert_eq!(r.rise, 0.0, "{:?}", l.run_text(&doc, r));
+        assert_eq!(
+            r.line_height.to_bits(),
+            (metrics::LINE_HEIGHT * r.size).to_bits(),
+            "{:?}",
+            l.run_text(&doc, r)
+        );
+    }
+}
+
+/// A book's centered paragraph with superscripts, the common shape of a
+/// book's footnote marks, goes through the same alignment.
+#[test]
+fn a_book_s_centered_paragraph_with_superscripts_keeps_each_line_in_place() {
+    let words: Vec<String> = (0..200)
+        .map(|i| match i % 5 {
+            0 => format!("x<sup>{i}</sup>"),
+            2 => format!("y<sub>{i}</sub>"),
+            _ => format!("w{i}"),
+        })
+        .collect();
+    let css = "p { text-align: center }";
+    let one = lay_book(css, "<html><body><p>x</p></body></html>", 1000.0);
+    let mark = one.runs[0].x + one.runs[0].width * 0.5;
+    let l = lay_book(
+        css,
+        &format!("<html><body><p>{}</p></body></html>", words.join(" ")),
+        1000.0,
+    );
+    let lines = line_spans_by_baseline(&l, l.runs[0].block, cfg().body_size);
+    assert!(lines.len() > 4, "{} lines", lines.len());
+    for (n, (left, right)) in lines.iter().enumerate() {
+        let place = (left + right) / 2.0;
+        assert!(
+            (place - mark).abs() < 1.0,
+            "line {n} of {}: at {place}, not {mark}",
+            lines.len()
+        );
+    }
+}
+
+/// The text of each visual line of `l`, its runs joined in order, top
+/// to bottom, with the line's top.
+fn line_texts(l: &LayoutDoc, doc: &Document) -> Vec<(DocY, String)> {
+    let mut lines: Vec<(DocY, String)> = Vec::new();
+    for r in &l.runs {
+        let text = l.run_text(doc, r).trim();
+        match lines.iter_mut().find(|line| line.0 == r.y) {
+            Some(line) => {
+                line.1.push(' ');
+                line.1.push_str(text);
+            }
+            None => lines.push((r.y, text.to_string())),
+        }
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines
+}
+
+/// A paragraph past the cap of pieces is shaped in chunks. A chunk's
+/// last line is shaped again at the head of the next one, so no line
+/// ends short where a chunk ends (Task 428).
+#[test]
+fn a_paragraph_past_the_cap_of_pieces_has_no_short_line_at_its_cuts() {
+    let source = vec!["[word](x)"; 2000].join(" ");
+    let (doc, l) = lay2(&source, 1000.0);
+    let lines = line_texts(&l, &doc);
+    let words: Vec<usize> = lines
+        .iter()
+        .map(|(_, text)| text.split_whitespace().count())
+        .collect();
+    assert_eq!(words.iter().sum::<usize>(), 2000);
+    let full = words[0];
+    for (n, count) in words[..words.len() - 1].iter().enumerate() {
+        assert_eq!(*count, full, "line {n} holds {count} words, not {full}");
+    }
+}
+
+/// A plain paragraph is one piece. Over 64 KB it is shaped in chunks
+/// cut inside that piece: the runs still read its text once and in
+/// order, each line is full but the last, and the rows are evenly
+/// spaced (Task 428).
+#[test]
+fn a_paragraph_of_one_huge_piece_reads_as_one_paragraph() {
+    // Numbered words: a run that points at other bytes reads another
+    // number.
+    let words: Vec<String> = (0..25_000).map(|n| format!("w{n:06}")).collect();
+    let source: String = words
+        .chunks(16)
+        .map(|line| format!("{}\n", line.join(" ")))
+        .collect();
+    let (doc, l) = lay2(&source, 1000.0);
+    let lines = line_texts(&l, &doc);
+    let read: Vec<&str> = lines
+        .iter()
+        .flat_map(|(_, text)| text.split_whitespace())
+        .collect();
+    assert!(read == words, "the words read back differ from the words");
+    let full = lines[0].1.split_whitespace().count();
+    for (n, (_, text)) in lines[..lines.len() - 1].iter().enumerate() {
+        let count = text.split_whitespace().count();
+        assert_eq!(count, full, "line {n} holds {count} words, not {full}");
+    }
+    let gap = lines[1].0 - lines[0].0;
+    for pair in lines.windows(2) {
+        assert!(
+            (pair[1].0 - pair[0].0 - gap).abs() < 0.01,
+            "a gap of {} at {}, not {gap}",
+            pair[1].0 - pair[0].0,
+            pair[0].0
+        );
+    }
+}
+
+/// The cut of a chunk falls on a character boundary: a cut inside a
+/// character of several bytes moves back to its first byte, and the
+/// characters read back whole and in order (Task 428).
+#[test]
+fn a_huge_paragraph_of_wide_characters_reads_back_whole() {
+    let line = format!("{}\n", ["été", "€uro", "ﬁn"].repeat(6).join(" "));
+    let body = line.repeat(100_000 / line.len());
+    // The first chunk ends at 64 KB: a short word in front puts that
+    // byte inside a character.
+    let source = (1..8)
+        .map(|n| format!("{} {body}", "x".repeat(n)))
+        .find(|s| !s.is_char_boundary(65_536))
+        .unwrap();
+    let (doc, l) = lay2(&source, 1000.0);
+    let read: String = line_texts(&l, &doc)
+        .iter()
+        .flat_map(|(_, text)| text.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    let written: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(read == written, "the text read back differs from the text");
+}
+
+/// A justified paragraph over 64 KB: each line but the last reaches
+/// the right edge, the lines at the cuts of the chunks too (Task 428).
+#[test]
+fn a_huge_justified_paragraph_keeps_its_lines_justified() {
+    let line = format!("{}\n", ["word", "a", "longer", "of"].repeat(5).join(" "));
+    let source = line.repeat(120_000 / line.len());
+    let doc = markdown::parse(source.as_str());
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    let c = ViewConfig {
+        justify: true,
+        ..cfg()
+    };
+    let l = layout(
+        &doc,
+        &Theme::default_dark(),
+        &mut fonts(),
+        &mut media,
+        &c,
+        1000.0,
+    );
+    let lines = line_spans(&l);
+    let right = lines[0].1;
+    for (n, (_, end)) in lines[..lines.len() - 1].iter().enumerate() {
+        assert!(
+            (end - right).abs() < 1.0,
+            "line {n} ends at {end}, not {right}"
+        );
+    }
+}
+
+/// The number of rows of `l` with a run on the model bytes `from..to`.
+fn rows_holding(l: &LayoutDoc, from: u32, to: u32) -> usize {
+    let mut tops: Vec<DocY> = l
+        .runs
+        .iter()
+        .filter_map(|r| match r.text {
+            TextRef::Model { start, len } if start < to && start + len > from => Some(r.y),
+            _ => None,
+        })
+        .collect();
+    tops.sort_by(|a, b| a.total_cmp(b));
+    tops.dedup();
+    tops.len()
+}
+
+/// A cluster of 70 KB, emoji joined by ZWJ, fills the first chunk from
+/// its first byte, and no line after the first starts on a byte of its
+/// own: the chunk keeps its lines, the next chunk starts at the cut, the
+/// layout ends, and each emoji is drawn once (Task 428, finding 1 of its
+/// read, and finding 3 of the read of its correction).
+#[test]
+fn a_joined_emoji_chain_longer_than_a_chunk_is_laid_out_once() {
+    let source = format!("{}😀", "😀\u{200d}".repeat(10_000));
+    let (_, l) = lay2(&source, 1000.0);
+    // Each row of the cluster draws its own emoji: a row dropped or
+    // drawn twice changes the sum of the widths.
+    let (_, one) = lay2("😀", 1000.0);
+    let emoji = one.runs[0].width;
+    let drawn: f32 = l.runs.iter().map(|r| r.width).sum();
+    assert!(
+        (drawn - 10_001.0 * emoji).abs() < emoji / 2.0,
+        "the rows draw {drawn} px of emoji, not {}",
+        10_001.0 * emoji
+    );
+    // The rows of one cluster all point at its bytes: the ranges, each
+    // taken once and in order, cover the paragraph.
+    let mut ranges: Vec<(u32, u32)> = l
+        .runs
+        .iter()
+        .filter_map(|r| match r.text {
+            TextRef::Model { start, len } => Some((start, start + len)),
+            TextRef::Side { .. } => None,
+        })
+        .collect();
+    ranges.sort();
+    ranges.dedup();
+    let mut at = 0;
+    for (start, end) in ranges {
+        assert_eq!(start, at, "bytes {start}..{end} after byte {at}");
+        at = end;
+    }
+    assert_eq!(at as usize, source.len());
+}
+
+/// A cluster wider than a line, emoji joined by ZWJ, crosses the cut
+/// of a chunk: the next chunk starts at the cluster's first row, and
+/// the cluster takes as many rows as alone in a short paragraph, none
+/// drawn twice (Task 428, finding 2 of its read).
+#[test]
+fn a_joined_emoji_chain_across_a_cut_is_drawn_once() {
+    let words: String = (0..9_290).map(|n| format!("w{n:05} ")).collect();
+    let chain = format!("{}😀", "😀\u{200d}".repeat(199));
+    let tail: String = (0..1_000).map(|n| format!(" t{n:05}")).collect();
+    assert!(words.len() < 65_536 && words.len() + chain.len() > 65_536);
+    let (_, l) = lay2(&format!("{words}{chain}{tail}"), 1000.0);
+    let (_, alone) = lay2(&format!("{chain}{tail}"), 1000.0);
+    let (at, len) = (words.len() as u32, chain.len() as u32);
+    assert_eq!(
+        rows_holding(&l, at, at + len),
+        rows_holding(&alone, 0, len),
+        "the rows of the chain, against the chain alone"
+    );
+}
+
+/// One unbroken word over 64 KB wraps letter by letter, each row
+/// starting on the byte where the row before it ends: a chunk stops at
+/// such a row, and no row is short at the cut (Task 428, finding 3 of
+/// the read of its correction).
+#[test]
+fn an_unbroken_word_across_a_cut_has_no_short_row() {
+    let source = "a".repeat(100_000);
+    let (doc, l) = lay2(&source, 1000.0);
+    let lines = line_texts(&l, &doc);
+    let full = lines[0].1.len();
+    for (n, (_, text)) in lines[..lines.len() - 1].iter().enumerate() {
+        assert_eq!(
+            text.len(),
+            full,
+            "row {n} holds {} letters, not {full}",
+            text.len()
+        );
+    }
+    let letters: usize = lines.iter().map(|(_, text)| text.len()).sum();
+    assert_eq!(letters, source.len());
+}
+
 #[test]
 fn inline_badge_joins_the_text_line() {
     let (doc, l) = lay2(
@@ -1730,7 +2228,7 @@ fn inline_badge_joins_the_text_line() {
     let img = &l.images[0];
     assert!(img.x >= text.x + text.width - 1.0, "badge after the text");
     assert!(
-        img.y >= text.y - 1.0 && img.y + img.height <= text.y + 34.0,
+        img.y >= text.y - 1.0 && img.y + DocY::from(img.height) <= text.y + 34.0,
         "badge inside the text line box"
     );
 }
@@ -1900,7 +2398,7 @@ fn math_glyphs_reach_the_pixels() {
     let bgpx = oryx::paint::pixel(bg.r, bg.g, bg.b);
     // Ink lands somewhere in the box around the first glyph's baseline.
     let mut inked = false;
-    for y in (g.y - g.size) as usize..(g.y + 0.4 * g.size) as usize {
+    for y in (g.y - DocY::from(g.size)) as usize..(g.y + DocY::from(0.4 * g.size)) as usize {
         for x in g.x as usize..(g.x + 2.0 * g.size) as usize {
             if pixels[y * 800 + x] != bgpx {
                 inked = true;
@@ -1970,8 +2468,8 @@ fn quote_region_paints_without_seam() {
             .filter(|r| r.color == t.blocks.quote_bg)
             .collect();
         assert_eq!(panels.len(), 2, "zoom {zoom}");
-        let top = panels.iter().map(|r| r.y).fold(f32::MAX, f32::min);
-        let bottom = panels.iter().map(|r| r.y + r.height).fold(0.0, f32::max);
+        let top = panels.iter().map(|r| r.y).fold(DocY::MAX, DocY::min);
+        let bottom = panels.iter().map(|r| r.y + r.height).fold(0.0, DocY::max);
         let pixels = oryx::paint::band(&l, &doc, &t, &mut fonts(), &mut media, &[], 0.0, 800, 900);
         let bg = t.surface.background;
         let bgpx = oryx::paint::pixel(bg.r, bg.g, bg.b);
@@ -2292,7 +2790,7 @@ fn height_grows_to_the_complete_height() {
     let whole = lay_doc(&doc, 800.0, &mut fonts);
     let mut media = MediaCache::offline(PathBuf::from("."));
     let (mut out, mut pass) = layout_begin(&doc, &cfg(), 800.0);
-    let mut previous = 0.0_f32;
+    let mut previous: DocY = 0.0;
     loop {
         let done = layout_step(
             &doc,
@@ -2344,7 +2842,7 @@ fn a_partial_code_panel_covers_the_placed_lines() {
         .find(|r| r.color == theme.blocks.code_bg)
         .expect("no partial code panel");
     let last = out.runs.last().expect("no placed run");
-    let bottom = last.y + metrics::LINE_HEIGHT * last.size;
+    let bottom = last.y + DocY::from(metrics::LINE_HEIGHT * last.size);
     assert!(
         panel.y + panel.height >= bottom,
         "panel stops above the lines it holds"
@@ -2435,13 +2933,14 @@ fn the_y_index_never_misses_an_element() {
         lay.index_more();
         assert!(lay.height > 2000.0, "the tour is tall enough to matter");
         let slices = 37;
-        let step = lay.height / slices as f32;
+        let step = lay.height / DocY::from(slices as f32);
         for i in 0..slices {
-            let y0 = step * i as f32;
+            let y0 = step * DocY::from(i as f32);
             let y1 = y0 + 300.0;
             let (head, tail) = lay.runs_in(y0, y1);
             for (index, run) in lay.runs.iter().enumerate() {
-                let touches = run.y <= y1 && run.y + metrics::LINE_HEIGHT * run.size >= y0;
+                let touches =
+                    run.y <= y1 && run.y + DocY::from(metrics::LINE_HEIGHT * run.size) >= y0;
                 assert!(
                     !touches || head.contains(&index) || tail.contains(&index),
                     "run {index} missed at width {width} slice {i}"
@@ -2464,7 +2963,7 @@ fn the_y_index_never_misses_an_element() {
             }
             let (image_head, image_tail) = lay.images_in(y0, y1);
             for (index, image) in lay.images.iter().enumerate() {
-                let touches = image.y <= y1 && image.y + image.height >= y0;
+                let touches = image.y <= y1 && image.y + DocY::from(image.height) >= y0;
                 assert!(
                     !touches || image_head.contains(&index) || image_tail.contains(&index),
                     "image {index} missed at width {width} slice {i}"
@@ -3258,9 +3757,9 @@ fn search_matches_need_no_layout() {
 
 /// The paint band at a scroll position: the viewport plus two viewport
 /// heights each side, clamped the way the band cache clamps it.
-fn band_at(scroll: f32, vh: f32, height: f32) -> (f32, f32) {
-    let band_h = 5.0 * vh;
-    let top = (scroll - 2.0 * vh).clamp(0.0, (height - band_h).max(0.0));
+fn band_at(scroll: DocY, vh: f32, height: DocY) -> (DocY, DocY) {
+    let band_h = DocY::from(5.0 * vh);
+    let top = (scroll - DocY::from(2.0 * vh)).clamp(0.0, (height - band_h).max(0.0));
     (top, (top + band_h).min(height))
 }
 
@@ -3269,7 +3768,7 @@ fn windowed_doc(
     doc: &Document,
     width: f32,
     fonts: &mut FontStore,
-    scroll: f32,
+    scroll: DocY,
     vh: f32,
 ) -> LayoutDoc {
     let mut media = MediaCache::offline(PathBuf::from("."));
@@ -3288,7 +3787,7 @@ fn windowed_doc(
     out
 }
 
-fn slide_to(doc: &Document, fonts: &mut FontStore, lay: &mut LayoutDoc, scroll: f32, vh: f32) {
+fn slide_to(doc: &Document, fonts: &mut FontStore, lay: &mut LayoutDoc, scroll: DocY, vh: f32) {
     let mut media = MediaCache::offline(PathBuf::from("."));
     window_to(
         doc,
@@ -3307,10 +3806,10 @@ fn slide_to(doc: &Document, fonts: &mut FontStore, lay: &mut LayoutDoc, scroll: 
 /// Every field of a run with its references resolved, so two layouts
 /// compare across their private side buffers and family tables.
 type RunKey = (
+    u64,
     u32,
     u32,
-    u32,
-    u32,
+    u64,
     u32,
     u16,
     bool,
@@ -3321,7 +3820,7 @@ type RunKey = (
     String,
 );
 
-fn run_keys_in(lay: &LayoutDoc, doc: &Document, y0: f32, y1: f32) -> Vec<RunKey> {
+fn run_keys_in(lay: &LayoutDoc, doc: &Document, y0: DocY, y1: DocY) -> Vec<RunKey> {
     let mut keys: Vec<RunKey> = lay
         .runs
         .iter()
@@ -3347,9 +3846,9 @@ fn run_keys_in(lay: &LayoutDoc, doc: &Document, y0: f32, y1: f32) -> Vec<RunKey>
     keys
 }
 
-type RectKey = (u32, u32, u32, u32, (u8, u8, u8, u8), u32, u32, u32);
+type RectKey = (u64, u32, u32, u64, (u8, u8, u8, u8), u32, u32, u32);
 
-fn rect_keys_in(lay: &LayoutDoc, y0: f32, y1: f32) -> Vec<RectKey> {
+fn rect_keys_in(lay: &LayoutDoc, y0: DocY, y1: DocY) -> Vec<RectKey> {
     let mut keys: Vec<RectKey> = lay
         .rects
         .iter()
@@ -3371,11 +3870,11 @@ fn rect_keys_in(lay: &LayoutDoc, y0: f32, y1: f32) -> Vec<RectKey> {
     keys
 }
 
-fn image_keys_in(lay: &LayoutDoc, y0: f32, y1: f32) -> Vec<(String, u32, u32, u32, u32)> {
-    let mut keys: Vec<(String, u32, u32, u32, u32)> = lay
+fn image_keys_in(lay: &LayoutDoc, y0: DocY, y1: DocY) -> Vec<(String, u32, u64, u32, u32)> {
+    let mut keys: Vec<(String, u32, u64, u32, u32)> = lay
         .images
         .iter()
-        .filter(|i| i.y < y1 && i.y + i.height > y0)
+        .filter(|i| i.y < y1 && i.y + DocY::from(i.height) > y0)
         .map(|i| {
             (
                 i.src.clone(),
@@ -3396,7 +3895,7 @@ fn assert_band_covered(
     windowed: &LayoutDoc,
     full: &LayoutDoc,
     doc: &Document,
-    scroll: f32,
+    scroll: DocY,
     vh: f32,
     what: &str,
 ) {
@@ -3429,9 +3928,9 @@ fn a_windowed_pass_covers_the_band_bit_for_bit() {
     let doc = tour_doc();
     let mut fonts = fonts();
     let full = lay_doc(&doc, 800.0, &mut fonts);
-    let vh = full.height / 30.0;
+    let vh = (full.height / 30.0) as f32;
     for frac in [0.0_f32, 0.4, 0.8] {
-        let scroll = (full.height * frac).min(full.height - vh);
+        let scroll = (full.height * DocY::from(frac)).min(full.height - DocY::from(vh));
         let windowed = windowed_doc(&doc, 800.0, &mut fonts, scroll, vh);
         assert_eq!(
             windowed.height, full.height,
@@ -3467,13 +3966,13 @@ fn sliding_the_window_reproduces_evicted_geometry() {
     let doc = tour_doc();
     let mut fonts = fonts();
     let full = lay_doc(&doc, 800.0, &mut fonts);
-    let vh = full.height / 30.0;
+    let vh = (full.height / 30.0) as f32;
     let mut windowed = windowed_doc(&doc, 800.0, &mut fonts, 0.0, vh);
     let (top0, top1) = band_at(0.0, vh, full.height);
     let before = run_keys_in(&windowed, &doc, top0, top1);
     assert!(!before.is_empty(), "the top band is materialized");
 
-    let bottom = full.height - vh;
+    let bottom = full.height - DocY::from(vh);
     slide_to(&doc, &mut fonts, &mut windowed, bottom, vh);
     assert_band_covered(&windowed, &full, &doc, bottom, vh, "after the slide down");
     assert!(
@@ -3495,10 +3994,10 @@ fn height_and_anchors_hold_wherever_the_window_sits() {
     let doc = tour_doc();
     let mut fonts = fonts();
     let full = lay_doc(&doc, 800.0, &mut fonts);
-    let vh = full.height / 30.0;
+    let vh = (full.height / 30.0) as f32;
     let mut windowed = windowed_doc(&doc, 800.0, &mut fonts, 0.0, vh);
     for frac in [0.15_f32, 0.35, 0.55, 0.75, 0.95] {
-        let scroll = (full.height * frac).min(full.height - vh);
+        let scroll = (full.height * DocY::from(frac)).min(full.height - DocY::from(vh));
         slide_to(&doc, &mut fonts, &mut windowed, scroll, vh);
         assert_eq!(
             windowed.height, full.height,
@@ -3544,7 +4043,7 @@ fn a_code_file_windows_by_line_range() {
     let doc = markdown::parse(source.as_str());
     let mut fonts = fonts();
     let full = lay_doc(&doc, 700.0, &mut fonts);
-    let vh = full.height / 30.0;
+    let vh = (full.height / 30.0) as f32;
     let scroll = full.height * 0.5;
     let windowed = windowed_doc(&doc, 700.0, &mut fonts, scroll, vh);
     assert_eq!(
@@ -3568,7 +4067,7 @@ fn a_code_file_windows_by_line_range() {
     // never the lines between the old window and the new.
     let mut sliding = windowed_doc(&doc, 700.0, &mut fonts, 0.0, vh);
     for frac in [0.5_f32, 1.0, 0.25] {
-        let stop = (full.height * frac).clamp(0.0, full.height - vh);
+        let stop = (full.height * DocY::from(frac)).clamp(0.0, full.height - DocY::from(vh));
         slide_to(&doc, &mut fonts, &mut sliding, stop, vh);
         assert!(
             sliding.code_lines.len() * 2 < full.code_lines.len(),
@@ -3632,8 +4131,8 @@ fn a_cold_highlight_arrival_is_a_model_only_no_op() {
         .iter()
         .filter(|r| r.block == code_block)
         .map(|r| r.y)
-        .fold(f32::MAX, f32::min);
-    let scroll = code_top.clamp(0.0, full.height - vh);
+        .fold(DocY::MAX, DocY::min);
+    let scroll = code_top.clamp(0.0, full.height - DocY::from(vh));
     slide_to(&doc, &mut fonts, &mut windowed, scroll, vh);
     assert_band_covered(
         &windowed,
@@ -3650,7 +4149,7 @@ fn a_pooled_slide_matches_the_serial_window() {
     let doc = tour_doc();
     let mut fonts = fonts();
     let full = lay_doc(&doc, 800.0, &mut fonts);
-    let vh = full.height / 30.0;
+    let vh = (full.height / 30.0) as f32;
     let pool = std::sync::Arc::new(ShapePool::new(3, &fonts.seed()));
     let mut media = MediaCache::offline(PathBuf::from("."));
     let (mut windowed, mut pass) = layout_begin(&doc, &cfg(), 800.0);
@@ -3681,10 +4180,10 @@ fn a_pooled_slide_matches_the_serial_window() {
         vh,
         false,
     );
-    let viewport = run_keys_in(&windowed, &doc, mid, mid + vh);
+    let viewport = run_keys_in(&windowed, &doc, mid, mid + DocY::from(vh));
     assert_eq!(
         viewport,
-        run_keys_in(&full, &doc, mid, mid + vh),
+        run_keys_in(&full, &doc, mid, mid + DocY::from(vh)),
         "the viewport fill"
     );
     assert!(!viewport.is_empty(), "the viewport holds runs");
@@ -3816,7 +4315,7 @@ fn zoom_rebuilds_the_table() {
         ..ViewConfig::default()
     };
     let full2 = layout(&doc, &theme(), &mut fonts, &mut media, &z2, 800.0);
-    let vh = full2.height / 30.0;
+    let vh = (full2.height / 30.0) as f32;
     let (mut windowed2, mut pass) = layout_begin(&doc, &z2, 800.0);
     pass.retain_around(0.0, vh);
     layout_more(
@@ -3852,7 +4351,7 @@ fn approx_top_answers_cold_positions() {
     let doc = tour_doc();
     let mut fonts = fonts();
     let full = lay_doc(&doc, 800.0, &mut fonts);
-    let vh = full.height / 30.0;
+    let vh = (full.height / 30.0) as f32;
     let windowed = windowed_doc(&doc, 800.0, &mut fonts, 0.0, vh);
     let deep_run = full
         .runs
@@ -3876,7 +4375,7 @@ fn approx_top_answers_cold_positions() {
                 .is_some_and(|s| s.script != SpanScript::None)
         })
         .map(|r| r.y)
-        .fold(f32::MAX, f32::min);
+        .fold(DocY::MAX, DocY::min);
     let approx = windowed
         .approx_top(deep_run.block, 0)
         .expect("the table answers a cold block");
@@ -3892,13 +4391,19 @@ fn approx_top_answers_cold_positions() {
     source.push_str("```\n");
     let code = markdown::parse(source.as_str());
     let code_full = lay_doc(&code, 700.0, &mut fonts);
-    let code_windowed = windowed_doc(&code, 700.0, &mut fonts, 0.0, code_full.height / 30.0);
+    let code_windowed = windowed_doc(
+        &code,
+        700.0,
+        &mut fonts,
+        0.0,
+        (code_full.height / 30.0) as f32,
+    );
     let line_top = code_full
         .runs
         .iter()
         .filter(|r| r.span == 300)
         .map(|r| r.y)
-        .fold(f32::MAX, f32::min);
+        .fold(DocY::MAX, DocY::min);
     assert_eq!(
         code_windowed.approx_top(0, 300),
         Some(line_top),
@@ -3932,8 +4437,8 @@ fn model_selection_survives_recolor_and_relayout() {
 
 fn assert_math_clear_of_text(l: &LayoutDoc) {
     for g in &l.math_glyphs {
-        let g_top = g.y - 0.8 * g.size;
-        let g_bottom = g.y + 0.2 * g.size;
+        let g_top = g.y - DocY::from(0.8 * g.size);
+        let g_bottom = g.y + DocY::from(0.2 * g.size);
         // Stretched bars and assembly pieces are far narrower than an em.
         let g_width = match g.ch {
             Some('|') | Some('\u{2016}') | None => 0.15 * g.size,
@@ -3941,8 +4446,8 @@ fn assert_math_clear_of_text(l: &LayoutDoc) {
         };
         for r in &l.runs {
             let x_overlap = g.x < r.x + r.width - 2.0 && r.x < g.x + g_width - 2.0;
-            let r_top = r.baseline - 0.75 * r.size;
-            let r_bottom = r.baseline + 0.2 * r.size;
+            let r_top = r.baseline - DocY::from(0.75 * r.size);
+            let r_bottom = r.baseline + DocY::from(0.2 * r.size);
             let y_overlap = g_top < r_bottom - 2.0 && r_top < g_bottom - 2.0;
             assert!(
                 !(x_overlap && y_overlap),
@@ -4033,7 +4538,7 @@ continuation is deliberately long enough that it cannot merge back as a \
 single line and must wrap onto several more lines below the equation.";
     let (doc, l) = lay2(src, 700.0);
     assert!(!l.math_glyphs.is_empty(), "the equation typesets");
-    let eq_base = l.math_glyphs.iter().map(|g| g.y).fold(0.0, f32::max);
+    let eq_base = l.math_glyphs.iter().map(|g| g.y).fold(0.0, DocY::max);
     let eq_end = l.math_glyphs.iter().map(|g| g.x).fold(0.0, f32::max);
     let period = l
         .runs
@@ -4055,12 +4560,12 @@ equation baseline {}",
         .runs
         .iter()
         .filter(|r| {
-            r.baseline > eq_base + 2.0 || (r.x >= eq_end && (r.baseline - eq_base).abs() < 2.0)
+            r.baseline > (eq_base + 2.0) || (r.x >= eq_end && (r.baseline - eq_base).abs() < 2.0)
         })
         .collect();
     after.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
     assert!(
-        after.iter().any(|r| r.baseline > eq_base + 2.0),
+        after.iter().any(|r| r.baseline > (eq_base + 2.0)),
         "the long chunk wraps below"
     );
     let read: Vec<&str> = after.iter().map(|r| l.run_text(&doc, r)).collect();
@@ -4089,7 +4594,7 @@ fn flow_lines_stay_ordered_after_a_row_break() {
                     let x_overlap = g.x < r.x + r.width - 2.0 && r.x < g.x + g.size - 2.0;
                     let dy = (r.baseline - g.y).abs();
                     assert!(
-                        !(x_overlap && dy > 4.0 && dy < 0.7 * lh),
+                        !(x_overlap && dy > 4.0 && dy < DocY::from(0.7 * lh)),
                         "collision at zoom {zoom} width {width}: glyph y={} vs run y={} x={}..{}",
                         g.y,
                         r.baseline,
@@ -4120,9 +4625,9 @@ fn justified_paragraph_fills_the_line_and_leaves_the_last_natural() {
         &just_cfg,
         700.0,
     );
-    let first_y = plain.runs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
-    let last_y = plain.runs.iter().map(|r| r.y).fold(f32::MIN, f32::max);
-    let right = |l: &LayoutDoc, y: f32| {
+    let first_y = plain.runs.iter().map(|r| r.y).fold(DocY::MAX, DocY::min);
+    let last_y = plain.runs.iter().map(|r| r.y).fold(DocY::MIN, DocY::max);
+    let right = |l: &LayoutDoc, y: DocY| {
         l.runs
             .iter()
             .filter(|r| (r.y - y).abs() < 0.5)
@@ -4158,7 +4663,7 @@ fn justified_word_runs_stay_byte_contiguous() {
         &just_cfg,
         700.0,
     );
-    let first_y = laid.runs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+    let first_y = laid.runs.iter().map(|r| r.y).fold(DocY::MAX, DocY::min);
     let mut line: Vec<&TextRun> = laid
         .runs
         .iter()
@@ -4211,7 +4716,7 @@ fn justify_leaves_headings_and_code_natural() {
         .collect();
     assert_eq!(untouched.len(), 2, "the fixture has a heading and a fence");
     for index in untouched {
-        let geo = |l: &LayoutDoc| -> Vec<(f32, f32, f32)> {
+        let geo = |l: &LayoutDoc| -> Vec<(f32, DocY, f32)> {
             l.runs
                 .iter()
                 .filter(|r| r.block == index)
@@ -4371,10 +4876,26 @@ fn typing_keeps_every_line_through_the_pooled_pass() {
 
 /// The app's windowed layout of a file document: begin, retain around
 /// the scroll, complete, slide the window there.
-fn windowed(doc: &Document, width: f32, scroll: f32, viewport: f32) -> LayoutDoc {
+fn windowed(doc: &Document, width: f32, scroll: DocY, viewport: f32) -> LayoutDoc {
+    windowed_as(doc, None, width, scroll, viewport)
+}
+
+/// `windowed`, the long lines cut in the pieces `pieces` holds: an edit
+/// cuts again the pieces it touches alone, so the pieces of an edited
+/// line are not those a pass cuts from the line's start.
+fn windowed_as(
+    doc: &Document,
+    pieces: Option<&LayoutDoc>,
+    width: f32,
+    scroll: DocY,
+    viewport: f32,
+) -> LayoutDoc {
     let mut fonts = fonts();
     let mut media = MediaCache::offline(PathBuf::from("."));
     let (mut out, mut pass) = layout_begin(doc, &cfg(), width);
+    if let Some(pieces) = pieces {
+        out.adopt_pieces(pieces);
+    }
     pass.retain_around(scroll, viewport);
     layout_more(
         doc,
@@ -4415,7 +4936,7 @@ fn fast_keystroke(
     lay: &mut LayoutDoc,
     range: std::ops::Range<usize>,
     text: &str,
-    scroll: f32,
+    scroll: DocY,
     viewport: f32,
 ) {
     let removed = doc.source[range.clone()].matches('\n').count();
@@ -4424,6 +4945,7 @@ fn fast_keystroke(
     let new_touched = start_line..start_line + text.matches('\n').count() + 1;
     let mut current = doc.source.to_string();
     current.replace_range(range.clone(), text);
+    let edit = range.start..range.start + text.len();
     let (old_lines, new_lines) =
         oryx::edit::splice_document(doc, &current, range, new_touched.clone())
             .expect("a file document splices");
@@ -4437,7 +4959,8 @@ fn fast_keystroke(
             &cfg(),
             0,
             old_lines,
-            new_lines
+            new_lines,
+            edit
         ),
         "a placed code entry takes the splice"
     );
@@ -4469,6 +4992,158 @@ fn fast_keystroke(
     {
         highlights.clone_from(spliced);
     }
+}
+
+/// A text file with this text, loaded as the app loads it.
+fn text_file(name: &str, text: &str) -> Document {
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, text).unwrap();
+    let doc = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    doc
+}
+
+/// One edit as a key makes it, the model splice then the layout
+/// splice: whether the layout took it.
+fn layout_takes(
+    doc: &mut Document,
+    lay: &mut LayoutDoc,
+    range: std::ops::Range<usize>,
+    text: &str,
+) -> bool {
+    let start_line = doc.source[..range.start].matches('\n').count();
+    let new_touched = start_line..start_line + text.matches('\n').count() + 1;
+    let mut current = doc.source.to_string();
+    current.replace_range(range.clone(), text);
+    let edit = range.start..range.start + text.len();
+    let (old_lines, new_lines) = oryx::edit::splice_document(doc, &current, range, new_touched)
+        .expect("a file document splices");
+    oryx::layout::edit_code_lines(
+        lay,
+        doc,
+        &theme(),
+        &mut fonts(),
+        &cfg(),
+        0,
+        old_lines,
+        new_lines,
+        edit,
+    )
+}
+
+/// A line of 64 bytes with its line break.
+const LINE_64: &str = "the channel of the evening news, in high definition, number 042\n";
+
+/// Replace All reaches the page as the one range that covers its
+/// matches. From the first line of a big file to its last, the key
+/// would shape each line between them on the window's thread: over
+/// the key's budget the layout leaves the edit to a new pass.
+#[test]
+fn an_edit_over_the_keys_budget_is_left_to_a_new_pass() {
+    assert_eq!(LINE_64.len(), 64);
+    let budget = oryx::layout::KEY_SHAPE_BYTES;
+    // Many short lines, a quarter over the budget.
+    let base = LINE_64.repeat(budget / 64 * 5 / 4);
+    let mut doc = text_file("oryx_key_budget_lines.txt", &base);
+    let mut lay = windowed(&doc, 800.0, 0.0, 600.0);
+    let range = 4..base.len() - 10;
+    let text = base[range.clone()].replace("channel", "station");
+    assert!(
+        !layout_takes(&mut doc, &mut lay, range, &text),
+        "the lines from the first match to the last are over the budget"
+    );
+    // One line twice the budget, in pieces: a comma replaced from its
+    // start to its end.
+    let base = format!("{}\n", "ab, ".repeat(budget / 2));
+    let mut doc = text_file("oryx_key_budget_line.txt", &base);
+    let mut lay = windowed(&doc, 800.0, 0.0, 600.0);
+    let range = 2..base.len() - 3;
+    let text = base[range.clone()].replace(',', ";");
+    assert!(
+        !layout_takes(&mut doc, &mut lay, range, &text),
+        "the pieces from the first match to the last are over the budget"
+    );
+}
+
+/// Under the budget an edit of many lines is spliced as before, and
+/// the layout is the one a fresh pass gives. A letter typed in a line
+/// of megabytes shapes its piece alone, whatever the line's size.
+#[test]
+fn an_edit_at_the_keys_budget_is_spliced() {
+    let budget = oryx::layout::KEY_SHAPE_BYTES;
+    let base = LINE_64.repeat(budget / 64 * 3 / 4);
+    let mut doc = text_file("oryx_key_budget_under.txt", &base);
+    let mut lay = windowed(&doc, 800.0, 0.0, 600.0);
+    let range = 4..base.len() - 10;
+    let text = base[range.clone()].replace("channel", "station");
+    assert!(layout_takes(&mut doc, &mut lay, range, &text));
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    window_to(
+        &doc,
+        &theme(),
+        &mut fonts(),
+        &mut media,
+        &cfg(),
+        &mut lay,
+        None,
+        0.0,
+        600.0,
+        true,
+    );
+    lay.index_more();
+    let reference = text_file("oryx_key_budget_under_ref.txt", &doc.source);
+    let fresh = windowed(&reference, 800.0, 0.0, 600.0);
+    assert_same_layout(&lay, &doc, &fresh, &reference);
+
+    let base = format!("{}\n", "ab, ".repeat(budget / 2));
+    let mut doc = text_file("oryx_key_budget_letter.txt", &base);
+    let mut lay = windowed(&doc, 800.0, 0.0, 600.0);
+    let middle = base.len() / 2;
+    assert!(
+        layout_takes(&mut doc, &mut lay, middle..middle, "x"),
+        "a letter in a long line is on the key"
+    );
+}
+
+/// A duplicate, an indent or a paste of a few thousand lines stays on
+/// the key, where it takes a quarter of a second: in a big file a new
+/// pass would measure the whole file for it.
+#[test]
+fn an_edit_of_a_few_thousand_lines_is_spliced() {
+    let base = LINE_64.repeat(6000);
+    let mut doc = text_file("oryx_key_budget_few.txt", &base);
+    let mut lay = windowed(&doc, 800.0, 0.0, 600.0);
+    // 5,400 lines, 345 KB.
+    let range = 64 * 300..64 * 5700;
+    let text = base[range.clone()].replace("channel", "station");
+    assert!(layout_takes(&mut doc, &mut lay, range, &text));
+}
+
+/// The budget counts the bytes to shape, not the lines they are in:
+/// 150 short lines pasted into a line over the budget shape those
+/// lines and the two pieces around them.
+#[test]
+fn a_small_edit_in_a_line_over_the_budget_is_spliced() {
+    let budget = oryx::layout::KEY_SHAPE_BYTES;
+    let base = format!("{}\n{}", "ab, ".repeat(budget * 5 / 16), LINE_64.repeat(10));
+    let mut doc = text_file("oryx_key_budget_beside.txt", &base);
+    let mut lay = windowed(&doc, 800.0, 0.0, 600.0);
+    let middle = budget * 5 / 8;
+    let pasted = format!("\n{}", LINE_64.repeat(150));
+    assert!(layout_takes(&mut doc, &mut lay, middle..middle, &pasted));
+}
+
+/// A cut shapes what is left around it, not what it removes: any size
+/// is spliced.
+#[test]
+fn a_large_cut_is_spliced() {
+    let budget = oryx::layout::KEY_SHAPE_BYTES;
+    let lines = budget / 64 * 5 / 4;
+    let base = LINE_64.repeat(lines);
+    let mut doc = text_file("oryx_key_budget_cut.txt", &base);
+    let mut lay = windowed(&doc, 800.0, 0.0, 600.0);
+    assert!(layout_takes(&mut doc, &mut lay, 64..64 * (lines - 1), ""));
+    assert_eq!(doc.source.len(), 128);
 }
 
 fn assert_same_layout(a: &LayoutDoc, doc_a: &Document, b: &LayoutDoc, doc_b: &Document) {
@@ -4610,7 +5285,7 @@ fn enters_at_the_end_of_a_code_file_add_placed_rows() {
         );
     }
     assert!(
-        ((lay.height - before) - 3.0 * row).abs() < 0.5,
+        ((lay.height - before) - DocY::from(3.0 * row)).abs() < 0.5,
         "three rows taller: {} against {}",
         lay.height - before,
         3.0 * row
@@ -4625,10 +5300,11 @@ fn enters_at_the_end_of_a_code_file_add_placed_rows() {
         .geometry(&lay, &doc, &mut fonts)
         .expect("the caret has a row");
     assert!(
-        (seat.y - (last.y + row)).abs() < 0.5 && seat.y + seat.h <= lay.height + 0.5,
+        (seat.y - (last.y + DocY::from(row))).abs() < 0.5
+            && seat.y + DocY::from(seat.h) <= lay.height + 0.5,
         "the caret stands one row below the last row, inside the page: {} vs {} in {}",
         seat.y,
-        last.y + row,
+        last.y + DocY::from(row),
         lay.height
     );
     let fresh = windowed(&reference, width, 0.0, viewport);
@@ -4758,12 +5434,12 @@ fn a_held_bottom_jump_reaches_the_document_end() {
         }
     }
     assert!(
-        landed_first < lay.height - viewport,
+        landed_first < lay.height - DocY::from(viewport),
         "the fixture must outlast one slice, or it proves nothing"
     );
     assert_eq!(
         scroll_y,
-        lay.height - viewport,
+        lay.height - DocY::from(viewport),
         "the held jump seats the view at the completed document's end"
     );
 }
@@ -4882,8 +5558,8 @@ fn lay_justified(source: &str, width: f32) -> (Document, LayoutDoc) {
 }
 
 /// Right extents of every visual line, keyed by the runs' line top.
-fn line_edges(l: &LayoutDoc) -> Vec<(f32, f32)> {
-    let mut lines: Vec<(f32, f32)> = Vec::new();
+fn line_edges(l: &LayoutDoc) -> Vec<(DocY, f32)> {
+    let mut lines: Vec<(DocY, f32)> = Vec::new();
     for r in &l.runs {
         match lines.iter_mut().find(|(y, _)| (*y - r.y).abs() < 0.5) {
             Some((_, edge)) => *edge = edge.max(r.x + r.width),
@@ -4923,7 +5599,7 @@ fn a_ragged_rtl_paragraph_stays_inside_the_column_and_ends_flush_right() {
 #[test]
 fn a_justified_rtl_paragraph_tiles_without_overlap() {
     let (doc, l) = lay_justified(ARABIC_PARAGRAPH, 500.0);
-    let mut lines: Vec<(f32, Vec<&TextRun>)> = Vec::new();
+    let mut lines: Vec<(DocY, Vec<&TextRun>)> = Vec::new();
     for r in &l.runs {
         match lines.iter_mut().find(|(y, _)| (*y - r.y).abs() < 0.5) {
             Some((_, runs)) => runs.push(r),
@@ -5103,7 +5779,7 @@ fn a_latin_list_item_under_forced_rtl_mirrors_its_bullet() {
 #[test]
 fn an_arabic_paragraph_under_forced_ltr_aligns_left() {
     let (_, l) = lay_dir(ARABIC_PARAGRAPH, 500.0, DirectionMode::Ltr);
-    let mut lines: Vec<(f32, f32)> = Vec::new();
+    let mut lines: Vec<(DocY, f32)> = Vec::new();
     for r in &l.runs {
         match lines.iter_mut().find(|(y, _)| (*y - r.y).abs() < 0.5) {
             Some((_, lo)) => *lo = lo.min(r.x),
@@ -5205,7 +5881,7 @@ fn a_chunked_code_line_tiles_its_bytes_once_in_order() {
     let runs = code_runs(&l, 0, 0);
     assert!(runs.len() > 10, "a wrapped long line shapes many runs");
     let mut cursor = 0usize;
-    let mut last_y = f32::MIN;
+    let mut last_y = DocY::MIN;
     for r in &runs {
         let TextRef::Model { start, len } = r.text else {
             panic!("a code run reads the model");
@@ -5304,7 +5980,7 @@ fn a_paragraph_with_thousands_of_inline_spans_keeps_every_span_in_order() {
     };
     assert!(spans > 1000, "the paragraph holds {spans} spans");
     let runs: Vec<&TextRun> = l.runs.iter().filter(|r| r.block == 0).collect();
-    let mut prev: Option<(usize, u32, f32, f32)> = None;
+    let mut prev: Option<(usize, u32, DocY, f32)> = None;
     let mut text = String::new();
     for r in &runs {
         let TextRef::Model { start, .. } = r.text else {
@@ -5419,7 +6095,7 @@ fn a_mermaid_block_places_an_image_between_text() {
     assert!(image.height > 0.0);
     let after = find_text(&l, &doc, "After.");
     assert!(
-        after.y > image.y + image.height,
+        after.y > image.y + DocY::from(image.height),
         "the paragraph follows the diagram"
     );
     let title = find_text(&l, &doc, "Diagram");
@@ -5474,7 +6150,7 @@ fn a_mermaid_diagram_reaches_the_pixels() {
     let t = Theme::default_dark();
     let (doc, l, mut media, mut f) = lay_settled("```mermaid\nflowchart LR\n  A --> B\n```", 800.0);
     let image = &l.images[0];
-    let band_h = (image.y + image.height).ceil().max(1.0) as u32 + 4;
+    let band_h = (image.y + DocY::from(image.height)).ceil().max(1.0) as u32 + 4;
     let pixels = oryx::paint::band(&l, &doc, &t, &mut f, &mut media, &[], 0.0, 800, band_h);
     let bg = t.surface.background;
     let bgpx = ((bg.r as u32) << 16) | ((bg.g as u32) << 8) | bg.b as u32;
@@ -5693,7 +6369,7 @@ fn windowed_in(doc: &Document, theme: &Theme, scroll: f32, viewport: f32) -> Lay
     let mut fonts = fonts();
     let mut media = MediaCache::offline(PathBuf::from("."));
     let (mut out, mut pass) = layout_begin(doc, &cfg(), 900.0);
-    pass.retain_around(scroll, viewport);
+    pass.retain_around(DocY::from(scroll), viewport);
     layout_more(
         doc,
         theme,
@@ -5712,7 +6388,7 @@ fn windowed_in(doc: &Document, theme: &Theme, scroll: f32, viewport: f32) -> Lay
         &cfg(),
         &mut out,
         None,
-        scroll,
+        DocY::from(scroll),
         viewport,
         true,
     );
@@ -5752,8 +6428,8 @@ fn a_theme_change_refills_the_colors_and_moves_nothing() {
         let fresh = windowed_in(doc, &light, scroll, vh);
         let (y0, y1) = (scroll - vh, scroll + 2.0 * vh);
         assert_ne!(
-            run_keys_in(&lay, doc, y0, y1),
-            run_keys_in(&fresh, doc, y0, y1),
+            run_keys_in(&lay, doc, DocY::from(y0), DocY::from(y1)),
+            run_keys_in(&fresh, doc, DocY::from(y0), DocY::from(y1)),
             "the two themes color the page differently"
         );
         assert!(lay.rematerialize(), "the app's layout is windowed");
@@ -5767,17 +6443,20 @@ fn a_theme_change_refills_the_colors_and_moves_nothing() {
             &cfg(),
             &mut lay,
             None,
-            scroll,
+            DocY::from(scroll),
             vh,
             true,
         );
         lay.index_more();
         assert_eq!(lay.height, fresh.height);
         assert_eq!(
-            run_keys_in(&lay, doc, y0, y1),
-            run_keys_in(&fresh, doc, y0, y1)
+            run_keys_in(&lay, doc, DocY::from(y0), DocY::from(y1)),
+            run_keys_in(&fresh, doc, DocY::from(y0), DocY::from(y1))
         );
-        assert_eq!(rect_keys_in(&lay, y0, y1), rect_keys_in(&fresh, y0, y1));
+        assert_eq!(
+            rect_keys_in(&lay, DocY::from(y0), DocY::from(y1)),
+            rect_keys_in(&fresh, DocY::from(y0), DocY::from(y1))
+        );
     }
 }
 
@@ -5790,13 +6469,13 @@ struct Restart<'a> {
     pass: oryx::layout::LayoutPass,
     fonts: FontStore,
     media: MediaCache,
-    scroll_y: f32,
-    kept_scroll: Option<f32>,
+    scroll_y: DocY,
+    kept_scroll: Option<DocY>,
     vh: f32,
 }
 
 impl<'a> Restart<'a> {
-    fn new(doc: &'a Document, kept_scroll: f32, vh: f32) -> Restart<'a> {
+    fn new(doc: &'a Document, kept_scroll: DocY, vh: f32) -> Restart<'a> {
         let (out, pass) = layout_begin(doc, &cfg(), 900.0);
         Restart {
             doc,
@@ -5884,7 +6563,7 @@ fn a_band_painted_inside_an_open_code_block_is_painted_again_when_the_block_clos
     let doc = load::open(&path, None).unwrap().document;
     std::fs::remove_file(&path).ok();
     let vh = 600.0;
-    let kept_scroll = (2700.0 * metrics::LINE_HEIGHT * cfg().code_size).floor();
+    let kept_scroll = DocY::from((2700.0 * metrics::LINE_HEIGHT * cfg().code_size).floor());
     let mut frames = Restart::new(&doc, kept_scroll, vh);
     while frames.kept_scroll.is_some() {
         assert!(
@@ -5941,11 +6620,14 @@ fn a_page_that_got_much_shorter_under_the_view_shows_its_end() {
         ("a page", markdown::parse(page.as_str())),
         ("a file of lines", file),
     ];
-    let vh = 600.0;
+    let vh = 600.0_f32;
     for (what, doc) in &docs {
         let whole = lay_doc(doc, 900.0, &mut fonts());
-        assert!(whole.height > 6.0 * vh, "{what} is several screens long");
-        let old_scroll = whole.height + 8.0 * vh;
+        assert!(
+            whole.height > DocY::from(6.0 * vh),
+            "{what} is several screens long"
+        );
+        let old_scroll = whole.height + DocY::from(8.0 * vh);
         let mut frames = Restart::new(doc, old_scroll, vh);
         assert!(
             frames.frame(usize::MAX),
@@ -5954,7 +6636,7 @@ fn a_page_that_got_much_shorter_under_the_view_shows_its_end() {
         assert_eq!(frames.out.height, whole.height, "{what}");
         assert_eq!(
             frames.scroll_y,
-            whole.height - vh,
+            whole.height - DocY::from(vh),
             "{what}: the view stands at the end"
         );
         let band = frames.band();
@@ -6012,7 +6694,7 @@ fn the_window_follows_a_jump_of_the_bound_during_the_pass() {
         None,
     );
     assert!(
-        out.height > far + 6.0 * vh,
+        out.height > far + DocY::from(6.0 * vh),
         "the page reaches past the bound: {}",
         out.height
     );
@@ -6049,7 +6731,7 @@ fn no_line_starts_with_a_space_after_an_inline_formula() {
     let mut faults = Vec::new();
     for w in 400..=1200 {
         let l = lay_doc(&doc, w as f32, &mut fonts);
-        let mut lines: Vec<(f32, Vec<&TextRun>)> = Vec::new();
+        let mut lines: Vec<(DocY, Vec<&TextRun>)> = Vec::new();
         for r in &l.runs {
             match lines.iter_mut().find(|(y, _)| (*y - r.y).abs() < 0.5) {
                 Some((_, runs)) => runs.push(r),
@@ -6064,7 +6746,7 @@ fn no_line_starts_with_a_space_after_an_inline_formula() {
             let after_formula = l
                 .math_glyphs
                 .iter()
-                .any(|g| g.y > *y && g.y < *y + 40.0 && g.x < runs[0].x);
+                .any(|g| g.y > *y && g.y < (*y + 40.0) && g.x < runs[0].x);
             if text.starts_with(' ') && !after_formula {
                 faults.push((w, text.to_string()));
             }
@@ -6082,7 +6764,7 @@ fn the_words_that_fit_after_an_inline_formula_stay_on_its_line() {
         "The period $T$ depends on the length and on gravity and on nothing else at all.\n",
         400.0,
     );
-    let first_y = l.runs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+    let first_y = l.runs.iter().map(|r| r.y).fold(DocY::MAX, DocY::min);
     let first_line: Vec<&str> = l
         .runs
         .iter()
@@ -6093,7 +6775,7 @@ fn the_words_that_fit_after_an_inline_formula_stay_on_its_line() {
     let second = l
         .runs
         .iter()
-        .filter(|r| r.y > first_y + 0.5)
+        .filter(|r| r.y > (first_y + 0.5))
         .min_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
         .expect("a second line");
     assert_eq!(second.x, l.runs[0].x, "at the margin");
@@ -6155,14 +6837,14 @@ fn a_right_to_left_paragraph_keeps_the_words_after_a_formula_below_its_row() {
     let src =
         "يعتمد زمن الدورة $T$ على طول الخيط وعلى الجاذبية الأرضية فقط ولا شيء آخر على الإطلاق هنا.\n";
     let (doc, l) = lay2(src, 400.0);
-    let row = l.math_glyphs.iter().map(|g| g.y).fold(0.0, f32::max);
+    let row = l.math_glyphs.iter().map(|g| g.y).fold(0.0, DocY::max);
     let after = l
         .runs
         .iter()
         .find(|r| l.run_text(&doc, r).contains("على طول"))
         .expect("the words after the formula");
     assert!(
-        after.baseline > row + 2.0,
+        after.baseline > (row + 2.0),
         "the words after the formula sit at baseline {} with the row at {row}",
         after.baseline
     );
@@ -6219,7 +6901,7 @@ fn the_words_up_to_a_hyphen_join_the_formula_line() {
         "The period of the swing $T$ is a well-known quantity of the pendulum and gravity.\n",
         500.0,
     );
-    let first_y = l.runs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+    let first_y = l.runs.iter().map(|r| r.y).fold(DocY::MAX, DocY::min);
     let first_line: Vec<&str> = l
         .runs
         .iter()
@@ -6230,7 +6912,7 @@ fn the_words_up_to_a_hyphen_join_the_formula_line() {
     let second = l
         .runs
         .iter()
-        .filter(|r| r.y > first_y + 0.5)
+        .filter(|r| r.y > (first_y + 0.5))
         .min_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
         .expect("a second line");
     assert!(
@@ -6249,7 +6931,7 @@ fn chinese_text_after_a_formula_joins_its_line() {
         "摆的周期 $T$ 取决于摆的长度和重力加速度以及其他很多很多因素的影响程度大小和方向。\n",
         500.0,
     );
-    let first_y = l.runs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+    let first_y = l.runs.iter().map(|r| r.y).fold(DocY::MAX, DocY::min);
     let first_line: Vec<&str> = l
         .runs
         .iter()
@@ -6265,7 +6947,7 @@ fn chinese_text_after_a_formula_joins_its_line() {
     let second = l
         .runs
         .iter()
-        .filter(|r| r.y > first_y + 0.5)
+        .filter(|r| r.y > (first_y + 0.5))
         .min_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
         .expect("a second line");
     assert_eq!(second.x, l.runs[0].x, "at the margin");
@@ -6282,6 +6964,421 @@ fn a_raised_pill_on_the_line_below_the_kept_one_is_not_kept() {
         let l = lay(src, w);
         assert_eq!(l.rects.len(), 1, "at {w} wide: {:?}", l.rects);
     }
+}
+
+/// The first run whose text holds `part`.
+fn run_with<'a>(l: &'a LayoutDoc, doc: &'a Document, part: &str) -> &'a TextRun {
+    l.runs
+        .iter()
+        .find(|r| l.run_text(doc, r).contains(part))
+        .unwrap_or_else(|| panic!("no run holds {part:?}"))
+}
+
+/// The right edge of the runs of `block` on the line of `line`, the
+/// runs listed in `skip` left out.
+fn line_right(l: &LayoutDoc, doc: &Document, line: &TextRun, skip: &[&str]) -> f32 {
+    l.runs
+        .iter()
+        .filter(|r| {
+            r.block == line.block && (r.baseline - line.baseline).abs() < DocY::from(1.0 + r.size)
+        })
+        .filter(|r| !skip.contains(&l.run_text(doc, r)))
+        .map(|r| r.x + r.width)
+        .fold(f32::MIN, f32::max)
+}
+
+/// The left and right edges of the formula boxes of `block`.
+fn formula_box(l: &LayoutDoc, block: usize) -> (f32, f32) {
+    let glyphs: Vec<&MathGlyph> = l.math_glyphs.iter().filter(|g| g.block == block).collect();
+    assert!(!glyphs.is_empty(), "no formula in block {block}");
+    let left = glyphs.iter().map(|g| g.left).fold(f32::MAX, f32::min);
+    let right = glyphs.iter().map(|g| g.right).fold(f32::MIN, f32::max);
+    (left, right)
+}
+
+#[test]
+fn a_formula_after_a_raised_or_lowered_run_sits_after_the_words_of_its_line() {
+    // The open line's right end and baseline are the line's own, not
+    // those of a subscript, a superscript or a footnote mark on it: the
+    // formula goes after the last word, on the line's baseline, and the
+    // words after it follow the formula. The plain line was right.
+    let cases = [
+        "Text a<sub>2</sub> then more words here $x^2+y^2$ and after.\n",
+        "Text a<sup>2</sup> then more words here $x^2+y^2$ and after.\n",
+        "Text a2 then more words here $x^2+y^2$ and after.\n",
+        "Text then more words here a<sub>2</sub> $x^2+y^2$ and after.\n",
+        "Text then more words here a<sup>2</sup> $x^2+y^2$ and after.\n",
+        "Text then more words here a[^1] $x^2+y^2$ and after.\n\n[^1]: A note.\n",
+        "- Text a<sub>2</sub> then more words here $x^2+y^2$ and after.\n",
+        "| Head |\n|---|\n| Text a<sub>2</sub> then more words here $x^2+y^2$ and after. |\n",
+        "Note.[^1]\n\n[^1]: Text a<sub>2</sub> then more words here $x^2+y^2$ and after.\n",
+    ];
+    let mut faults = Vec::new();
+    for src in cases {
+        let (doc, l) = lay2(src, 1000.0);
+        let text = run_with(&l, &doc, "Text");
+        let after = run_with(&l, &doc, "and after");
+        let words = line_right(&l, &doc, text, &[" and after.", "and after."]);
+        let (left, right) = formula_box(&l, text.block);
+        let x = l
+            .math_glyphs
+            .iter()
+            .find(|g| g.block == text.block && g.ch == Some('\u{1D465}'))
+            .unwrap_or_else(|| panic!("{src:?}: no glyph for x"));
+        if left < words - 0.5 {
+            faults.push(format!(
+                "{src:?}: the formula starts at {left}, over the words that end at {words}"
+            ));
+        }
+        if after.x < right - 0.5 {
+            faults.push(format!(
+                "{src:?}: \"and after.\" starts at {}, inside the formula that ends at {right}",
+                after.x
+            ));
+        }
+        if (after.baseline - text.baseline).abs() >= 0.5 {
+            faults.push(format!(
+                "{src:?}: \"and after.\" sits at baseline {}, the line at {}",
+                after.baseline, text.baseline
+            ));
+        }
+        if (x.y - text.baseline).abs() >= 0.5 {
+            faults.push(format!(
+                "{src:?}: the formula sits at baseline {}, the line at {}",
+                x.y, text.baseline
+            ));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[test]
+fn a_small_image_after_a_subscript_sits_after_the_words_of_its_line() {
+    // An inline image joins the open line as a formula does, at the
+    // line's right end: in a page and in a book.
+    let img = "<img src=\"small.png\" width=\"14\" height=\"14\">";
+    let (doc, page) = lay_lone(
+        &format!("Text a<sub>2</sub> then more words here {img} and after.\n"),
+        1000.0,
+        DirectionMode::Auto,
+    );
+    let book = lay_book(
+        "",
+        &format!("<html><body><p>Text a<sub>2</sub> then more words here {img} and after.</p></body></html>"),
+        1000.0,
+    );
+    let book_doc = Document::default();
+    let mut faults = Vec::new();
+    for (name, doc, l) in [("page", &doc, &page), ("book", &book_doc, &book)] {
+        let text = &l.runs[0];
+        let after = l.runs.last().expect("runs");
+        let words = l.runs[..l.runs.len() - 1]
+            .iter()
+            .map(|r| r.x + r.width)
+            .fold(f32::MIN, f32::max);
+        let image = l.images.first().expect("the image");
+        if image.x < words - 0.5 {
+            faults.push(format!(
+                "{name}: the image starts at {}, over the words that end at {words}",
+                image.x
+            ));
+        }
+        if after.x < image.x + image.width - 0.5 {
+            faults.push(format!(
+                "{name}: the last run starts at {}, inside the image",
+                after.x
+            ));
+        }
+        if (after.baseline - text.baseline).abs() >= 0.5 {
+            faults.push(format!(
+                "{name}: the last run sits at baseline {}, the line at {}",
+                after.baseline, text.baseline
+            ));
+        }
+        if name == "page" {
+            assert_eq!(l.run_text(doc, after), " and after.");
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[test]
+fn words_with_a_subscript_that_join_an_image_s_line_keep_its_baseline() {
+    // The words after an image are shaped alone, then moved onto the
+    // open line by their baseline: the line's, not the subscript's.
+    let img = "<img src=\"small.png\" width=\"14\" height=\"14\">";
+    let (doc, l) = lay_lone(
+        &format!("Text words {img} a<sub>2</sub> bee $x^2$ and after.\n"),
+        1000.0,
+        DirectionMode::Auto,
+    );
+    let text = run_with(&l, &doc, "Text");
+    let bee = find_word(&l, &doc, "bee");
+    assert!(
+        (bee.baseline - text.baseline).abs() < 0.5,
+        "\"bee\" sits at baseline {}, the line at {}",
+        bee.baseline,
+        text.baseline
+    );
+    let (left, _) = formula_box(&l, text.block);
+    assert!(
+        left >= bee.x + bee.width - 0.5,
+        "the formula starts at {left}, over \"bee\" that ends at {}",
+        bee.x + bee.width
+    );
+}
+
+#[test]
+fn a_superscript_alone_after_an_inline_image_keeps_its_raise() {
+    // The chunk between two images is the raised or lowered run alone:
+    // it joins the open line by the line's baseline and keeps its
+    // raise, and the next image follows it. Before Task 430 the
+    // superscript fell onto the next line and the image covered it.
+    let img = "<img src=\"small.png\" width=\"14\" height=\"14\">";
+    let (doc, l) = lay_lone(
+        &format!("Text {img}<sup>2</sup> {img} end, and low {img}<sub>3</sub> {img} end.\n"),
+        1000.0,
+        DirectionMode::Auto,
+    );
+    let text = run_with(&l, &doc, "Text");
+    let mut faults = Vec::new();
+    for (mark, raised, image) in [("2", true, 1), ("3", false, 3)] {
+        let r = find_text(&l, &doc, mark);
+        let before = &l.images[image - 1];
+        let after = &l.images[image];
+        if raised && r.baseline > text.baseline - DocY::from(3.0) {
+            faults.push(format!(
+                "\"2\" sits at baseline {}, the line at {}",
+                r.baseline, text.baseline
+            ));
+        }
+        if !raised && r.baseline < text.baseline + DocY::from(1.0) {
+            faults.push(format!(
+                "\"3\" sits at baseline {}, the line at {}",
+                r.baseline, text.baseline
+            ));
+        }
+        if r.x < before.x + before.width - 0.5 {
+            faults.push(format!(
+                "{mark:?} starts at {}, inside the image before it",
+                r.x
+            ));
+        }
+        if after.x < r.x + r.width - 0.5 {
+            faults.push(format!(
+                "the image after {mark:?} starts at {}, over it",
+                after.x
+            ));
+        }
+        if (after.y - before.y).abs() > DocY::from(0.5) {
+            faults.push(format!(
+                "the image after {mark:?} is at {}, the one before at {}",
+                after.y, before.y
+            ));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[test]
+fn a_raised_mark_that_opens_a_line_before_a_formula_keeps_its_raise() {
+    // A superscript or a footnote mark alone before a formula, at the
+    // start of a paragraph or after a hard break: the mark is raised on
+    // the line and the formula follows it. Before Task 430 the mark was
+    // drawn under the line, the formula at the margin over it; after a
+    // break the line sat a third of a size high.
+    let cases = [
+        (
+            "<sup>2</sup>$x^2$ starts a paragraph with a raised mark.\n",
+            "2",
+            " starts",
+        ),
+        (
+            "[^1]$y^2$ starts with a footnote mark.\n\n[^1]: A note.\n",
+            "1",
+            " starts",
+        ),
+        (
+            "A line then a break.<br><sup>3</sup>$z^2$ after the break.\n",
+            "3",
+            " after",
+        ),
+    ];
+    let mut faults = Vec::new();
+    for (src, mark, words) in cases {
+        let (doc, l) = lay2(src, 1000.0);
+        let after = run_with(&l, &doc, words);
+        let r = l
+            .runs
+            .iter()
+            .find(|r| r.block == after.block && l.run_text(&doc, r) == mark)
+            .unwrap_or_else(|| panic!("{src:?}: no run of the mark"));
+        let (left, right) = formula_box(&l, after.block);
+        if r.baseline > after.baseline - DocY::from(3.0) {
+            faults.push(format!(
+                "{src:?}: the mark sits at baseline {}, the line at {}",
+                r.baseline, after.baseline
+            ));
+        }
+        if left < r.x + r.width - 0.5 {
+            faults.push(format!(
+                "{src:?}: the formula starts at {left}, over the mark that ends at {}",
+                r.x + r.width
+            ));
+        }
+        if after.x < right - 0.5 {
+            faults.push(format!(
+                "{src:?}: the words start at {}, inside the formula",
+                after.x
+            ));
+        }
+        let first = l
+            .runs
+            .iter()
+            .find(|r| l.run_text(&doc, r).contains("A line then"))
+            .map(|r| r.baseline);
+        // A line that holds the small mark alone when it is shaped takes
+        // its baseline from the mark's font, 2.3 px higher than a line of
+        // body text at the default size, formula or not: the bound leaves
+        // that out, and catches the 8.9 px of before.
+        if let Some(first) = first {
+            let gap = after.baseline - first;
+            let size = cfg().body_size;
+            if gap < DocY::from(metrics::LINE_HEIGHT * size - 0.15 * size) {
+                faults.push(format!(
+                    "{src:?}: the line after the break is {gap} under the first"
+                ));
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+/// The junctions of a formula and the word after it that sit on one
+/// line, and those of them with no space: the word's letter starts at
+/// the formula's right edge. A justified line cuts the space into a run
+/// of its own, so the gap is measured, not the run's text.
+fn junctions_without_a_space(l: &LayoutDoc, doc: &Document) -> (usize, usize) {
+    let margin = l.runs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let mut on_one_line = 0;
+    let mut glued = 0;
+    for r in &l.runs {
+        let t = l.run_text(doc, r);
+        if r.x <= margin + 1.0 || !t.trim_start().starts_with('z') {
+            continue;
+        }
+        on_one_line += 1;
+        let formula = l
+            .math_glyphs
+            .iter()
+            .filter(|g| (g.y - r.baseline).abs() < DocY::from(r.size) && g.right <= r.x + 0.5)
+            .map(|g| g.right)
+            .fold(f32::MIN, f32::max);
+        if t.starts_with('z') && r.x - formula < 1.0 {
+            glued += 1;
+        }
+    }
+    (on_one_line, glued)
+}
+
+#[test]
+fn a_word_after_an_inline_formula_keeps_its_space_at_each_width() {
+    // The word after a formula that fits the line only without its
+    // space goes to the next line, as any word that does not fit.
+    // Before, the shaper dropped the space and the word stayed, glued
+    // to the formula: 2% of the junctions over these widths.
+    // The word in italics is a span of its own, the space before it in
+    // the span of the text.
+    let mut fonts = fonts();
+    let mut faults = Vec::new();
+    for word in ["z{k}", "*z{k}*"] {
+        let words: Vec<String> = (0..50)
+            .map(|k| format!("w{k} $a^2_i$ {}", word.replace("{k}", &k.to_string())))
+            .collect();
+        let src = format!("{}\n", words.join(" "));
+        let doc = markdown::parse(src.as_str());
+        let mut junctions = 0;
+        for w in (300..=1000).step_by(10) {
+            let l = lay_doc(&doc, w as f32, &mut fonts);
+            let (on_one_line, glued) = junctions_without_a_space(&l, &doc);
+            junctions += on_one_line;
+            if glued > 0 {
+                faults.push((word, w, glued));
+            }
+        }
+        assert!(
+            junctions > 1000,
+            "{word}: {junctions} junctions on one line"
+        );
+    }
+    assert!(
+        faults.is_empty(),
+        "words glued to a formula, by width: {faults:?}"
+    );
+}
+
+#[test]
+fn a_word_after_an_inline_formula_keeps_its_space_in_a_justified_paragraph() {
+    let words: Vec<String> = (0..50).map(|k| format!("w{k} $a^2_i$ z{k}")).collect();
+    let src = format!("{}\n", words.join(" "));
+    let mut faults = Vec::new();
+    let mut junctions = 0;
+    for w in (300..=1000).step_by(20) {
+        let (doc, l) = lay_justified(&src, w as f32);
+        let (on_one_line, glued) = junctions_without_a_space(&l, &doc);
+        junctions += on_one_line;
+        if glued > 0 {
+            faults.push((w, glued));
+        }
+    }
+    assert!(junctions > 500, "{junctions} junctions on one line");
+    assert!(
+        faults.is_empty(),
+        "words glued to a formula, by width: {faults:?}"
+    );
+}
+
+#[test]
+fn a_word_that_fits_only_without_its_space_after_a_formula_starts_the_next_line() {
+    // At 340 wide, "z2" fits after the third formula of the line only
+    // without its space: it starts the next line, at the margin.
+    let words: Vec<String> = (0..4).map(|k| format!("w{k} $a^2_i$ z{k}")).collect();
+    let src = format!("{}\n", words.join(" "));
+    let (doc, l) = lay2(&src, 340.0);
+    let margin = l.runs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let z2 = l
+        .runs
+        .iter()
+        .find(|r| l.run_text(&doc, r).trim_start().starts_with("z2"))
+        .expect("the run of z2");
+    assert!(
+        (z2.x - margin).abs() < 0.5,
+        "\"z2\" starts at {}, not at the margin {margin}",
+        z2.x
+    );
+    let w2 = run_with(&l, &doc, "w2");
+    assert!(z2.y > w2.y + 1.0, "\"z2\" is on the line of \"w2\"");
+}
+
+#[test]
+fn a_word_too_wide_for_the_room_after_a_formula_starts_the_next_line() {
+    // The word does not fit after the formula even without its space:
+    // it starts the next line whole, at the margin.
+    // At 400 wide, "the walk is n" ends near x 169 and the word needs
+    // more than the 199 pixels left.
+    let (doc, l) = lay2(
+        "The number of the steps in the walk is $n$ thousandfoldnesses keeps going on and on for quite a while.\n",
+        400.0,
+    );
+    let margin = l.runs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let word = run_with(&l, &doc, "thousandfoldnesses");
+    let line = run_with(&l, &doc, "the walk is");
+    assert!(word.y > line.y + 1.0, "the word is on the formula's line");
+    assert!(
+        (word.x - margin).abs() < 0.5,
+        "the word starts at {}",
+        word.x
+    );
 }
 
 /// A document with a small picture beside it, laid out under a
@@ -6513,6 +7610,11 @@ fn a_formula_s_color_reaches_its_glyphs_and_rules() {
 /// A book's chapter through the walker, laid out beside the 100 by 50
 /// picture `small.png`.
 fn lay_book(css: &str, xhtml: &str, width: f32) -> LayoutDoc {
+    lay_book_with(css, xhtml, width, &cfg()).1
+}
+
+/// As `lay_book`, under the given settings, keeping the document.
+fn lay_book_with(css: &str, xhtml: &str, width: f32, cfg: &ViewConfig) -> (Document, LayoutDoc) {
     let dir = std::env::temp_dir().join(format!(
         "oryx-laytest-book-{}-{}",
         std::process::id(),
@@ -6534,14 +7636,264 @@ fn lay_book(css: &str, xhtml: &str, width: f32) -> LayoutDoc {
         ..Document::default()
     };
     let mut media = MediaCache::offline(dir);
-    layout(
+    let l = layout(
         &doc,
         &Theme::default_dark(),
         &mut fonts(),
         &mut media,
-        &cfg(),
+        cfg,
         width,
-    )
+    );
+    (doc, l)
+}
+
+/// The left and right edges of each visual line of a block, top down.
+fn block_line_edges(l: &LayoutDoc, block: usize) -> Vec<(f32, f32)> {
+    line_spans_by_baseline(l, block, cfg().body_size)
+}
+
+/// Task 452, claim E2 of the gate's hunt: under the justify setting, a
+/// paragraph a book places at the center or at the right has the lines
+/// the setting off gives it, each at its own width. Before, each line
+/// but the last filled the width, and only the last was placed. A
+/// paragraph with no place is justified as before.
+#[test]
+fn a_placed_paragraph_of_a_book_is_not_justified() {
+    let words: Vec<String> = (0..120).map(|i| format!("w{i}")).collect();
+    let words = words.join(" ");
+    let justified = ViewConfig {
+        justify: true,
+        ..ViewConfig::default()
+    };
+    let cases = [
+        ("p.r { text-align: right }", "<p class=\"r\">", "</p>"),
+        ("", "<p align=\"right\">", "</p>"),
+        ("p.c { text-align: center }", "<p class=\"c\">", "</p>"),
+        ("", "<div align=\"center\"><p>", "</p></div>"),
+        (
+            "blockquote p { margin: 0 }",
+            "<blockquote><p align=\"right\">",
+            "</p></blockquote>",
+        ),
+    ];
+    for (css, open, close) in cases {
+        let body = format!("<html><body><p>{words}</p>{open}{words}{close}</body></html>");
+        let (_, plain) = lay_book_with(css, &body, 1000.0, &cfg());
+        let (_, set) = lay_book_with(css, &body, 1000.0, &justified);
+        let (before, after) = (block_line_edges(&plain, 1), block_line_edges(&set, 1));
+        assert!(before.len() > 3, "{open}: {} lines", before.len());
+        assert_eq!(before.len(), after.len(), "{open}: the same lines");
+        for (n, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert!(
+                (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5,
+                "{open}, line {n}: {b:?} under the setting, {a:?} without it"
+            );
+        }
+        // The control: the paragraph with no place fills the width
+        // under the setting, and not without it.
+        let (free, filled) = (block_line_edges(&plain, 0), block_line_edges(&set, 0));
+        let widest = filled.iter().map(|e| e.1).fold(0.0, f32::max);
+        let full = filled[..filled.len() - 1]
+            .iter()
+            .filter(|e| (e.1 - widest).abs() < 0.5)
+            .count();
+        assert_eq!(
+            full,
+            filled.len() - 1,
+            "{open}: the free paragraph is justified"
+        );
+        assert!(
+            free[..free.len() - 1]
+                .iter()
+                .any(|e| (e.1 - widest).abs() > 2.0),
+            "{open}: and ragged without the setting"
+        );
+    }
+}
+
+/// The same rule on a markdown page under its own justify setting.
+#[test]
+fn a_placed_paragraph_of_a_page_is_not_justified() {
+    let words: Vec<String> = (0..120).map(|i| format!("w{i}")).collect();
+    let words = words.join(" ");
+    let justified = ViewConfig {
+        justify: true,
+        ..ViewConfig::default()
+    };
+    for align in ["center", "right"] {
+        let doc = markdown::parse(
+            format!("{words}\n\n<div align=\"{align}\">\n\n{words}\n\n</div>\n").as_str(),
+        );
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let mut lay_under = |cfg: &ViewConfig| {
+            layout(
+                &doc,
+                &Theme::default_dark(),
+                &mut fonts(),
+                &mut media,
+                cfg,
+                1000.0,
+            )
+        };
+        let (plain, set) = (lay_under(&cfg()), lay_under(&justified));
+        let (before, after) = (block_line_edges(&plain, 1), block_line_edges(&set, 1));
+        assert!(before.len() > 3, "{align}: {} lines", before.len());
+        assert_eq!(before.len(), after.len(), "{align}: the same lines");
+        for (n, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert!(
+                (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5,
+                "{align}, line {n}: {b:?} under the setting, {a:?} without it"
+            );
+        }
+        assert_ne!(
+            block_line_edges(&plain, 0),
+            block_line_edges(&set, 0),
+            "{align}: the free paragraph is justified"
+        );
+    }
+}
+
+/// Task 452, claim E1 of the gate's hunt: a no-break space of a book
+/// keeps its two words on one line. Before, the book reader made it a
+/// plain space, and a line could end at "Mr.".
+#[test]
+fn a_no_break_space_of_a_book_keeps_its_two_words_on_one_line() {
+    let sentence = "Then Mr.&#160;Holmes told Mrs.&#160;Etherege that Mr.&#160;Windibank \
+                    had seen Dr.&#160;Watson and Mr.&#160;Hosmer Angel at no.&#160;31. ";
+    let body = format!("<html><body><p>{}</p></body></html>", sentence.repeat(12));
+    for width in [420.0, 500.0, 640.0, 900.0] {
+        for justify in [false, true] {
+            let cfg = ViewConfig {
+                justify,
+                ..ViewConfig::default()
+            };
+            let (doc, l) = lay_book_with("", &body, width, &cfg);
+            let mut lines: Vec<(DocY, f32, String)> = Vec::new();
+            let mut runs: Vec<&TextRun> = l.runs.iter().collect();
+            runs.sort_by(|a, b| a.baseline.total_cmp(&b.baseline).then(a.x.total_cmp(&b.x)));
+            for r in runs {
+                let text = l.run_text(&doc, r);
+                match lines.last_mut() {
+                    Some(line) if (r.baseline - line.0).abs() < 1.0 => line.2.push_str(text),
+                    _ => lines.push((r.baseline, r.x, text.to_string())),
+                }
+            }
+            assert!(lines.len() > 6, "{width}: {} lines", lines.len());
+            for (_, _, text) in &lines {
+                let text = text.trim_matches(' ');
+                let cut = ["Mr.", "Mrs.", "Dr.", "no."]
+                    .iter()
+                    .any(|title| text.ends_with(title));
+                assert!(!cut, "{width}, justify {justify}: a line ends at {text:?}");
+            }
+        }
+    }
+}
+
+/// The read of Task 452: in a justified line a run ends after each
+/// space, of any kind. Paint shapes a run again at its natural width,
+/// so a space that the line stretched must end its run for the next
+/// word to be drawn where the line put it. Before, a thin, a hair, an
+/// em or an ideographic space stayed inside a run, and its stretch was
+/// drawn after the next plain space.
+#[test]
+fn a_justified_line_ends_a_run_after_each_kind_of_space() {
+    use oryx::doc::model::space_separator;
+    let space = |c: char| c == ' ' || space_separator(c);
+    let sentence = "Flutter renders sixty frames a second\u{2009}/\u{2009}the process by which \
+                    the screen changes\u{200a}/\u{200a}and each\u{2003}change\u{3000}counts, \
+                    Mr.\u{a0}Holmes\u{202f}! ";
+    let body = format!(
+        "<html><body><p>\u{3000}\u{3000}{}</p></body></html>",
+        sentence.repeat(8)
+    );
+    let justified = ViewConfig {
+        justify: true,
+        ..ViewConfig::default()
+    };
+    for width in [520.0, 700.0, 1000.0] {
+        let (doc, l) = lay_book_with("", &body, width, &justified);
+        assert!(l.runs.len() > 100, "{width}: {} runs", l.runs.len());
+        for run in &l.runs {
+            let text = l.run_text(&doc, run);
+            let word = text.trim_end_matches(space);
+            assert!(
+                !word.contains(space),
+                "{width}: the run {text:?} holds a space before its last word"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_line_break_in_a_book_starts_a_new_line() {
+    // Verse and addresses: each `<br>` starts a line at the margin,
+    // whatever follows it. Before, plain text after a break stayed on
+    // the line of the text before it.
+    let l = lay_book(
+        "",
+        "<html><body><p>Roses are red,<br/>Violets are blue.<br/><i>Sugar is sweet,</i></p></body></html>",
+        1000.0,
+    );
+    let margin = l.runs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let mut starts: Vec<(DocY, f32)> = Vec::new();
+    for r in &l.runs {
+        match starts
+            .iter_mut()
+            .find(|(y, _)| (*y - r.baseline).abs() < DocY::from(0.5))
+        {
+            Some((_, x)) => *x = x.min(r.x),
+            None => starts.push((r.baseline, r.x)),
+        }
+    }
+    assert_eq!(starts.len(), 3, "three lines: {starts:?}");
+    for (y, x) in &starts {
+        assert!(
+            (x - margin).abs() < 0.5,
+            "the line at {y} starts at {x}, not at the margin {margin}"
+        );
+    }
+}
+
+#[test]
+fn a_book_s_right_aligned_paragraph_ends_each_line_at_the_right() {
+    // A dateline, a signature, the source under a quotation: each line
+    // ends at the content's right edge, as under markdown's
+    // `align="right"`. Before, the book read `right` as left.
+    let reference = &lay("<p align=\"right\">x</p>", 1000.0).runs[0];
+    let edge = reference.x + reference.width;
+    let words: Vec<String> = (0..120).map(|i| format!("w{i}")).collect();
+    let words = words.join(" ");
+    let cases = [
+        (
+            "p.r { text-align: right }",
+            format!("<p class=\"r\">{words}</p>"),
+        ),
+        ("", format!("<p align=\"right\">{words}</p>")),
+        (
+            "div.r { text-align: right }",
+            format!("<div class=\"r\"><p>London, May 1889.</p><p>{words}</p></div>"),
+        ),
+    ];
+    for (css, body) in cases {
+        let l = lay_book(css, &format!("<html><body>{body}</body></html>"), 1000.0);
+        let mut blocks: Vec<usize> = l.runs.iter().map(|r| r.block).collect();
+        blocks.dedup();
+        let mut checked = 0;
+        for block in blocks {
+            for (n, (_, right)) in line_spans_by_baseline(&l, block, cfg().body_size)
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    (right - edge).abs() < 1.0,
+                    "{css:?}, block {block}, line {n}: ends at {right}, not {edge}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 3, "{css:?}: {checked} lines");
+    }
 }
 
 /// The read of Task 358: a book that places its lone image keeps the
@@ -6704,4 +8056,558 @@ fn footnote_references_that_touch_are_drawn_apart() {
         (comma.size - first.size).abs() < 0.1 && (comma.baseline - first.baseline).abs() < 0.1,
         "the comma is raised and sized as the numbers"
     );
+}
+
+/// A line of megabytes in a code file: the window's pass shapes it a
+/// chunk at a step, slices end inside it, and the layout is the one
+/// made in one go, which shapes the line at once.
+#[test]
+fn a_very_long_line_is_placed_a_chunk_at_a_step() {
+    let long: String = (0..90_000).map(|i| format!("\"key{i}\": {i}, ")).collect();
+    let dir = std::env::temp_dir().join("oryx-long-line");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut fonts = fonts();
+    for (name, text) in [
+        (
+            "among.json",
+            format!("{{\n  \"a\": 1,\n{long}\n  \"z\": 2\n}}\n"),
+        ),
+        ("alone.json", long.clone()),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, &text).unwrap();
+        let doc = load::open(&path, None).unwrap().document;
+        let full = lay_doc(&doc, 1000.0, &mut fonts);
+        // A bound that keeps every line, then the window's own.
+        for (retain, view_h) in [(false, 1.0e9), (true, 600.0)] {
+            let mut media = MediaCache::offline(PathBuf::from("."));
+            let (mut out, mut pass) = layout_begin(&doc, &cfg(), 1000.0);
+            pass.retain_around(0.0, view_h);
+            let mut slices = 0;
+            let mut seen_before_the_end = false;
+            loop {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(16);
+                let done = layout_more(
+                    &doc,
+                    &theme(),
+                    &mut fonts,
+                    &mut media,
+                    &cfg(),
+                    &mut out,
+                    &mut pass,
+                    Some(deadline),
+                );
+                slices += 1;
+                if done {
+                    break;
+                }
+                // The line is over a megabyte: its first rows are there
+                // and the placed height grows while the rest is shaped.
+                seen_before_the_end |= !out.runs.is_empty() && out.height > 600.0;
+            }
+            let what = format!("{name} retain {retain}");
+            assert!(slices > 8, "{what}: {slices} slices");
+            assert!(seen_before_the_end, "{what}: no row before the end");
+            assert_eq!(out.height.to_bits(), full.height.to_bits(), "{what}");
+            let lines = text.lines().count();
+            for line in 0..=lines {
+                assert_eq!(
+                    out.approx_top(0, line).map(DocY::to_bits),
+                    full.approx_top(0, line).map(DocY::to_bits),
+                    "{what} line {line}"
+                );
+            }
+            if !retain {
+                assert_eq!(out.runs.len(), full.runs.len(), "{what}");
+                assert!(out.runs == full.runs, "{what}: the runs differ");
+            }
+        }
+    }
+}
+
+/// A long code file whose lines are measured past the kept ones: the
+/// plain ASCII lines are counted without shaping, and each line stands
+/// where a full shaping of the file puts it, to the bit. The file mixes
+/// what the count takes with what it leaves to the shaper.
+#[test]
+fn a_long_code_file_counted_stands_where_the_shaped_one_does() {
+    let mut text = String::new();
+    for i in 0..4500 {
+        match i % 11 {
+            0 => text.push_str(&format!(
+                "let value_{i} = \"{}\";\n",
+                "word ".repeat(i % 40)
+            )),
+            1 => text.push_str(&format!("\tindented(with, a, tab, {i});\n")),
+            2 => text.push_str(&format!(
+                "// caf\u{e9} {i} {}\n",
+                "\u{e9}t\u{e9} ".repeat(i % 30)
+            )),
+            3 => text.push('\n'),
+            4 => text.push_str(&format!(
+                "{}/{}-{}\n",
+                "a".repeat(i % 200),
+                "b".repeat(90),
+                i
+            )),
+            5 => text.push_str(&format!("x{}   \n", " y".repeat(i % 60))),
+            _ => text.push_str(&format!("fn f{i}() {{ call({i}, {}); }}\n", i * 7)),
+        }
+    }
+    let dir = std::env::temp_dir().join("oryx-counted-file");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("counted.rs");
+    std::fs::write(&path, &text).unwrap();
+    let doc = load::open(&path, None).unwrap().document;
+    let mut fonts = fonts();
+    for width in [1000.0, 520.0] {
+        let full = lay_doc(&doc, width, &mut fonts);
+        let lines = text.lines().count();
+        let far = full.approx_top(0, lines - 40).unwrap();
+        for scroll in [0.0, far] {
+            let counted = windowed_doc(&doc, width, &mut fonts, scroll, 600.0);
+            assert_eq!(
+                counted.height.to_bits(),
+                full.height.to_bits(),
+                "width {width}"
+            );
+            for line in 0..=lines {
+                assert_eq!(
+                    counted.approx_top(0, line).map(DocY::to_bits),
+                    full.approx_top(0, line).map(DocY::to_bits),
+                    "width {width} scroll {scroll} line {line}"
+                );
+            }
+        }
+    }
+}
+
+/// In a code file the lit occurrences are searched in the lines the
+/// layout holds, the only ones a rectangle is built for: at any scroll
+/// the rectangles are those the matches of the whole file give.
+#[test]
+fn the_occurrences_of_the_held_lines_draw_what_the_whole_file_draws() {
+    use oryx::ui::occurrences::{self, Match};
+    use oryx::ui::selection::{self, ModelPos, Selection};
+    let mut text = String::new();
+    for i in 0..3000 {
+        match i % 7 {
+            0 => text.push_str(&format!("let count = recount({i}) + count;\n")),
+            3 => text.push_str(&format!(
+                "// {} count\n",
+                "a long comment that wraps ".repeat(8)
+            )),
+            5 => text.push('\n'),
+            _ => text.push_str(&format!("value_{i} = count_all[{i}];\n")),
+        }
+    }
+    let path = std::env::temp_dir().join(format!("oryx-held-lines-{}.rs", std::process::id()));
+    std::fs::write(&path, &text).unwrap();
+    let doc = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let viewport = 600.0;
+    let clicked = Selection {
+        start: ModelPos {
+            block: 0,
+            span: 1400,
+            byte: 4,
+        },
+        end: ModelPos {
+            block: 0,
+            span: 1400,
+            byte: 9,
+        },
+    };
+    assert_eq!(selection::plain_text(&clicked, &doc), "count");
+    let mut seen = 0;
+    for matched in [Match::Word, Match::Text] {
+        let mut found = occurrences::find(&doc, clicked, matched).expect("a set");
+        let all = found.all_matches(&doc);
+        for scroll in [0.0, 4_000.0, 31_000.0, 45_000.0, 1.0e7] {
+            let lay = windowed(&doc, 500.0, scroll, viewport);
+            let mut fonts = fonts();
+            let (lo, hi) = (
+                scroll - DocY::from(2.0 * viewport),
+                scroll + DocY::from(3.0 * viewport),
+            );
+            let rects = |fonts: &mut FontStore, matches: &[Selection]| -> Vec<_> {
+                selection::window_rects(&lay, &doc, fonts, matches, lo, hi)
+                    .into_iter()
+                    .map(|(_, rect)| rect)
+                    .collect()
+            };
+            found.search_held(&doc, selection::held_parts(&lay, &doc));
+            assert!(
+                found.matches.len() < all.len() / 4,
+                "{} of {} matches kept at {scroll}",
+                found.matches.len(),
+                all.len()
+            );
+            let held = rects(&mut fonts, &found.matches);
+            assert_eq!(held, rects(&mut fonts, &all), "{matched:?} at {scroll}");
+            seen += held.len();
+        }
+    }
+    assert!(seen > 50, "{seen} rectangles compared");
+}
+
+/// A text file with a line of fifteen pieces between two ordinary
+/// lines, the view in the middle of the long line. The layout holds
+/// the pieces around the view, not the line. The top of the view is a
+/// place inside the line, and the table answers for it by piece. The
+/// occurrences searched in the held part draw what the whole file's
+/// draw. A key typed there, a line break and its removal splice the
+/// layout as a fresh pass lays out the same pieces.
+#[test]
+fn a_long_line_is_held_by_its_pieces_around_the_view() {
+    use oryx::paint::scroll;
+    use oryx::ui::occurrences::{self, Match};
+    use oryx::ui::selection::{self, ModelPos, Selection};
+    let long: String = (0..7_000).map(|i| format!("\"key{i}\": {i}, ")).collect();
+    assert!(long.len() > 14 * highlight::LONG_LINE);
+    let base = format!("first\n{long}\nlast line\n");
+    let path = std::env::temp_dir().join(format!("oryx-pieces-{}.txt", std::process::id()));
+    std::fs::write(&path, &base).unwrap();
+    let mut doc = load::open(&path, None).unwrap().document;
+    let mut reference = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let kind = load::FileKind::Text;
+    let (width, viewport) = (500.0, 400.0);
+    let height = windowed(&doc, width, 0.0, viewport).height;
+    let scroll = (height / 2.0).round();
+    let mut lay = windowed(&doc, width, scroll, viewport);
+    lay.records_consistent().unwrap();
+
+    let held = selection::held_parts(&lay, &doc);
+    assert_eq!(held.len(), 1, "the long line alone is around the view");
+    let (line, from, to) = held[0];
+    assert_eq!(line, 1);
+    assert!(
+        from > highlight::LONG_LINE
+            && to < long.len() - highlight::LONG_LINE
+            && to - from < long.len() / 2,
+        "the pieces around the view are held: {from}..{to} of {}",
+        long.len()
+    );
+
+    // The top of the view is a place inside the line.
+    let line_start = "first\n".len();
+    let top = scroll::top_offset(&lay, &doc, scroll);
+    assert!(top > line_start + from && top < line_start + to, "{top}");
+    let piece_top = scroll::offset_top(&lay, &doc, top).unwrap();
+    assert!(piece_top <= scroll + 1.0 && piece_top > scroll - DocY::from(20.0 * viewport));
+    assert_eq!(scroll::top_offset(&lay, &doc, piece_top), top);
+    let span = scroll::offset_span(&lay, &doc, top + 10).unwrap();
+    assert_eq!(span.start, piece_top);
+    assert!(span.end > scroll);
+    assert_eq!(
+        scroll::offset_top(&lay, &doc, line_start),
+        lay.approx_top(0, 1)
+    );
+    // A run of that piece stands where the table says the piece does.
+    let first_run = lay
+        .runs
+        .iter()
+        .find(|run| matches!(run.text, oryx::layout::TextRef::Model { start, .. } if start as usize == top - line_start))
+        .expect("the piece's first run is held");
+    assert_eq!(first_run.y, piece_top);
+
+    // The occurrences of the held part.
+    let key = from + long[from..].find("key").unwrap();
+    let at = |byte| ModelPos {
+        block: 0,
+        span: 1,
+        byte,
+    };
+    for matched in [Match::Text, Match::Word] {
+        let sel = match matched {
+            Match::Text => Selection {
+                start: at(key),
+                end: at(key + 3),
+            },
+            // The number after the colon, a whole word.
+            Match::Word => {
+                let colon = key + long[key..].find(": ").unwrap() + 2;
+                let comma = colon + long[colon..].find(',').unwrap();
+                Selection {
+                    start: at(colon),
+                    end: at(comma),
+                }
+            }
+        };
+        let mut found = occurrences::find(&doc, sel, matched).expect("a set");
+        let all = found.all_matches(&doc);
+        found.search_held(&doc, held.clone());
+        assert!(found.matches.len() < all.len().max(2) / 2 || all.len() < 4);
+        let mut fonts = fonts();
+        let (lo, hi) = (
+            scroll - DocY::from(2.0 * viewport),
+            scroll + DocY::from(3.0 * viewport),
+        );
+        let rects = |fonts: &mut FontStore, matches: &[Selection]| -> Vec<_> {
+            selection::window_rects(&lay, &doc, fonts, matches, lo, hi)
+                .into_iter()
+                .map(|(_, rect)| rect)
+                .collect()
+        };
+        let drawn = rects(&mut fonts, &found.matches);
+        if matched == Match::Text {
+            assert!(drawn.len() > 20, "{} rectangles", drawn.len());
+        }
+        assert_eq!(drawn, rects(&mut fonts, &all), "{matched:?}");
+    }
+
+    // A key in the held part, a line break there, and its removal.
+    let place = line_start + key;
+    let steps: &[(usize, usize, &str)] = &[
+        (place, place, "x"),
+        (place + 40, place + 40, "\n"),
+        (place + 40, place + 41, ""),
+        (place, place + 1, ""),
+    ];
+    for &(start, end, text) in steps {
+        fast_keystroke(
+            &mut doc,
+            &mut reference,
+            kind,
+            &mut lay,
+            start..end,
+            text,
+            scroll,
+            viewport,
+        );
+        lay.records_consistent().unwrap();
+        let fresh = windowed_as(&reference, Some(&lay), width, scroll, viewport);
+        assert_same_layout(&lay, &doc, &fresh, &reference);
+    }
+    assert_eq!(&*doc.source, base.as_str());
+}
+
+/// A text file with a line of fifteen pieces between two ordinary
+/// lines, and a layout whose window is at the top of the file: it holds
+/// no row of a place far down the long line. The block table answers
+/// for such a place with the top of its piece, which is rows above the
+/// place's own row. With the distance `row_in_piece` reads on the piece
+/// laid out alone, the answer is the row that a layout around the place
+/// draws. A character of two bytes in each word puts some pieces' ends
+/// beside one.
+#[test]
+fn a_landing_inside_a_long_line_is_on_its_row() {
+    use oryx::edit::caret;
+    use oryx::paint::{preview, scroll};
+    let long: String = (0..7_000)
+        .map(|i| format!("\"cl\u{e9}{i}\": {i}, "))
+        .collect();
+    assert!(long.len() > 14 * highlight::LONG_LINE);
+    let base = format!("first\n{long}\nlast line\n");
+    let path = std::env::temp_dir().join(format!("oryx-piece-row-{}.txt", std::process::id()));
+    std::fs::write(&path, &base).unwrap();
+    let doc = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let (width, viewport) = (500.0, 400.0);
+    let far = windowed(&doc, width, 0.0, viewport);
+    let mut fonts = fonts();
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    let row_h = metrics::LINE_HEIGHT * oryx::layout::line_face(&doc, &cfg()).1;
+    let line = "first\n".len();
+    let mut inside_of = |at: usize| {
+        preview::row_in_piece(
+            &doc,
+            &far,
+            &theme(),
+            &mut fonts,
+            &mut media,
+            &cfg(),
+            width,
+            at,
+        )
+    };
+    let places = [
+        line,
+        line + 300,
+        line + 20_000,
+        line + long.len() / 2,
+        line + long.len() / 2 + 3_001,
+        line + long.len() - 3,
+        line + long.len(),
+    ];
+    let mut deep = 0;
+    for at in places {
+        let table = scroll::table_row_top(&far, &doc, 0, at).unwrap();
+        let inside = inside_of(at).expect("a place in a long line");
+        let near = windowed(&doc, width, table + inside, viewport);
+        let drawn = caret::row_top(&near, &doc, at).expect("the row is held around its landing");
+        assert!(
+            (table + inside - drawn).abs() < 0.01,
+            "at {at}: the piece at {table}, the row {inside} under it, drawn at {drawn}"
+        );
+        // The window at the top holds the first piece, and draws its
+        // rows where the other layout does.
+        match caret::row_top(&far, &doc, at) {
+            Some(held) => assert_eq!(held, drawn, "at {at}"),
+            None if drawn - table > DocY::from(5.0 * row_h) => deep += 1,
+            None => {}
+        }
+    }
+    assert!(deep >= 3, "the table alone is rows above {deep} places");
+    // An ordinary line has no piece.
+    assert_eq!(inside_of(2), None);
+    assert_eq!(inside_of(base.len() - 4), None);
+}
+
+/// A view far down a long line, kept across a new width after a paste
+/// near the line's start. The edit cut again the pieces it touched, so
+/// the pieces of the layout before the new width are not those the new
+/// pass cuts: the place is kept by its byte, not by its piece.
+#[test]
+fn a_view_in_a_long_line_is_kept_across_a_new_width_after_an_edit() {
+    use oryx::paint::scroll::TopPlace;
+    let long: String = (0..30_000).map(|i| format!("word{i} ")).collect();
+    let base = format!("first\n{long}\nlast\n");
+    let path = std::env::temp_dir().join(format!("oryx-kept-{}.txt", std::process::id()));
+    std::fs::write(&path, &base).unwrap();
+    let mut doc = load::open(&path, None).unwrap().document;
+    let mut reference = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let (viewport, line_start) = (400.0, "first\n".len());
+    let mut lay = windowed(&doc, 500.0, 0.0, viewport);
+    let at = line_start + 3_000;
+    fast_keystroke(
+        &mut doc,
+        &mut reference,
+        load::FileKind::Text,
+        &mut lay,
+        at..at,
+        &"paste ".repeat(700),
+        0.0,
+        viewport,
+    );
+    // The byte of the first row at or under the top edge.
+    let top_byte = |lay: &LayoutDoc, scroll: DocY| -> usize {
+        lay.runs
+            .iter()
+            .filter(|run| run.y >= scroll && run.span == 1)
+            .find_map(|run| match run.text {
+                oryx::layout::TextRef::Model { start, .. } => Some(start as usize),
+                _ => None,
+            })
+            .expect("a row of the long line under the top edge")
+    };
+    for share in [0.25, 0.5, 0.75] {
+        let scroll = (lay.height * share).round();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        window_to(
+            &doc,
+            &theme(),
+            &mut fonts(),
+            &mut media,
+            &cfg(),
+            &mut lay,
+            None,
+            scroll,
+            viewport,
+            true,
+        );
+        let place = TopPlace::of(&lay, &doc, scroll).expect("a place in the long line");
+        let before = top_byte(&lay, scroll);
+        let wider = windowed(&reference, 540.0, 0.0, viewport);
+        let kept = place
+            .scroll(&wider, &reference)
+            .expect("the line is placed");
+        let wider = windowed(&reference, 540.0, kept, viewport);
+        let after = top_byte(&wider, kept);
+        assert!(
+            before.abs_diff(after) < 200,
+            "at {share}: byte {before} at the top, then {after}"
+        );
+    }
+}
+
+/// A file of one very long line, stopped while the line is placed a
+/// chunk at a step: the layout holds the start of the line, and the
+/// occurrences searched in that start draw what the whole line's draw.
+/// The same start is not searched twice.
+#[test]
+fn the_occurrences_of_a_long_line_in_chunks_are_those_of_its_held_start() {
+    use oryx::ui::occurrences::{self, Match};
+    use oryx::ui::selection::{self, ModelPos, Selection};
+    let line: String = (0..40_000)
+        .map(|i| format!("count recount{i} aa aaa "))
+        .collect();
+    let path = std::env::temp_dir().join(format!("oryx-held-start-{}.txt", std::process::id()));
+    std::fs::write(&path, &line).unwrap();
+    let doc = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let mut fonts = fonts();
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    let (mut lay, mut pass) = layout_begin(&doc, &cfg(), 500.0);
+    pass.retain_around(0.0, 600.0);
+    for _ in 0..6 {
+        assert!(!layout_step(
+            &doc,
+            &theme(),
+            &mut fonts,
+            &mut media,
+            &cfg(),
+            &mut lay,
+            &mut pass
+        ));
+    }
+    lay.index_more();
+    let held = selection::held_parts(&lay, &doc);
+    assert_eq!(held.len(), 1, "one line");
+    assert!(
+        held[0].1 == 0 && held[0].2 > 1000 && held[0].2 < line.len() / 4,
+        "the start of the line is held: {} of {}",
+        held[0].2,
+        line.len()
+    );
+    let at = |byte| ModelPos {
+        block: 0,
+        span: 0,
+        byte,
+    };
+    for (matched, sel) in [
+        (Match::Word, 0..5),
+        (Match::Text, 0..5),
+        (Match::Text, 6..8),
+        (
+            Match::Text,
+            line.find(" aa ").unwrap() + 1..line.find(" aa ").unwrap() + 3,
+        ),
+    ] {
+        let sel = Selection {
+            start: at(sel.start),
+            end: at(sel.end),
+        };
+        let mut found = occurrences::find(&doc, sel, matched).expect("a set");
+        let all = found.all_matches(&doc);
+        found.search_held(&doc, held.clone());
+        assert!(
+            !found.matches.is_empty() && found.matches.len() < all.len() / 4,
+            "{} of {} matches kept",
+            found.matches.len(),
+            all.len()
+        );
+        assert!(
+            all.starts_with(&found.matches),
+            "the matches of the start are the first of the line's"
+        );
+        let rects = |fonts: &mut FontStore, matches: &[Selection]| -> Vec<_> {
+            selection::window_rects(&lay, &doc, fonts, matches, -1200.0, 1800.0)
+                .into_iter()
+                .map(|(_, rect)| rect)
+                .collect()
+        };
+        let held_rects = rects(&mut fonts, &found.matches);
+        assert!(!held_rects.is_empty());
+        assert_eq!(held_rects, rects(&mut fonts, &all), "{matched:?} {sel:?}");
+        let kept = found.matches.as_ptr();
+        found.search_held(&doc, held.clone());
+        assert_eq!(
+            found.matches.as_ptr(),
+            kept,
+            "the same start is not searched again"
+        );
+    }
 }

@@ -13,7 +13,7 @@ use oryx::doc::stream::{self, ParseWorker};
 use oryx::edit::{
     self,
     autosave::{self, Verdict},
-    caret::{self, Caret, CaretBox, Motion},
+    caret::{self, Caret, CaretBox, Face, Motion},
     splice::{self, Ledger, Placed, Replay},
     undo::{Kind, Undo},
 };
@@ -21,17 +21,21 @@ use oryx::export::{self, ExportPass, ExportSettings};
 use oryx::input::{
     self,
     keymap::{self, Command, KeyOwner},
+    log as input_log,
+    method::{self, CommitTo, Gate, Typed},
+    route::{self, After, Field, First},
     touch,
 };
 use oryx::layout::{
     self, layout_begin, layout_extend, layout_more, metrics, recolor_batch, window_to, ComicFit,
-    DecoRect, DirectionMode, LayoutDoc, LayoutPass, ShapePool, ViewConfig, OPEN_SLICE, SLICE,
+    DecoRect, DirectionMode, DocY, LayoutDoc, LayoutPass, ShapePool, ViewConfig, OPEN_SLICE, SLICE,
 };
 use oryx::paint;
 use oryx::paint::painter::Painter;
 use oryx::paint::scroll::{self, BandCache};
 use oryx::platform::config::{self, Config, WindowState};
 use oryx::platform::dialog::{self, Answer};
+use oryx::platform::folders;
 use oryx::platform::notes;
 use oryx::platform::save;
 #[cfg(target_os = "linux")]
@@ -40,6 +44,8 @@ use oryx::style::fonts::FontStore;
 use oryx::style::highlight::{self, Highlighter, PendingBlock};
 use oryx::style::seams::Table;
 use oryx::style::theme::{self, Rgba, Theme};
+use oryx::ui::busy::{self, Busy};
+use oryx::ui::compose;
 use oryx::ui::confirm;
 use oryx::ui::export::{ExportDialog, ExportProgress};
 use oryx::ui::goto::{self, GotoState};
@@ -69,9 +75,20 @@ use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, SmolStr};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
+
+mod view;
+
+use view::{click_on_picture, waiting_place, wanted_scroll, Page, Place, PressReads, View};
+// The tests of the plain parts of the view are in this file.
+#[cfg(test)]
+use view::{
+    caret_due, caret_line_edge, caret_line_in_view, caret_row, filed_height, keeps_scroll,
+    kept_caret_height, line_landing, snap_still_owed, waiting_height, CaretDue, CaretRow,
+    CaretSeat, Kept,
+};
 
 /// How often owed recolors land while highlights wash in.
 const RECOLOR_WAVE: Duration = Duration::from_millis(400);
@@ -327,12 +344,11 @@ pub fn run(
         last_pass: Duration::ZERO,
         settle_at: None,
         pass_spent: Duration::ZERO,
-        kept_view: None,
-        pending_anchor: None,
-        pending_offset: None,
-        landing_settle: None,
+        view: View::default(),
+        preview: None,
         history: History::default(),
         pending_step: None,
+        held: route::Held::default(),
         search_origin: None,
         book_toc,
         positions: config::Positions::load(),
@@ -350,7 +366,6 @@ pub fn run(
         mute_mouse_until: None,
         pinch_base: 1.0,
         band: None,
-        scroll_y: 0.0,
         modifiers: ModifiersState::empty(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         drag: None,
@@ -407,14 +422,12 @@ pub fn run(
         seams: HashMap::new(),
         spec_band: None,
         guessed: HashMap::new(),
-        bottom_hold: scroll::BottomHold::default(),
         confirm: None,
         help_stash: None,
         edit_park: None,
         resume_edit: HashSet::new(),
         note_file: None,
         note_from: None,
-        pending_row: None,
         pending_search_jump: None,
         disk_seen: None,
         new_file: false,
@@ -427,14 +440,17 @@ pub fn run(
         crlf: opened_crlf,
         cr: opened_cr,
         bom: opened_bom,
-        caret_snap: false,
-        caret_seat: None,
         blink_visible: true,
-        ime_on: false,
         blink_flip: Instant::now(),
         caret_was: None,
         drawn_once: false,
         focused: true,
+        input_method_on: false,
+        composition: method::Composition::default(),
+        text_caret: None,
+        caret_sent: method::Sent::default(),
+        caret_point: false,
+        input_log: open_input_log(),
         pause_save: autosave::Pause::default(),
         note_seat: None,
         note_copy: autosave::Pause::default(),
@@ -448,9 +464,16 @@ pub fn run(
         count_at: None,
         count_inbox: std::sync::mpsc::channel(),
         count_asked: 0,
+        count_live: Arc::new(()),
+        busy: Busy::default(),
+        dot_shown: false,
         open_failed: refused_at_start,
         gutter_measured: None,
-        notice: None,
+        // A portable copy whose `data` folder refuses a file says at
+        // each launch where the settings go.
+        notice: folders::get()
+            .notice()
+            .map(|text| Notice::new(text, Instant::now())),
         notice_canvas: None,
         display_lost: None,
     };
@@ -461,7 +484,7 @@ pub fn run(
     if let Some(job) = book {
         app.start_book(job);
     }
-    app.pending_offset = app
+    app.view.pending_offset = app
         .document
         .book_id
         .as_deref()
@@ -557,7 +580,7 @@ fn outline_current(
     outline: &mut OutlineTree,
     side: &Sidebar,
     lay: &LayoutDoc,
-    scroll_y: f32,
+    scroll_y: DocY,
     view_h: f32,
     pending: bool,
 ) -> Option<usize> {
@@ -611,8 +634,8 @@ fn release_act(grabbed: bool, on_page: bool, selected: bool, reading: bool) -> R
 /// Whether the view shows the end of the page: the scroll stops where
 /// the page's end meets the view's bottom. While the layout is pending,
 /// the height is the part placed so far, and its edge is not the end.
-fn page_end_reached(scroll_y: f32, view_h: f32, height: f32, pending: bool) -> bool {
-    !pending && scroll_y + view_h >= height - 1.0
+fn page_end_reached(scroll_y: DocY, view_h: f32, height: DocY, pending: bool) -> bool {
+    !pending && scroll_y + DocY::from(view_h) >= height - 1.0
 }
 
 /// A link target naming a file on disk: resolved against the document's
@@ -634,30 +657,91 @@ fn file_link_target(target: &str, base: Option<&Path>) -> Option<(PathBuf, Optio
     path.is_file().then_some((path, fragment))
 }
 
-/// Fills the caret bar into a 0RGB frame, clipped to the viewport. The
-/// box arrives in document space; the frame starts at the sidebar inset
-/// and scrolls by `scroll_y`.
+/// The caret's bar on the frame, clipped to it. The box arrives in
+/// document space; the frame starts at the sidebar inset and scrolls
+/// by `scroll_y`. The caret paints it, and the system's input method
+/// opens its candidates beside it.
+fn caret_bar(
+    width: u32,
+    height: u32,
+    inset: u32,
+    scroll_y: DocY,
+    scale: f32,
+    caret: CaretBox,
+) -> method::Area {
+    let bar = ((1.5 * scale).round() as u32).max(1);
+    let x0 = (caret.x.max(0.0) as u32).saturating_add(inset).min(width);
+    let x1 = x0.saturating_add(bar).min(width);
+    let top = layout::relative_y(caret.y, scroll_y);
+    let y0 = (top.max(0.0) as u32).min(height);
+    let y1 = ((top + caret.h).max(0.0) as u32).min(height);
+    method::Area {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+/// Where the box of an input method's composing text is drawn in the
+/// editor, in logical pixels: at the caret's bar (`caret_bar`), over
+/// the caret's row, in the face of the text there. Its room is the
+/// pane's text: from the end of the line numbers' room (`gutter`, zero
+/// when they are off) to the scrollbar's strip. The text is centered
+/// on the row, as the row's own text is.
+#[allow(clippy::too_many_arguments)]
+fn compose_spot<'a>(
+    width: u32,
+    inset: u32,
+    scroll_y: DocY,
+    scale: f32,
+    gutter: f32,
+    caret: CaretBox,
+    face: Face<'a>,
+    theme: &Theme,
+) -> compose::Spot<'a> {
+    let top = layout::relative_y(caret.y, scroll_y) / scale;
+    let height = caret.h / scale;
+    let size = face.size / scale;
+    compose::Spot {
+        x: (caret.x.max(0.0) + inset as f32) / scale,
+        top,
+        height,
+        // The painter sets a line 1.25 times the size high.
+        text_top: top + (height - 1.25 * size) / 2.0,
+        room: (
+            (inset as f32 + gutter) / scale,
+            width as f32 / scale - scrollbar::STRIP_WIDTH,
+        ),
+        family: face.family,
+        size,
+        weight: face.weight,
+        bg: theme.ui.overlay_bg,
+        fg: theme.ui.overlay_fg,
+        // On the page the box's color differs from what is around it.
+        edged: false,
+    }
+}
+
+/// Fills the caret bar into a 0RGB frame, clipped to the viewport
+/// (`caret_bar`).
 #[allow(clippy::too_many_arguments)]
 fn draw_caret(
     frame: &mut [u32],
     width: u32,
     height: u32,
     inset: u32,
-    scroll_y: f32,
+    scroll_y: DocY,
     scale: f32,
     caret: CaretBox,
     color: Rgba,
 ) {
     let value = oryx::paint::pixel(color.r, color.g, color.b);
-    let bar = ((1.5 * scale).round() as u32).max(1);
-    let x0 = (caret.x.max(0.0) as u32).saturating_add(inset).min(width);
-    let x1 = x0.saturating_add(bar).min(width);
-    let top = caret.y - scroll_y;
-    let y0 = (top.max(0.0) as u32).min(height);
-    let y1 = ((top + caret.h).max(0.0) as u32).min(height);
-    for y in y0..y1 {
+    let bar = caret_bar(width, height, inset, scroll_y, scale, caret);
+    let (x0, y0) = (bar.x as u32, bar.y as u32);
+    for y in y0..y0 + bar.h {
         let row = (y * width) as usize;
-        for x in x0..x1 {
+        for x in x0..x0 + bar.w {
             frame[row + x as usize] = value;
         }
     }
@@ -671,7 +755,7 @@ fn draw_strip(
     width: u32,
     height: u32,
     inset: u32,
-    scroll_y: f32,
+    scroll_y: DocY,
     strip: &paint::gutter::Strip,
 ) {
     let top = (strip.y - scroll_y) as i64;
@@ -692,238 +776,20 @@ fn draw_strip(
     }
 }
 
-/// A place in the source the view shows once the layout reaches it.
-/// `below` is how far under the top of the view its line stands: zero
-/// for a jump, and for a crossing between the page and the editor the
-/// height the line had on the screen.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Place {
-    offset: usize,
-    below: f32,
-    /// The offset names a line to show, a caret's or a jump's, rather
-    /// than what stood at the top of the page: on a rendered page the
-    /// line's own row stands at `below`, not its block's top (`line_landing`).
-    /// Never set for a place the page itself recorded, which comes back
-    /// pixel for pixel through its block.
-    line: bool,
-}
-
-impl Place {
-    fn top(offset: usize) -> Place {
-        Place {
-            offset,
-            below: 0.0,
-            line: false,
-        }
-    }
-
-    fn by_line(self, line: bool) -> Place {
-        Place { line, ..self }
-    }
-
-    /// A jump to a line: the line stands in the middle of the view,
-    /// with as much of the file above it as below. The scroll's clamp
-    /// keeps a line near the file's start or end as close to the
-    /// middle as the file allows.
-    fn centered(offset: usize, view_h: f32, row_h: f32) -> Place {
-        Place {
-            offset,
-            below: ((view_h - row_h) / 2.0).max(0.0),
-            line: false,
-        }
-    }
-
-    /// A step of the history: the line comes back at the height it
-    /// stood at, kept inside the view when the window shrank since.
-    /// While editing the caret's row comes back whole; while reading, a
-    /// line the top edge cut keeps its cut, so the view is the one left.
-    /// In the editor, a caret the reader had scrolled away from (`away`)
-    /// comes back at its true distance from the view, outside it again.
-    /// On the page that distance measures nothing, since it counts rows
-    /// of the editor. The page cannot bring that view back, so the step
-    /// is a jump to the line of the caret, which stands in the middle. A
-    /// caret row that an edge only cut shows whole at that edge.
-    fn returned(
-        offset: usize,
-        below: f32,
-        away: bool,
-        view_h: f32,
-        row_h: f32,
-        editing: bool,
-    ) -> Place {
-        if away && editing {
-            return Place {
-                offset,
-                below,
-                line: false,
-            };
-        }
-        let outside = below + row_h <= 0.0 || below >= view_h;
-        if away && outside {
-            return Place::centered(offset, view_h, row_h);
-        }
-        let floor = if editing || away { 0.0 } else { f32::MIN };
-        Place {
-            offset,
-            below: below.min((view_h - row_h).max(0.0)).max(floor),
-            line: false,
-        }
-    }
-}
-
-/// The place a landing still waiting for the layout will show, which is
-/// where the reader stands for the history. While a landing waits the
-/// view has not moved, so a measure of the screen would file the place
-/// left a second time, or the distance of a caret the view has not
-/// followed yet. In the editor only a landing on the caret counts, since
-/// the caret may have moved since. While reading, the landing of a page
-/// is applied after the landing of a row, so it is the one that stays.
-fn waiting_place(row: Option<Place>, page: Option<Place>, caret: Option<usize>) -> Option<Place> {
-    match caret {
-        Some(caret) => row.filter(|place| place.offset == caret),
-        None => page.or(row),
-    }
-}
-
-/// Whether a new layout pass with no kept place keeps the scroll of the
-/// view as a distance, to bring it back once the layout reaches that
-/// height again. Not while a landing waits: the landing says where the
-/// view goes, and on a large file the kept distance would be applied
-/// after it. After a crossing between the page and the editor the kept
-/// distance would even be the other document's.
-fn keeps_scroll(scroll_y: f32, landing_waits: bool) -> bool {
-    scroll_y > 0.0 && !landing_waits
-}
-
-/// What a new layout pass keeps of the view, brought back once the
-/// layout reaches it. A new size or a new width changes the height of
-/// the page above the view, so a distance in pixels would show other
-/// lines: the pass keeps a place in the text where it can.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Kept {
-    /// The scroll as a distance from the top of the page, when no
-    /// layout was there to read a place from: a reload.
-    Distance(f32),
-    /// In the editor, how far under the top of the view the caret's row
-    /// stood. The caret is where the reader works, so its row keeps its
-    /// height on the screen.
-    Caret(f32),
-    /// The block or the line at the top of the view.
-    Top(scroll::TopPlace),
-}
-
-impl Kept {
-    /// What the view keeps. `caret_row` is the top of the caret's row
-    /// while editing. A caret in view is kept at its height. A caret
-    /// the reader scrolled away from, or whose row an edge cuts, is
-    /// left where it is: the view is kept by its top, as on the page.
-    /// None at the top of the file, where the view stays.
-    fn of(
-        caret_row: Option<f32>,
-        row_h: f32,
-        scroll_y: f32,
-        view_h: f32,
-        top: impl FnOnce() -> Option<scroll::TopPlace>,
-    ) -> Option<Kept> {
-        let in_view = caret_row
-            .map(|row_y| filed_height(row_y, row_h, scroll_y, view_h))
-            .filter(|(_, away)| !away);
-        match in_view {
-            Some((below, _)) => Some(Kept::Caret(below)),
-            None => top().map(Kept::Top),
-        }
-    }
-
-    /// A zoom step made while the kept view still waits for the layout.
-    /// A distance grows with the text. A place holds, so several steps
-    /// in a row return to the place of the first one.
-    fn zoomed(self, ratio: f32) -> Kept {
-        match self {
-            Kept::Distance(y) => Kept::Distance(y * ratio),
-            place => place,
-        }
-    }
-}
-
-/// The height a kept caret row comes back at: where it stood, moved up
-/// when its rows grew taller and the bottom edge would cut it.
-fn kept_caret_height(below: f32, view_h: f32, row_h: f32) -> f32 {
-    below.min((view_h - row_h).max(0.0)).max(0.0)
-}
-
-/// Whether the first row of a caret's line stands whole in the view.
-fn caret_line_in_view(row_y: f32, row_h: f32, scroll_y: f32, view_h: f32) -> bool {
-    row_y >= scroll_y && row_y + row_h <= scroll_y + view_h
-}
-
-/// The height the line of a far caret is seated at: the top edge of the
-/// view when the line is above it, else the bottom edge, as the view
-/// follows a caret that walks out of it.
-fn caret_line_edge(row_y: f32, row_h: f32, scroll_y: f32, view_h: f32) -> f32 {
-    if row_y < scroll_y {
-        0.0
-    } else {
-        (view_h - row_h).max(0.0)
-    }
-}
-
-/// Whether the next frame still owes the view to the caret after a
-/// caret key showed it. `settled` says that the row of the caret
-/// answered, or that its line is seated with nothing left to wait for.
-/// What an edit owed stays owed: until the frame lays the rows out
-/// again, the box of the caret is the first row of its line, so a key
-/// read before that frame cannot bring the caret's own row into view.
-fn snap_still_owed(owed: bool, settled: bool) -> bool {
-    owed || !settled
-}
-
-/// The view as the seat of a far caret's line left it. While the view
-/// stays there, the caret's own row is still owed. A view that moved
-/// since, by the wheel or the scrollbar, owes the caret nothing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CaretSeat {
-    /// The offset of the caret when its line was seated.
-    offset: usize,
-    /// The scroll that the seat left.
-    scroll: f32,
-}
-
-/// What a frame does for a caret that is still owed its view.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum CaretDue {
-    /// The layout holds the row of the caret: the view snaps to it.
-    Snap,
-    /// No row to read and no seat made yet: the line is seated with the
-    /// block table.
-    Seat,
-    /// The line is seated and the layout pass still runs: the row
-    /// waits, and the view stays where it is.
-    Wait,
-    /// Nothing more is owed.
-    Drop,
-}
-
-/// What the frame owes a caret at `offset`. `has_box` says that the
-/// layout holds its row, `seat` is the seat made for its line, and
-/// `pending` says that the layout pass still runs. A line is seated
-/// once: while the pass of a file of lines runs, the layout cannot
-/// take the rows of a far line, and a seat made again at each frame
-/// would hold the view against the wheel.
-fn caret_due(
-    has_box: bool,
-    seat: Option<CaretSeat>,
-    offset: usize,
-    scroll_y: f32,
-    pending: bool,
-) -> CaretDue {
-    match seat.filter(|seat| seat.offset == offset) {
-        Some(seat) if seat.scroll != scroll_y => CaretDue::Drop,
-        Some(_) if has_box => CaretDue::Snap,
-        Some(_) if pending => CaretDue::Wait,
-        Some(_) => CaretDue::Drop,
-        None if has_box => CaretDue::Snap,
-        None => CaretDue::Seat,
-    }
+/// A preview and its picture, kept while the view asks for the same
+/// lines at the same place.
+struct PreviewFrame {
+    preview: paint::preview::Preview,
+    /// The rows and, inside a very long line, the pieces it was asked
+    /// for.
+    asked: (std::ops::Range<usize>, Option<std::ops::Range<usize>>),
+    /// The colored lines the preview was built with, so that colors
+    /// that arrive show.
+    colored: usize,
+    width: u32,
+    /// The scroll and the height of `pixels`.
+    painted: Option<(u64, u32)>,
+    pixels: Vec<u32>,
 }
 
 /// The caret the editor takes when it opens while a landing waits: the
@@ -941,27 +807,6 @@ fn waiting_caret(source: &str, place: Place, remembered: Option<usize>) -> usize
     }
 }
 
-/// The height the history files for the caret's row, and whether the
-/// row stood outside the view or cut by one of its edges. A row in view
-/// files the height a step keeps inside the view. A row the reader
-/// scrolled away from files its true distance from the top of the view,
-/// so the step brings back the view that was left, not the caret.
-fn filed_height(row_y: f32, row_h: f32, scroll_y: f32, view_h: f32) -> (f32, bool) {
-    let below = row_y - scroll_y;
-    let held = caret::held(row_y, row_h, scroll_y, view_h);
-    (below, below != held)
-}
-
-/// What the history files for a caret whose landing still waits for
-/// the layout: the height the landing will stand its row at, and whether
-/// that height is outside the view or cut by one of its edges, the case
-/// of a step back to a caret the reader had scrolled away from.
-fn waiting_height(place: Place, row_h: f32, view_h: f32) -> (f32, bool) {
-    // The height is counted from the top of the view the landing will
-    // show, so that view starts at zero.
-    filed_height(place.below, row_h, 0.0, view_h)
-}
-
 /// The offset the editor remembers after a step of the history made
 /// while reading, so that it opens with its caret there while the line
 /// is still in view, as after a jump to a line. Only a place that names
@@ -969,6 +814,16 @@ fn waiting_height(place: Place, row_h: f32, view_h: f32) -> (f32, bool) {
 /// place taken while reading is the top of a view.
 fn step_mark(place: &history::Entry) -> Option<usize> {
     place.editing.then_some(place.offset)
+}
+
+/// Whether a place of the history went with its file, removed from
+/// disk since. A place of the document on screen (`open`) did not: its
+/// text is in memory.
+fn place_lost(place: &history::Entry, open: Option<&Path>) -> bool {
+    place
+        .file
+        .as_deref()
+        .is_some_and(|file| Some(file) != open && !file.exists())
 }
 
 /// The height of the row a jump or a step of the history lands: a file
@@ -1124,7 +979,7 @@ struct Parked {
     document: Document,
     layout: Option<LayoutDoc>,
     pass: Option<LayoutPass>,
-    scroll_y: f32,
+    scroll_y: DocY,
     layout_width: f32,
     /// The edits since the page was rendered, over the page's own
     /// text: the outline's offsets are the page's, and this ledger
@@ -1152,7 +1007,11 @@ struct Stash {
     lossy: bool,
     mode: edit::Mode,
     caret: Option<Caret>,
-    scroll_y: f32,
+    scroll_y: DocY,
+    /// The steps of the history that waited for the file's measure
+    /// (`View::steps_held`): the help page has the view meanwhile, and
+    /// a scroll on it would drop them.
+    steps_held: i32,
     layout: Option<LayoutDoc>,
     pass: Option<LayoutPass>,
     layout_width: f32,
@@ -1213,7 +1072,7 @@ fn comic_fit_step(fit: ComicFit, dir: i32, height: f32) -> ComicFit {
 /// The next page top in the given direction, from the sorted tops of a
 /// comic layout. None past the last top going down; going up from
 /// anywhere below the first page answers the start.
-fn page_step_target(tops: &[f32], current: f32, dir: i32) -> Option<f32> {
+fn page_step_target(tops: &[DocY], current: DocY, dir: i32) -> Option<DocY> {
     if dir > 0 {
         tops.iter().copied().find(|&t| t > current + 1.0)
     } else {
@@ -1302,6 +1161,83 @@ fn live_caret(owner: KeyOwner, editing: bool, focused: bool) -> Option<CaretAt> 
             Some(CaretAt::Field)
         }
         KeyOwner::Text | KeyOwner::Code => editing.then_some(CaretAt::Text),
+    }
+}
+
+/// Whether the window's display takes a point for the caret of the
+/// input method, and no area: X11 (winit, `x11/window.rs`).
+fn takes_a_point(window: &Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    matches!(
+        window.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+    )
+}
+
+/// Opens the input log, in a build made with the `input-log` feature,
+/// when `ORYX_INPUT_LOG` names a file. The log has the keys typed: a
+/// release is built without the feature, and does not read the
+/// variable.
+///
+/// The first line says the version, the system, and on Linux which of
+/// Wayland and X11 the variables name (`log_session`). The log is
+/// opened after the event loop is built. By then the Wayland client
+/// has taken `WAYLAND_SOCKET` out of the environment, so a launch on a
+/// socket that a launcher passed is named by `DISPLAY`, or not at all.
+fn open_input_log() -> Option<input_log::InputLog> {
+    if !cfg!(feature = "input-log") {
+        return None;
+    }
+    let path = std::env::var_os("ORYX_INPUT_LOG").filter(|path| !path.is_empty())?;
+    let session = log_session(
+        cfg!(target_os = "linux"),
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("WAYLAND_SOCKET").as_deref(),
+        std::env::var_os("DISPLAY").as_deref(),
+    );
+    let header = format!(
+        "oryx {} {}{session}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    );
+    match input_log::InputLog::open(Path::new(&path), &header) {
+        Ok(log) => Some(log),
+        Err(err) => {
+            eprintln!("oryx: no input log: {err}");
+            None
+        }
+    }
+}
+
+/// Which of Wayland and X11 winit opens the window on, for the first
+/// line of the input log. winit picks Wayland on `WAYLAND_DISPLAY`,
+/// else on `WAYLAND_SOCKET`, and X11 on `DISPLAY` after both. A
+/// variable that is set and empty names nothing. On Windows and on a
+/// Mac the answer is empty, whatever the variables say.
+fn log_session(
+    linux: bool,
+    wayland: Option<&std::ffi::OsStr>,
+    socket: Option<&std::ffi::OsStr>,
+    display: Option<&std::ffi::OsStr>,
+) -> &'static str {
+    let named = |name: Option<&std::ffi::OsStr>| name.is_some_and(|name| !name.is_empty());
+    if !linux {
+        ""
+    } else if named(wayland) || named(socket) {
+        " wayland"
+    } else if named(display) {
+        " x11"
+    } else {
+        ""
+    }
+}
+
+fn log_mods(state: ModifiersState) -> input_log::Mods {
+    input_log::Mods {
+        ctrl: state.control_key(),
+        shift: state.shift_key(),
+        alt: state.alt_key(),
+        logo: state.super_key(),
     }
 }
 
@@ -1406,8 +1342,7 @@ fn window_title(book: Option<&str>, path: Option<&Path>, dirty: bool, editing: b
 /// Where the note folders live on this machine, when the platform
 /// names a home for Oryx at all.
 fn notes_root() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "oryx")?;
-    Some(notes::root(dirs.state_dir(), dirs.data_local_dir()))
+    folders::get().folders.notes.clone()
 }
 
 /// The line under the recovery question's title.
@@ -1562,24 +1497,20 @@ struct App {
     settle_at: Option<Instant>,
     /// Slice time the running pass has spent, which becomes `last_pass`.
     pass_spent: Duration,
-    /// What the running pass brings back of the view once it places it:
-    /// the place taken before a new layout of the same text, or the
-    /// scroll of a reload.
-    kept_view: Option<Kept>,
-    /// Anchor target clicked before its heading was placed.
-    pending_anchor: Option<String>,
-    /// A book source offset to land on once delivered and placed: a
-    /// restored reading position or an internal link's target.
-    pending_offset: Option<Place>,
-    /// A line landing made this frame, whose exact row `settle_landing`
-    /// finds once the slide has drawn the rows around it.
-    landing_settle: Option<Place>,
+    /// Where the view is and what it still waits for (`view::View`).
+    view: View,
+    /// The picture shown in the page's place while a big file is
+    /// measured (`preview_frame`).
+    preview: Option<PreviewFrame>,
     /// The places jumps left behind, in this file and in the ones open
     /// before it; Alt+Left and Alt+Right walk them as a browser does.
     history: History,
     /// A step into another file that is waiting on the unsaved question:
     /// the history moves only once that file really opens.
     pending_step: Option<bool>,
+    /// The keys that are down, each with what had the keys at its
+    /// first press. A repeat that arrives under another is dropped.
+    held: route::Held,
     /// Where the reader stood when the search bar opened, filed as a
     /// place at the first hit taken with Enter.
     search_origin: Option<history::Entry>,
@@ -1615,7 +1546,6 @@ struct App {
     /// The reader zoom captured when a pinch began.
     pinch_base: f32,
     band: Option<BandCache>,
-    scroll_y: f32,
     modifiers: ModifiersState,
     cursor: PhysicalPosition<f64>,
     /// Pointer gesture on the app's own chrome, if any.
@@ -1775,9 +1705,6 @@ struct App {
     /// the text changes. A band they cover is not asked again, or two
     /// cold blocks near the view alternate without end (issue #9).
     guessed: HashMap<usize, Vec<std::ops::Range<usize>>>,
-    /// A jump to the bottom of a document the pass had not finished
-    /// placing, waiting for the whole document to seat it.
-    bottom_hold: scroll::BottomHold,
     /// The unsaved-changes modal and the action it guards.
     confirm: Option<confirm::Confirm>,
     /// The document stashed whole while the help page shows, edits and
@@ -1800,9 +1727,6 @@ struct App {
     /// A content search result whose file is opening; the jump lands
     /// when the document stands.
     pending_search_jump: Option<PendingSearchJump>,
-    /// A row to seat in the editor once the layout places it, the
-    /// source view's counterpart to `pending_offset`.
-    pending_row: Option<Place>,
     /// The open file's on-disk identity at last read or write, for the
     /// external-change check.
     disk_seen: Option<(std::time::SystemTime, u64)>,
@@ -1842,20 +1766,9 @@ struct App {
     /// The open file began with a byte order mark, which the ledger
     /// writes back first.
     bom: bool,
-    /// A typing edit or caret motion moved content under a stale
-    /// layout, or the caret moved to a line the layout does not hold;
-    /// the next placed frame snaps the view to the caret.
-    caret_snap: bool,
-    /// The seat made for the line of a caret that the layout did not
-    /// hold, while its row is still owed (`caret_snap`).
-    caret_seat: Option<CaretSeat>,
     /// The blink's current half and when it flips, driven by the timer;
     /// every caret action restarts the visible half.
     blink_visible: bool,
-    /// Whether the IME stands allowed right now; the system keyboard
-    /// follows the focused input site, and calls to the window go out
-    /// only on the change.
-    ime_on: bool,
     blink_flip: Instant,
     /// Where the caret was live at the previous frame. The blink stands
     /// still while no caret is live, so a caret that comes back, or that
@@ -1866,6 +1779,23 @@ struct App {
     /// Whether the window has the keyboard focus. In the background the
     /// caret is not painted and its blink timer does not run.
     focused: bool,
+    /// What Oryx told the window last about the system's input method.
+    /// A window starts with it off, and the mark goes back to off when
+    /// the window is made. `sync_input_method` alone sets it after.
+    input_method_on: bool,
+    /// The composing text of the system's input method, at the caret
+    /// of what has the keys.
+    composition: method::Composition,
+    /// The text caret's bar in the last frame drawn, for the system's
+    /// input method. None when that frame placed no text caret.
+    text_caret: Option<method::Area>,
+    /// The caret's area the system was last given.
+    caret_sent: method::Sent,
+    /// The window's display takes a point for the caret and no area:
+    /// X11.
+    caret_point: bool,
+    /// The input log, open when `ORYX_INPUT_LOG` names a file.
+    input_log: Option<input_log::InputLog>,
     /// The pause save's deadline, armed by every edit.
     pause_save: autosave::Pause,
     /// This Oryx's note folder, claimed at the first note and held to
@@ -1914,6 +1844,14 @@ struct App {
         std::sync::mpsc::Receiver<CountResult>,
     ),
     count_asked: u64,
+    /// Each count that is out holds a clone, and lets it go when its
+    /// figures are ready: more than one owner means a count runs.
+    count_live: Arc<()>,
+    /// Since when work has run in the background, for the corner's dot.
+    busy: Busy,
+    /// Whether the dot showed at the last frame, or at the last frame
+    /// asked for it: a frame is asked once when the answer changes.
+    dot_shown: bool,
     /// The page shows an open error's message, not the file's text.
     open_failed: bool,
     /// The room the line numbers were last measured to need, with what
@@ -2054,7 +1992,7 @@ impl App {
         row_height(&self.document, &self.cfg)
     }
 
-    fn doc_height(&self) -> f32 {
+    fn doc_height(&self) -> DocY {
         self.layout.as_ref().map(|l| l.height).unwrap_or(0.0)
     }
 
@@ -2065,21 +2003,65 @@ impl App {
             .unwrap_or(0.0)
     }
 
-    fn scroll_to(&mut self, y: f32) {
-        let clamped = scroll::clamp(y, self.doc_height(), self.viewport_h());
-        if clamped != self.scroll_y {
-            self.scroll_y = clamped;
-            if self.drag.is_none() {
-                self.update_hover();
-            }
-            if let Some(gfx) = self.gfx.as_ref() {
-                gfx.window.request_redraw();
-            }
+    fn scroll_to(&mut self, y: DocY) {
+        let (view, page) = self.page();
+        view.scroll_to(&page, y);
+        self.after_scroll();
+    }
+
+    /// What a rule of the view that scrolled the page leaves to the
+    /// window: the hover under the pointer, and a frame.
+    fn after_scroll(&mut self) {
+        if !std::mem::take(&mut self.view.moved) {
+            return;
+        }
+        if self.drag.is_none() {
+            self.update_hover();
+        }
+        if let Some(gfx) = self.gfx.as_ref() {
+            gfx.window.request_redraw();
         }
     }
 
+    /// The view and what its rules read of the page (`view::Page`).
+    fn page(&mut self) -> (&mut View, Page<'_>) {
+        let view_h = self.viewport_h();
+        self.page_at(view_h)
+    }
+
+    /// As `page`, in a view `view_h` tall: a frame reads the height of
+    /// the window once.
+    fn page_at(&mut self, view_h: f32) -> (&mut View, Page<'_>) {
+        // A drag of the scrollbar's thumb names its own landing
+        // (`drag_to`): the view follows the hand to it.
+        let pointing = self.drag.is_some() && !matches!(self.drag, Some(Drag::Scrollbar(_)));
+        let gesture = pointing || self.selecting() || self.overlay_mouse;
+        (
+            &mut self.view,
+            Page {
+                doc: &self.document,
+                lay: self.layout.as_ref(),
+                pass: self.pass.as_ref(),
+                theme: &self.theme,
+                fonts: &mut self.fonts,
+                media: &mut self.media,
+                cfg: &self.cfg,
+                width: self.layout_width,
+                view_h,
+                editing: self.mode == edit::Mode::Edit,
+                caret: self.caret,
+                parse_pending: self.parse_pending,
+                exporting: self.export.is_some(),
+                searching: self.search.is_some(),
+                gesture,
+            },
+        )
+    }
+
     fn scroll_by(&mut self, delta: f32) {
-        self.scroll_to(self.scroll_y + delta);
+        let (view, page) = self.page();
+        view.scroll_by(&page, delta);
+        self.after_scroll();
     }
 
     fn page_step(&self) -> f32 {
@@ -2176,15 +2158,15 @@ impl App {
             Command::Forward => self.step_history(true),
             Command::Top => {
                 self.push_jump();
-                self.scroll_to(0.0);
+                let (view, page) = self.page();
+                view.go_top(&page);
+                self.after_scroll();
             }
             Command::Bottom => {
                 self.push_jump();
-                self.scroll_to(self.doc_height());
-                // The placed height is all Oryx knows, so on a document
-                // still streaming this lands short of the file's end;
-                // the intent is held and the completing pass spends it.
-                self.bottom_hold.take(self.scroll_y, !self.layout_pending());
+                let (view, page) = self.page();
+                view.go_bottom(&page);
+                self.after_scroll();
             }
             Command::Edit => self.toggle_edit(),
             Command::Cut => self.cut_selection(),
@@ -2226,10 +2208,20 @@ impl App {
             Command::Quit => {
                 let act = edit::escape(
                     self.mode,
+                    self.path_ask.is_some() || self.goto.is_some(),
                     self.search.is_some(),
                     self.selection.is_some_and(|s| !s.is_empty()),
                 );
                 match act {
+                    // The dispatch gives the path field the keys before
+                    // the go to line field, so it is the inner of the two.
+                    edit::EscapeAct::CloseField => {
+                        if self.path_ask.is_some() {
+                            self.close_path_ask();
+                        } else {
+                            self.close_goto();
+                        }
+                    }
                     edit::EscapeAct::CloseFind => self.close_search(),
                     edit::EscapeAct::ClearSelection => {
                         self.selection = None;
@@ -2289,9 +2281,12 @@ impl App {
         // stands: the editor opens there, not on the view the landing
         // has not reached yet, and the landing is dropped, or it would
         // move the view away from the caret later.
-        let waiting =
-            waiting_place(self.pending_row, self.pending_offset, None).filter(|_| sel.is_none());
-        self.drop_waiting_landings();
+        let waiting = waiting_place(self.view.pending_row, self.view.pending_offset, None)
+            .filter(|_| sel.is_none());
+        // A jump to the end that still waits is the reader's last
+        // movement, and opening the editor is not one.
+        let end_waits = self.view.end_waits();
+        self.view.drop_waits_keep_steps();
         let (offset, below, image_bottom) = match (waiting, self.layout.as_ref()) {
             (Some(place), _) => {
                 let caret = waiting_caret(&self.document.source, place, remembered);
@@ -2303,12 +2298,12 @@ impl App {
                     &self.document,
                     sel.as_ref(),
                     remembered,
-                    self.scroll_y,
+                    self.view.scroll_y,
                     view_h,
                 );
                 let below = caret::place_box(lay, &self.document, offset, view_h)
-                    .map_or(0.0, |(y, h)| caret::held(y, h, self.scroll_y, view_h));
-                let bottom = caret::image_bottom(lay, &self.document, offset, self.scroll_y);
+                    .map_or(0.0, |(y, h)| caret::held(y, h, self.view.scroll_y, view_h));
+                let bottom = caret::image_bottom(lay, &self.document, offset, self.view.scroll_y);
                 (offset, below, bottom)
             }
             // The path a reload and a file switch take: the layout is
@@ -2319,7 +2314,7 @@ impl App {
                 None,
             ),
         };
-        let page_scroll = self.scroll_y;
+        let page_scroll = self.view.scroll_y;
         self.mode = edit::Mode::Edit;
         self.caret = Some(Caret::at(offset));
         self.ensure_ledger();
@@ -2330,7 +2325,7 @@ impl App {
                 document: std::mem::replace(&mut self.document, source),
                 layout: self.layout.take(),
                 pass: self.pass.take(),
-                scroll_y: self.scroll_y,
+                scroll_y: self.view.scroll_y,
                 layout_width: self.layout_width,
                 edits: Ledger::new(Arc::clone(&text), Vec::new()),
                 cfg: self.cfg.clone(),
@@ -2349,7 +2344,7 @@ impl App {
             // text under the image keeps its place instead.
             let below = image_bottom.map_or(below, |bottom| {
                 let row_h = row_height(&self.document, &self.cfg);
-                caret::held(bottom - row_h, row_h, page_scroll, view_h)
+                caret::held(bottom - DocY::from(row_h), row_h, page_scroll, view_h)
             });
             self.seat_editor_on(Place {
                 offset,
@@ -2364,6 +2359,19 @@ impl App {
                 below,
                 line: false,
             });
+        } else if end_waits && sel.is_none() {
+            // The end that waited is where the reader stands: the
+            // caret goes there as `Ctrl+End` puts it in the editor, and
+            // its line is seated when the measure reaches it. The
+            // caret put there is not a caret key of the reader: the
+            // steps of the history that wait stay.
+            let steps = self.view.steps_held;
+            self.step_caret(Motion::DocEnd);
+            self.view.steps_held = steps;
+        } else if end_waits {
+            // The caret is on the selection, and the view still goes
+            // to the end when the measure reaches it.
+            self.view.hold_end();
         }
         // The caret owns the keys; a sidebar holding them would strand
         // the arrows. Same funnel as the Right key's explicit handoff.
@@ -2384,7 +2392,7 @@ impl App {
         self.pass = pass;
         self.band = None;
         self.pending_band_for = None;
-        self.pending_row = None;
+        self.view.pending_row = None;
         self.selection = None;
         self.sel_anchor = None;
         self.occurrences = None;
@@ -2401,36 +2409,13 @@ impl App {
     /// for a jump to a line, or where a crossing found the line on the
     /// page, never the way a typed caret is kept in view. A placed row
     /// answers exactly; past the placed height the block table answers
-    /// by line index, which is what a source view is indexed by.
+    /// by line index, which is what a source view is indexed by, and
+    /// inside a very long line the row is read in its piece
+    /// (`Page::row_landing`).
     fn seat_editor_on(&mut self, place: Place) {
-        // A row the block table knows may still lie below the height the
-        // pass has placed; scrolling now would stop short, so the target
-        // is held until the document is tall enough to show it.
-        let (height, vh) = (self.doc_height(), self.viewport_h());
-        let target = self
-            .editor_row_y(place.offset)
-            .map(|y| caret::seated(y, place.below));
-        match target {
-            Some(y) if scroll::reached(y, height, vh) || !self.layout_pending() => {
-                self.pending_row = None;
-                self.scroll_to(y);
-            }
-            _ => self.pending_row = Some(place),
-        }
-    }
-
-    /// The y of the row an offset stands on in the editor. Placed runs
-    /// answer exactly, which covers a caret near the view. Beyond the
-    /// layout window there are no runs to read, and a jump across a
-    /// whole file is that case, so the block table answers by line
-    /// index, which is how a source view is indexed.
-    fn editor_row_y(&self, offset: usize) -> Option<f32> {
-        let lay = self.layout.as_ref()?;
-        if let Some(y) = caret::row_top(lay, &self.document, offset) {
-            return Some(y);
-        }
-        let block = self.document.block_at_offset(offset)?;
-        lay.approx_top(block, scroll::source_row(&self.document, block, offset))
+        let (view, mut page) = self.page();
+        view.seat_editor_on(&mut page, place);
+        self.after_scroll();
     }
 
     /// Rebuilds the page held behind the editor from the buffer, which
@@ -2492,12 +2477,13 @@ impl App {
                 caret::place_box(lay, &self.document, offset, self.viewport_h())
             })
             .map_or(0.0, |(y, h)| {
-                caret::held(y, h, self.scroll_y, self.viewport_h())
+                caret::held(y, h, self.view.scroll_y, self.viewport_h())
             });
         // A landing on the caret that still waits for the layout: the
         // view has not followed the caret yet, so the height the
         // landing asked for answers, not the screen.
-        let waiting = left_at.and_then(|caret| waiting_place(self.pending_row, None, Some(caret)));
+        let waiting =
+            left_at.and_then(|caret| waiting_place(self.view.pending_row, None, Some(caret)));
         let below = waiting.map_or(below, |place| place.below);
         if let (Some(path), Some(c)) = (self.path.clone(), self.caret) {
             self.edit_marks.insert(path, c.offset);
@@ -2553,7 +2539,10 @@ impl App {
             // far. A line the page shows no row for, an image or a
             // blank line, goes through the pending target too, which
             // stands its block at that height.
-            self.scroll_y = parked.scroll_y;
+            // What waited in the source view, a view kept at an edit
+            // among it, counts the rows of the editor: it goes with it.
+            self.view.drop_waits_keep_steps();
+            self.view.scroll_y = parked.scroll_y;
             if let Some(offset) = left_at {
                 match self
                     .layout
@@ -2562,7 +2551,7 @@ impl App {
                 {
                     Some(y) => self.scroll_to(caret::seated(y, below)),
                     None => {
-                        self.pending_offset = Some(Place {
+                        self.view.pending_offset = Some(Place {
                             offset,
                             below,
                             line: true,
@@ -2570,6 +2559,11 @@ impl App {
                     }
                 }
             }
+        } else {
+            // No parked page: a code or text file, which keeps its
+            // document, or an editor left for another file or a
+            // reload. A row that waits still lands while reading.
+            self.view.caret_left();
         }
         self.request_redraw();
     }
@@ -2581,26 +2575,22 @@ impl App {
         self.blink_flip = Instant::now() + CARET_BLINK;
     }
 
-    /// What has the keys: the four that take them before the editor in
-    /// the routing of `window_event`, in its order, then the text.
+    /// What has the keys: the first that is open in the order of the
+    /// route of a press (`route::Open::owner`), then the text.
     fn key_owner(&self) -> KeyOwner {
-        if self.confirm.is_some() {
-            KeyOwner::Question
-        } else if let Some(overlay) = self.overlay.as_ref() {
-            KeyOwner::Dialog {
-                field: overlay.field_has_keys(),
-            }
-        } else if self.path_ask.is_some() {
-            KeyOwner::Path
-        } else if self.goto.is_some() {
-            KeyOwner::GoTo
-        } else if self.search.is_some() {
-            KeyOwner::Search
-        } else if self.mode == edit::Mode::Edit && !self.markdown_source() {
-            KeyOwner::Code
-        } else {
-            KeyOwner::Text
+        route::Open {
+            question: self.confirm.is_some(),
+            dialog: self
+                .overlay
+                .as_ref()
+                .map(|overlay| overlay.field_has_keys()),
+            path: self.path_ask.is_some(),
+            goto: self.goto.is_some(),
+            search: self.search.is_some(),
+            editing: self.mode == edit::Mode::Edit,
+            markdown_source: self.markdown_source(),
         }
+        .owner()
     }
 
     fn caret_now(&self) -> Option<CaretAt> {
@@ -2616,12 +2606,281 @@ impl App {
     /// moves between the text and a field starts on the visible half,
     /// since the blink stood still or belonged to the other caret.
     fn follow_caret(&mut self, owner: KeyOwner) -> Option<CaretAt> {
-        let live = live_caret(owner, self.mode == edit::Mode::Edit, self.focused);
+        // The query field of the Files tab's search has a caret of its
+        // own while it has the keys, in either mode: the editor's caret
+        // is not the live one then.
+        let search_field = self.sidebar_search_owns_keys();
+        let live = live_caret(
+            owner,
+            self.mode == edit::Mode::Edit || search_field,
+            self.focused,
+        )
+        .map(|live| if search_field { CaretAt::Field } else { live });
         let was = std::mem::replace(&mut self.caret_was, live);
         if live.is_some() && live != was {
             self.wake_caret();
         }
         live
+    }
+
+    /// What an event of the input method is read in: the setting, what
+    /// has the keys, the mode, and whether the keys take text there.
+    /// The query field of the Files tab's search is one of the places
+    /// that take text.
+    fn method_at(&self) -> method::At {
+        let dialog_text = self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.field_takes_text());
+        method::At::new(
+            self.config.input_method,
+            self.key_owner(),
+            self.mode == edit::Mode::Edit,
+            self.caret.is_some(),
+            dialog_text,
+        )
+        .with_sidebar_search(self.sidebar_search_owns_keys())
+    }
+
+    /// Turns the system's input method on or off for the window when
+    /// the rule's answer changes. It runs once per pass of the loop, so
+    /// the answer follows what the last events left: a field opened,
+    /// the editor entered. With the setting off the answer is always
+    /// off, and the window is never asked.
+    ///
+    /// The focus is not in the rule. The system takes the input method
+    /// from a window that loses the focus by itself, and under X11 an
+    /// off and an on make a new input context, which starts on the
+    /// first keyboard of the input method.
+    fn sync_input_method(&mut self) {
+        let wanted = self.method_at().wanted();
+        if wanted == self.input_method_on {
+            return;
+        }
+        let Some(gfx) = self.gfx.as_ref() else {
+            return;
+        };
+        gfx.window.set_ime_allowed(wanted);
+        self.input_method_on = wanted;
+        // The system forgets the caret's place at each turn on.
+        self.caret_sent.forget();
+        if let Some(log) = self.input_log.as_mut() {
+            log.write(&input_log::Record::Allowed(wanted));
+        }
+    }
+
+    /// Forgets a composing text that no longer shows: what has the
+    /// keys or the mode changed, or the rule's answer went off. It
+    /// runs before each event of the window and before the rule is
+    /// read, so each reader of the composition finds it settled, and
+    /// the code that moves the keys has no call to make.
+    fn settle_composition(&mut self) {
+        if self.composition.is_empty() {
+            return;
+        }
+        if self.composition.settle(self.method_at()) {
+            self.request_redraw();
+        }
+    }
+
+    /// Forgets the composing text whatever has the keys: the window
+    /// lost the focus, or another document took the open one's place.
+    fn drop_composition(&mut self) {
+        if self.composition.clear() {
+            self.request_redraw();
+        }
+    }
+
+    /// An event of the system's input method. With the setting off it
+    /// does nothing.
+    fn method_event(&mut self, event: &Ime, event_loop: &ActiveEventLoop) {
+        let at = self.method_at();
+        let event = match event {
+            Ime::Enabled => {
+                // On Wayland the protocol resets the caret's place at
+                // each enable. The other platforms get the same area
+                // once more.
+                self.caret_sent.forget();
+                method::Event::Enabled
+            }
+            Ime::Disabled => method::Event::Disabled,
+            Ime::Preedit(text, cursor) => method::Event::Composing {
+                text,
+                cursor: *cursor,
+            },
+            Ime::Commit(text) => method::Event::Commit(text),
+        };
+        let showed = self.composition.shown(at).is_some();
+        let outcome = self.composition.event(at, event);
+        if outcome.redraw {
+            self.request_redraw();
+        }
+        // Under X11 ibus takes the caret's point only from an input
+        // context that a key has reached, so the point given at the
+        // turn on is lost when the caret has not moved since: it is
+        // given again when a composition opens.
+        if self.caret_point && !showed && self.composition.shown(at).is_some() {
+            self.caret_sent.forget();
+        }
+        // A letter of a composition is typing. In the editor it does
+        // what a typed key does to the view: a fling stops, the view
+        // goes to the caret, and what waited for another place is
+        // dropped. The sidebar's search field is neither: the page
+        // stays where the reader left it.
+        if outcome.composed
+            && matches!(self.key_owner(), KeyOwner::Text | KeyOwner::Code)
+            && !at.sidebar_search()
+        {
+            self.fling = None;
+            self.view.owe_caret();
+        }
+        if let Some((to, text)) = outcome.commit {
+            self.type_commit(to, text, event_loop);
+        }
+    }
+
+    /// Types committed text: its reader gets it as a character key
+    /// with no modifier, so the reader's own guards apply and the text
+    /// does there what the key does. The search bar searches again, a
+    /// selection in the editor is replaced or wrapped, the go to line
+    /// field refuses what is neither a digit nor a colon. In the
+    /// editor, a text with a line break or a tab is typed as a paste
+    /// types it, under the key's guard of a caret
+    /// (`method::typed_in_editor`).
+    fn type_commit(&mut self, to: CommitTo, text: &str, event_loop: &ActiveEventLoop) {
+        self.fling = None;
+        let key = Key::Character(SmolStr::new(text));
+        match to {
+            CommitTo::Editor => match method::typed_in_editor(text) {
+                Typed::Key(typed) => {
+                    let typed = Key::Character(SmolStr::new(typed));
+                    self.edit_key(&typed, false, false, false);
+                }
+                Typed::Text(typed) => {
+                    if self.caret.is_some() {
+                        self.type_over(&typed, Kind::Structural);
+                    }
+                }
+                Typed::Nothing => {}
+            },
+            CommitTo::Field(Field::Search) => {
+                self.search_key(&key, false, false, false);
+            }
+            CommitTo::Field(Field::Path) => {
+                self.path_key(&key, false, false, false, false, event_loop);
+            }
+            CommitTo::Field(Field::GoTo) => {
+                self.goto_key(&key, false, false, false);
+            }
+            // The sidebar's search field searches again, as the bar does.
+            CommitTo::SidebarSearch => {
+                self.sidebar_search_key(&key, false, false, false);
+            }
+            CommitTo::Dialog => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    let result = overlay.key(&key, false, false);
+                    self.overlay_result(result);
+                }
+            }
+        }
+        self.wake_field_caret();
+    }
+
+    /// The caret's bar of what has the keys, in the window's physical
+    /// pixels: the text caret of the last frame, or the caret of the
+    /// field's last paint.
+    fn caret_area(&self) -> Option<method::Area> {
+        let field = match self.key_owner() {
+            KeyOwner::Text | KeyOwner::Code if self.sidebar_search_owns_keys() => {
+                self.sidebar.as_ref()?.search.query_view().caret
+            }
+            KeyOwner::Text | KeyOwner::Code => return self.text_caret,
+            KeyOwner::Search => {
+                let state = self.search.as_ref()?;
+                if state.replace_focused() {
+                    state.replace_view.caret
+                } else {
+                    state.query_view.caret
+                }
+            }
+            KeyOwner::Path => self.path_ask.as_ref()?.view.caret,
+            KeyOwner::Dialog { field: true } => self.overlay.as_ref()?.caret_area()?,
+            KeyOwner::GoTo | KeyOwner::Question | KeyOwner::Dialog { field: false } => {
+                return None;
+            }
+        };
+        let [x, y, w, h] = field.map(|side| (side * self.scale).round());
+        Some(method::Area {
+            x: x as i32,
+            y: y as i32,
+            w: (w as u32).max(1),
+            h: h as u32,
+        })
+    }
+
+    /// Gives the system the caret's area while the input method is on,
+    /// when it is not the one it has. It runs after `sync_input_method`:
+    /// an area given while the input method is off is dropped.
+    fn sync_caret_area(&mut self) {
+        if !self.input_method_on {
+            return;
+        }
+        let area = self.caret_area();
+        let renewed = self.caret_sent.is_forgotten();
+        let Some(area) = self.caret_sent.due(true, area) else {
+            return;
+        };
+        let Some(gfx) = self.gfx.as_ref() else {
+            return;
+        };
+        let ((x, y), (w, h)) = method::caret_spot(area, self.caret_point);
+        let size = PhysicalSize::new(w, h);
+        // winit keeps the point of an X11 input context and drops one
+        // equal to it: a point given again goes one pixel off first.
+        if renewed && self.caret_point {
+            gfx.window
+                .set_ime_cursor_area(PhysicalPosition::new(x, y + 1), size);
+        }
+        gfx.window
+            .set_ime_cursor_area(PhysicalPosition::new(x, y), size);
+    }
+
+    /// Writes an event of the keyboard or of the input method to the
+    /// input log, as it arrives and before the window acts on it.
+    fn log_input(&mut self, event: &WindowEvent) {
+        let record = match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => input_log::Record::Key(input_log::KeyRecord {
+                pressed: event.state == ElementState::Pressed,
+                logical: input_log::key_name(&event.logical_key),
+                keycap: input_log::key_name(&event.key_without_modifiers()),
+                code: input_log::code_name(event.physical_key),
+                text: event.text.as_ref().map(|text| text.to_string()),
+                repeat: event.repeat,
+                synthetic: *is_synthetic,
+                mods: log_mods(self.modifiers),
+                owner: self.key_owner(),
+                editing: self.mode == edit::Mode::Edit,
+            }),
+            WindowEvent::Ime(Ime::Enabled) => input_log::Record::Enabled,
+            WindowEvent::Ime(Ime::Disabled) => input_log::Record::Disabled,
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => input_log::Record::Preedit {
+                text: text.clone(),
+                cursor: *cursor,
+            },
+            WindowEvent::Ime(Ime::Commit(text)) => input_log::Record::Commit(text.clone()),
+            WindowEvent::Focused(on) => input_log::Record::Focus(*on),
+            WindowEvent::ModifiersChanged(modifiers) => {
+                input_log::Record::Mods(log_mods(modifiers.state()))
+            }
+            _ => return,
+        };
+        if let Some(log) = self.input_log.as_mut() {
+            log.write(&record);
+        }
     }
 
     /// A key or a press while a field has the keys shows its caret at
@@ -2659,106 +2918,9 @@ impl App {
     /// out finishes on the caret's own row (`caret_snap`). A snap that
     /// an edit still owes the frame stays owed (`snap_still_owed`).
     fn show_caret(&mut self) {
-        let view_h = self.viewport_h();
-        // The caret moved on, so a seat still owed to the place it left
-        // would move the view after this one.
-        let owed = self.caret_snap;
-        if owed {
-            self.pending_row = None;
-        }
-        self.caret_seat = None;
-        let (Some(caret), Some(lay)) = (self.caret, self.layout.as_ref()) else {
-            return;
-        };
-        let settled = match caret.geometry(lay, &self.document, &mut self.fonts) {
-            Some(b) => {
-                let target = caret::snap(self.scroll_y, view_h, b);
-                if target != self.scroll_y {
-                    self.scroll_to(target);
-                }
-                true
-            }
-            None => self.seat_caret_line(view_h),
-        };
-        self.caret_snap = snap_still_owed(owed, settled);
-    }
-
-    /// Seats the line of a caret whose row the layout does not hold. The
-    /// block table answers for the line, as for a jump, and the line
-    /// comes to the edge of the view it was beyond. A line that stands
-    /// in the view stays where it is. True when nothing is left to wait
-    /// for: the line stands in the view and no pass runs, or the layout
-    /// has no answer and no pass that could bring one. While the pass
-    /// runs, the row of the caret is still owed, and `caret_seat` keeps
-    /// the view that the seat left.
-    fn seat_caret_line(&mut self, view_h: f32) -> bool {
-        let Some(caret) = self.caret else {
-            return true;
-        };
-        let row_h = self.row_h();
-        let pending = self.layout_pending();
-        match self.editor_row_y(caret.offset) {
-            Some(y) if caret_line_in_view(y, row_h, self.scroll_y, view_h) => {
-                if pending {
-                    self.caret_seat = Some(CaretSeat {
-                        offset: caret.offset,
-                        scroll: self.scroll_y,
-                    });
-                }
-                !pending
-            }
-            Some(y) => {
-                // While the pass runs, the table is short of the lines
-                // it has not placed: the seat waits for them in
-                // `pending_row`, as a jump does. A seat that was spent
-                // is kept, so that no frame makes it again.
-                let below = caret_line_edge(y, row_h, self.scroll_y, view_h);
-                self.seat_editor_on(Place {
-                    offset: caret.offset,
-                    below,
-                    line: false,
-                });
-                self.caret_seat = self.pending_row.is_none().then_some(CaretSeat {
-                    offset: caret.offset,
-                    scroll: self.scroll_y,
-                });
-                false
-            }
-            None => !pending,
-        }
-    }
-
-    /// The frame's part of bringing the view to the caret (`caret_snap`):
-    /// the exact row once the layout holds it, and until then the seat
-    /// of its line, made once (`caret_due`). True once the view is
-    /// settled, the reader moved it, or nothing more can come.
-    fn settle_caret(&mut self, view_h: f32) -> bool {
-        let (Some(caret), Some(lay)) = (self.caret, self.layout.as_ref()) else {
-            return self.caret.is_none();
-        };
-        let found = caret.geometry(lay, &self.document, &mut self.fonts);
-        let height = lay.height;
-        let due = caret_due(
-            found.is_some(),
-            self.caret_seat,
-            caret.offset,
-            self.scroll_y,
-            self.layout_pending(),
-        );
-        match (due, found) {
-            (CaretDue::Snap, Some(b)) => {
-                let target = caret::snap(self.scroll_y, view_h, b);
-                self.scroll_y = scroll::clamp(target, height, view_h);
-                self.caret_seat = None;
-                true
-            }
-            (CaretDue::Seat, _) => self.seat_caret_line(view_h),
-            (CaretDue::Wait, _) => false,
-            _ => {
-                self.caret_seat = None;
-                true
-            }
-        }
+        let (view, mut page) = self.page();
+        view.show_caret(&mut page);
+        self.after_scroll();
     }
 
     /// Bare keys the caret owns while editing. Chords fall through and
@@ -2973,6 +3135,7 @@ impl App {
             return;
         };
         let page = edit::rendered_document(kind, text);
+        self.drop_composition();
         self.outline = OutlineTree::build(&page);
         match (self.edit_park.as_mut(), edit::source_document(kind, text)) {
             (Some(parked), Some(source)) => {
@@ -2988,7 +3151,7 @@ impl App {
             self.caret = Some(Caret::at(caret::clamp(&self.document, caret.offset)));
         }
         self.rehighlight_at = None;
-        self.drop_waiting_landings();
+        self.view.drop_waits();
         self.swapped_document(None, None);
         self.request_redraw();
     }
@@ -3076,7 +3239,9 @@ impl App {
             .layout
             .as_ref()
             .and_then(|l| caret::row_top(l, &self.document, caret))
-            .is_some_and(|y| y >= self.scroll_y && y < self.scroll_y + self.viewport_h());
+            .is_some_and(|y| {
+                y >= self.view.scroll_y && y < self.view.scroll_y + DocY::from(self.viewport_h())
+            });
         self.document = edit::rendered_document(load::detect_with_text(&path, &current), &current);
         self.restart_layout();
         self.outline = OutlineTree::build(&self.document);
@@ -3094,7 +3259,7 @@ impl App {
             state.stale = true;
         }
         if !visible {
-            self.pending_offset = Some(Place::top(caret));
+            self.view.land_at(Place::top(caret));
         }
         self.count_after_edit();
         self.arm_pause_save();
@@ -3127,8 +3292,7 @@ impl App {
         );
         self.caret = Some(Caret::at(offset));
         self.wake_caret();
-        self.caret_snap = true;
-        self.caret_seat = None;
+        self.view.owe_caret();
         self.refresh_title();
     }
 
@@ -3154,6 +3318,11 @@ impl App {
                 ..
             })
         );
+        // Read before the text changes under the layout.
+        let edit_view = {
+            let (view, page) = self.page();
+            view.edit_view(&page, range.start)
+        };
         let Some(ledger) = self.ledger.as_mut() else {
             return false;
         };
@@ -3193,6 +3362,7 @@ impl App {
                     0,
                     old_lines,
                     new_lines,
+                    range.start..range.start + text.len(),
                 );
                 if placed {
                     // The next frame's window slide re-materializes the
@@ -3231,6 +3401,11 @@ impl App {
                 grammar
             }
         };
+        // The edit dropped the layout, as in a file still measured:
+        // the new pass brings back the view of an edit made in view.
+        if self.layout.is_none() {
+            self.view.keep_edit_view(edit_view);
+        }
         // The outline belongs to the rendered page. While a park
         // stands, the document on screen is the source view, whose
         // build would empty the panel; the held outline refreshes on
@@ -3385,15 +3560,36 @@ impl App {
         let asked = self.count_asked;
         let inbox = self.count_inbox.0.clone();
         let waker = self.waker.clone();
+        let live = Arc::clone(&self.count_live);
         // A thread the system refuses leaves the line as it stands;
         // the next change asks again.
         let _ = std::thread::Builder::new()
             .name("oryx-count".to_string())
             .spawn(move || {
-                if inbox.send((asked, job.line())).is_ok() {
+                let line = job.line();
+                // Let go before the wake, so that the loop it wakes
+                // reads the count as ended.
+                drop(live);
+                if inbox.send((asked, line)).is_ok() {
                     waker();
                 }
             });
+    }
+
+    /// The work that runs in the background, for the corner's dot.
+    fn work(&self) -> busy::Work {
+        busy::Work {
+            parse: self.parse_pending,
+            measure: self.pass_active(),
+            // A key cancels the sweep and the loop's next turn starts
+            // it again: the coloring it owes is work between the two.
+            // This holds while `REHIGHLIGHT_REST` is shorter than the
+            // dot's delay: a longer rest would light the dot after a
+            // key in a small file, with nothing running.
+            coloring: self.highlighter.is_running() || self.rehighlight_at.is_some(),
+            count: Arc::strong_count(&self.count_live) > 1,
+            export: self.export.is_some(),
+        }
     }
 
     /// What the corner counts. Books, comics, the welcome page, the
@@ -3661,7 +3857,7 @@ impl App {
         match save::write_atomic(&target, &bytes) {
             Ok(()) => {
                 let editing = self.mode == edit::Mode::Edit;
-                let scroll = self.scroll_y;
+                let scroll = self.view.scroll_y;
                 let outgoing = self.path.clone();
                 // The text just written is the buffer, so the caret's
                 // offset holds in the new file; filed under its path
@@ -3688,9 +3884,9 @@ impl App {
                 // where it was, in place of the seat a fresh editor
                 // gives its caret row and of a reading position the
                 // target may have from an earlier visit.
-                self.pending_row = None;
-                self.pending_offset = None;
-                self.scroll_y = scroll;
+                self.view.pending_row = None;
+                self.view.pending_offset = None;
+                self.view.scroll_y = scroll;
                 // A file the app itself created or named is one the
                 // standing index has never walked.
                 self.workspace.refresh();
@@ -4195,7 +4391,13 @@ impl App {
         let Some(confirm) = self.confirm.take() else {
             return;
         };
-        match confirm.into_pending() {
+        self.run_pending(confirm.into_pending(), event_loop);
+    }
+
+    /// Runs a step the unsaved-changes question held, once nothing is
+    /// left unsaved or the edits are given up.
+    fn run_pending(&mut self, pending: confirm::Pending, event_loop: &ActiveEventLoop) {
+        match pending {
             confirm::Pending::Quit => self.quit(event_loop),
             confirm::Pending::Reload => self.reload_now(),
             confirm::Pending::Refetch => self.refetch_now(),
@@ -4237,8 +4439,30 @@ impl App {
             // gives the place back to a recovery question it covered:
             // the close button can raise the quit's question over one.
             confirm::Decision::Save => {
+                // An unnamed note is saved through `save_as`. With no
+                // dialog of the system that opens the path field and
+                // answers at once: the field then holds the step, which
+                // follows its save.
+                if let Some(state) = self.path_ask.as_mut() {
+                    state.asked = false;
+                }
                 if self.save() {
                     self.resolve_confirm(event_loop);
+                } else if self
+                    .path_ask
+                    .as_ref()
+                    .is_some_and(|state| state.asked && state.ask == Ask::SaveAs)
+                {
+                    // The history step goes with the open it waits on,
+                    // so that no other open takes it meanwhile. A
+                    // recovery question the quit's question covered
+                    // comes back now, as after any answer.
+                    let step = self.pending_step.take();
+                    let pending = self.confirm.take().map(confirm::Confirm::into_pending);
+                    if let Some(state) = self.path_ask.as_mut() {
+                        state.then = pending.map(|pending| (pending, step));
+                    }
+                    self.ask_next_leftover();
                 } else {
                     // The open the question held does not happen, so a
                     // step that waited on it is given up, as on Cancel:
@@ -5062,12 +5286,13 @@ impl App {
     /// A click while editing places the caret at the character.
     fn place_caret(&mut self) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = self.cursor.y as f32 + self.scroll_y;
+        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
         if let Some(placed) = caret::place(lay, &self.document, &mut self.fonts, x, y) {
             self.caret = Some(placed);
+            self.view.caret_clicked();
             if self.selection.take().is_some() {
                 self.band = None;
             }
@@ -5075,6 +5300,59 @@ impl App {
             self.wake_caret();
             self.request_redraw();
         }
+    }
+
+    /// A press in the text of the editor while the view asks for the
+    /// picture of the wait, read on what the frame shows
+    /// (`View::press_reads`). On the picture, the caret goes to the
+    /// character under the pointer, and the editor is seated on its row
+    /// where the picture shows it (`View::caret_clicked_on_picture`).
+    /// On a frame that is blank under the pointer, the press moves
+    /// nothing. The file's layout does not hold those rows, so nothing
+    /// of the press is read there: a double click, a press with Shift
+    /// and a drag select nothing, and act as one click does. Answers
+    /// false when the frame shows the page there, and the press is read
+    /// on the layout as ever.
+    fn press_on_picture(&mut self) -> bool {
+        let x = self.cursor.x as f32 - self.inset();
+        let y = self.cursor.y as f32;
+        let painted = self.preview.as_ref().and_then(|frame| frame.painted);
+        let reads = {
+            let (view, page) = self.page();
+            view.press_reads(&page, painted.is_some(), y)
+        };
+        match reads {
+            PressReads::Page => return false,
+            PressReads::Nothing => {
+                self.last_click = None;
+                return true;
+            }
+            PressReads::Picture => {}
+        }
+        let (Some(frame), Some((top, _))) = (self.preview.as_ref(), painted) else {
+            return false;
+        };
+        let top = DocY::from_bits(top);
+        let placed = click_on_picture(&frame.preview, &mut self.fonts, top, x, y);
+        if let Some((placed, mark)) = placed {
+            debug_assert!(
+                self.document.source.is_char_boundary(placed.offset),
+                "a click on a picture put the caret at {}, not a place of a text of {} bytes",
+                placed.offset,
+                self.document.source.len()
+            );
+            self.caret = Some(placed);
+            let (view, mut page) = self.page();
+            view.caret_clicked_on_picture(&mut page, mark);
+            if self.selection.take().is_some() {
+                self.band = None;
+            }
+            self.sel_anchor = None;
+            self.last_click = None;
+            self.wake_caret();
+            self.request_redraw();
+        }
+        true
     }
 
     /// Opens the search bar with the last query standing selected, so
@@ -5092,6 +5370,11 @@ impl App {
             return;
         }
         self.search_origin = self.here();
+        // The reader looks at the page and its matches from here on: a
+        // seat of the editor that waits for the measure would take the
+        // view from them when it lands. The origin above keeps its
+        // place for the way back.
+        self.view.drop_parked_row();
         let mut query = TextField::new(self.last_query.clone());
         query.select_all();
         self.search = Some(SearchState {
@@ -5108,6 +5391,7 @@ impl App {
             rects_scroll: 0.0,
             current: 0,
             stale: true,
+            asked: false,
             settle: false,
         });
         self.band = None;
@@ -5187,7 +5471,8 @@ impl App {
     fn open_path_ask(&mut self, ask: Ask, folder: Option<PathBuf>, name: Option<&str>, why: &str) {
         eprintln!("oryx: no file dialog ({why}); asking for the path in the window");
         // The same chord again keeps what was typed.
-        if self.path_ask.as_ref().is_some_and(|state| state.ask == ask) {
+        if let Some(state) = self.path_ask.as_mut().filter(|state| state.ask == ask) {
+            state.asked = true;
             self.wake_field_caret();
             return;
         }
@@ -5235,7 +5520,15 @@ impl App {
     /// a character types, and the field's own editing keys act on it.
     /// Everything else falls through to the app-wide commands, never to
     /// the document.
-    fn path_key(&mut self, key: &Key, ctrl: bool, shift: bool, alt: bool, repeat: bool) -> bool {
+    fn path_key(
+        &mut self,
+        key: &Key,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        repeat: bool,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
         if self.path_ask.is_none() || alt {
             return false;
         }
@@ -5248,7 +5541,7 @@ impl App {
             // the second Enter that replaces a file.
             Key::Named(NamedKey::Enter) => {
                 if !repeat {
-                    self.path_enter();
+                    self.path_enter(event_loop);
                 }
                 true
             }
@@ -5304,7 +5597,7 @@ impl App {
     /// path. An existing file is named once and replaced on the next
     /// Enter; a path that leads nowhere for an open, or a write that
     /// fails, gets the flow's notice and the field stays open.
-    fn path_enter(&mut self) {
+    fn path_enter(&mut self, event_loop: &ActiveEventLoop) {
         let Some(state) = self.path_ask.as_mut() else {
             return;
         };
@@ -5339,8 +5632,18 @@ impl App {
                     self.open_chosen(path);
                 }
                 Ask::SaveAs => {
+                    // The step leaves the field before the save, which
+                    // may close the field itself, and goes back to it
+                    // when the write fails.
+                    let then = self.path_ask.as_mut().and_then(|state| state.then.take());
                     if self.save_as_to(path) {
                         self.close_path_ask();
+                        if let Some((pending, step)) = then {
+                            self.pending_step = step;
+                            self.run_pending(pending, event_loop);
+                        }
+                    } else if let Some(state) = self.path_ask.as_mut() {
+                        state.then = then;
                     }
                 }
                 Ask::New => {
@@ -5467,7 +5770,7 @@ impl App {
         }
         let offset = goto::offset(&self.document.source, target);
         self.push_jump();
-        self.drop_waiting_landings();
+        self.view.drop_waits();
         if self.mode == edit::Mode::Edit {
             self.selection = None;
             self.sel_anchor = None;
@@ -5498,8 +5801,8 @@ impl App {
                 if folded {
                     self.restart_layout();
                 }
-                self.pending_offset =
-                    Some(Place::centered(line_end, self.viewport_h(), self.row_h()).by_line(true));
+                let place = Place::centered(line_end, self.viewport_h(), self.row_h());
+                self.view.land_at(place.by_line(true));
                 self.request_redraw();
                 return;
             }
@@ -5515,6 +5818,7 @@ impl App {
         };
         state.regex = !state.regex;
         state.stale = true;
+        state.asked = true;
         let regex = state.regex;
         self.last_regex = regex;
         self.band = None;
@@ -5714,7 +6018,11 @@ impl App {
             }
             self.restart_layout();
         } else {
-            self.scroll_match_into_view();
+            // A step of the search is the reader's movement, whether
+            // or not the match is already in view. A match that the
+            // bar finds again by itself, after an edit or a new
+            // layout, moves the view and drops nothing.
+            self.scroll_match_into_view(true);
         }
         self.request_redraw();
     }
@@ -5805,6 +6113,7 @@ impl App {
                         state.doc_intent = false;
                         if on_query {
                             state.stale = true;
+                            state.asked = true;
                             self.band = None;
                         }
                         self.request_redraw();
@@ -5849,6 +6158,7 @@ impl App {
                         state.doc_intent = false;
                         if on_query {
                             state.stale = true;
+                            state.asked = true;
                             self.band = None;
                         }
                         self.request_redraw();
@@ -5873,6 +6183,7 @@ impl App {
         state.doc_intent = false;
         if on_query {
             state.stale = true;
+            state.asked = true;
             self.band = None;
         }
         self.request_redraw();
@@ -5887,10 +6198,18 @@ impl App {
         if !self.search.as_ref().is_some_and(|s| s.stale) {
             return;
         }
+        // The picture of the wait says where the last view starts
+        // while the end of the text waits.
+        let picture = self.preview.take();
+        let waiting = {
+            let (view, page) = self.page();
+            view.waiting_offset(&page, picture.as_ref().map(|frame| &frame.preview))
+        };
+        self.preview = picture;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
-        let scroll = self.scroll_y;
+        let scroll = self.view.scroll_y;
         let state = self.search.as_mut().expect("search open");
         let prev = state.matches.get(state.current).copied();
         let found = if state.regex {
@@ -5901,7 +6220,11 @@ impl App {
         state.error = found.is_none();
         state.matches = found.unwrap_or_default();
         state.stale = false;
-        let seek = state.seek.take();
+        let asked = std::mem::take(&mut state.asked);
+        // A query the reader typed while a request waits for the layout
+        // is looked for from the place that request names: the view has
+        // not moved yet. The place of a replace comes first.
+        let seek = state.seek.take().or(waiting.filter(|_| asked));
         // When the recompute yields the same match (a recolor or layout
         // growth went stale, not the text or the query), the current one
         // keeps its identity and the view stays put. Otherwise a replace
@@ -5915,7 +6238,26 @@ impl App {
             state.current = index;
         } else {
             let document = &self.document;
-            let tops = selection::match_tops(lay, &self.document, &state.matches);
+            // The first match at the view's top or below it. In a file
+            // that is one code block the tops never decrease down the
+            // matches, so a binary search finds it; a page's matches
+            // (two cells of a table row) need each top.
+            let below = |matches: &[Selection]| {
+                if search::sole_code_block(document) {
+                    let found = selection::first_match_from(lay, document, matches, scroll);
+                    debug_assert_eq!(
+                        found,
+                        selection::match_tops(lay, document, matches)
+                            .iter()
+                            .position(|top| *top >= scroll)
+                    );
+                    found
+                } else {
+                    selection::match_tops(lay, document, matches)
+                        .iter()
+                        .position(|top| *top >= scroll)
+                }
+            };
             state.current = match seek {
                 Some(offset) => state
                     .matches
@@ -5925,9 +6267,11 @@ impl App {
                             .is_some_and(|at| at >= offset)
                     })
                     .unwrap_or(0),
-                None => tops.iter().position(|top| *top >= scroll).unwrap_or(0),
+                None => below(&state.matches).unwrap_or(0),
             };
-            self.scroll_match_into_view();
+            // A query the reader typed is a movement of theirs, as a
+            // step of the search is (`View::show_match`).
+            self.scroll_match_into_view(asked);
         }
         self.refresh_search_rects();
     }
@@ -5938,8 +6282,11 @@ impl App {
     /// the window refreshes it.
     fn refresh_search_rects(&mut self) {
         let vh = self.viewport_h();
-        let (lo, hi) = (self.scroll_y - 2.0 * vh, self.scroll_y + 3.0 * vh);
-        let scroll = self.scroll_y;
+        let (lo, hi) = (
+            self.view.scroll_y - 2.0 * DocY::from(vh),
+            self.view.scroll_y + 3.0 * DocY::from(vh),
+        );
+        let scroll = self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -5963,31 +6310,59 @@ impl App {
             return;
         };
         if self.search.is_some() || self.selection != Some(found.word) {
+            if !found.draws_nothing() {
+                self.band = None;
+            }
             self.occurrences = None;
-            self.band = None;
             return;
         }
         let vh = self.viewport_h();
-        let scroll = self.scroll_y;
+        let scroll = self.view.scroll_y;
         let (due, moved) = found.rects_due(scroll, vh, partial_window);
         if !due {
             return;
         }
-        let (lo, hi) = (scroll - 2.0 * vh, scroll + 3.0 * vh);
         let (Some(lay), Some(found)) = (self.layout.as_ref(), self.occurrences.as_mut()) else {
             return;
         };
+        let (lo, hi) = Occurrences::window(scroll, vh, lay.height);
+        // A one-block document: the matches of the text the layout
+        // holds now, the only ones a rectangle can be built for.
+        let had_none = found.draws_nothing();
+        let held = selection::held_parts(lay, &self.document);
+        // A part that starts inside its line is scanned from there,
+        // which the whole file's scan need not agree with for a text
+        // that overlaps itself.
+        #[cfg(debug_assertions)]
+        let comparable =
+            found.matched == occurrences::Match::Word || held.iter().all(|&(_, from, _)| from == 0);
+        found.search_held(&self.document, held);
         found.rects = window_rects(lay, &self.document, &mut self.fonts, &found.matches, lo, hi)
             .into_iter()
             .map(|(_, rect)| rect)
             .collect();
+        #[cfg(debug_assertions)]
+        if comparable && self.document.source.len() < 1 << 20 {
+            let all = found.all_matches(&self.document);
+            let whole: Vec<_> = window_rects(lay, &self.document, &mut self.fonts, &all, lo, hi)
+                .into_iter()
+                .map(|(_, rect)| rect)
+                .collect();
+            debug_assert_eq!(
+                found.rects, whole,
+                "the held lines' matches draw the file's"
+            );
+        }
         found.rects_scroll = scroll;
+        found.rects_view = vh;
         found.stale = false;
         found.partial = partial_window;
         // A band painted before the layout moved holds the old places.
-        // A scroll past the window needs no repaint of its own: the band
-        // covers the same five views the rectangles did.
-        if moved {
+        // A scroll past a view needs no repaint of its own: the
+        // rectangles covered the band painted meanwhile
+        // (`Occurrences::window`). A set that drew nothing and draws
+        // nothing left the band as it is.
+        if moved && !(had_none && found.draws_nothing()) {
             self.band = None;
         }
     }
@@ -6001,36 +6376,42 @@ impl App {
         }
     }
 
-    /// Centers the current match vertically when it sits off screen. A
-    /// cold match scrolls to its recorded top from the block table and
-    /// settles on the exact anchor once the slide materializes it.
-    fn scroll_match_into_view(&mut self) {
-        let (Some(lay), Some(state)) = (self.layout.as_ref(), self.search.as_ref()) else {
+    /// Puts the current match in the middle of the view when it is out
+    /// of view (`View::show_match`). `asked` says the reader asked for
+    /// it, by a query typed or a step of the search. A match whose rows
+    /// the layout does not hold is placed by the block table, and
+    /// `settle_search_anchor` centers it once its rows are drawn.
+    fn scroll_match_into_view(&mut self, asked: bool) {
+        let Some((top, size, exact)) = self.match_top() else {
             return;
         };
-        let Some(m) = state.matches.get(state.current) else {
+        let line_h = metrics::LINE_HEIGHT * size;
+        let (view, page) = self.page();
+        if !view.show_match(&page, top, line_h, asked) {
             return;
-        };
-        let anchor = selection::match_anchor(lay, &self.document, m);
-        let (top, size) = match anchor {
-            Some(exact) => exact,
-            None => {
-                let pos = m.ordered().0;
-                match lay.approx_top(pos.block, pos.span) {
-                    Some(top) => (top, self.cfg.body_size * self.cfg.zoom),
-                    None => return,
-                }
-            }
-        };
-        if anchor.is_none() {
+        }
+        if !exact {
             if let Some(state) = self.search.as_mut() {
                 state.settle = true;
             }
         }
-        let line_h = metrics::LINE_HEIGHT * size;
-        let vh = self.viewport_h();
-        if top < self.scroll_y || top + line_h > self.scroll_y + vh {
-            self.scroll_to(top - (vh - line_h) / 2.0);
+        self.after_scroll();
+    }
+
+    /// The top of the current match, the size of its text, and whether
+    /// the layout holds its rows: a cold match answers its recorded top
+    /// from the block table. None when there is no match, or the layout
+    /// has no place for it yet.
+    fn match_top(&self) -> Option<(DocY, f32, bool)> {
+        let (lay, state) = (self.layout.as_ref()?, self.search.as_ref()?);
+        let m = state.matches.get(state.current)?;
+        match selection::match_anchor(lay, &self.document, m) {
+            Some((top, size)) => Some((top, size, true)),
+            None => {
+                let pos = m.ordered().0;
+                let top = lay.approx_top_at(pos.block, pos.span, pos.byte)?;
+                Some((top, self.cfg.body_size * self.cfg.zoom, false))
+            }
         }
     }
 
@@ -6054,14 +6435,50 @@ impl App {
         self.search.as_mut().expect("search open").settle = false;
         let line_h = metrics::LINE_HEIGHT * size;
         let vh = self.viewport_h();
-        if top < self.scroll_y || top + line_h > self.scroll_y + vh {
-            self.scroll_to(top - (vh - line_h) / 2.0);
+        if top < self.view.scroll_y
+            || top + DocY::from(line_h) > self.view.scroll_y + DocY::from(vh)
+        {
+            self.scroll_to(top - DocY::from((vh - line_h) / 2.0));
         }
     }
 
-    fn thumb(&self) -> Option<(f32, f32)> {
+    /// The scrollbar's thumb. While a code or text file is measured its
+    /// height is not known, and the thumb stands for a share of the
+    /// file's bytes: the place a landing waits for, else the top of
+    /// the view. Its height is the measured part's until the measure
+    /// ends.
+    fn thumb(&mut self) -> Option<(f32, f32)> {
         let vh = self.viewport_h();
-        scrollbar::thumb(self.doc_height(), vh, self.scroll_y, vh, self.scale)
+        let (y, height) =
+            scrollbar::thumb(self.doc_height(), vh, self.view.scroll_y, vh, self.scale)?;
+        match self.measured_share() {
+            Some(share) => Some((share * (vh - height).max(0.0), height)),
+            None => Some((y, height)),
+        }
+    }
+
+    /// Whether the document is a code or text file of one block whose
+    /// pass still measures it: the case the preview shows a place for
+    /// (`View::wanted`).
+    fn file_measured(&mut self) -> bool {
+        self.page().1.measured()
+    }
+
+    /// The share of the file the thumb stands at while the file is
+    /// measured. None once it is, and for any other document.
+    fn measured_share(&mut self) -> Option<f32> {
+        let (view, page) = self.page();
+        if !page.measured() {
+            return None;
+        }
+        let lay = page.lay?;
+        // The place the frame shows: the preview's when a preview
+        // stands, else the top of the page.
+        let offset = match view.wanted(&page) {
+            Some((.., anchor)) => anchor,
+            None => scroll::top_offset(lay, page.doc, view.scroll_y),
+        };
+        Some(scroll::share_of_offset(page.doc, offset))
     }
 
     fn drag_to(&mut self, cursor_y: f32) {
@@ -6069,9 +6486,31 @@ impl App {
             return;
         };
         let vh = self.viewport_h();
+        if self.file_measured() {
+            // The thumb names a place in the file, not in the part
+            // measured so far: the view lands there when the measure
+            // reaches it, and the preview shows it meanwhile. The page
+            // goes to the end of the measured part, which the layout
+            // does not hold, so that the preview stands on an empty
+            // page.
+            let share = ((cursor_y - grab) / (vh - thumb_h).max(1.0)).clamp(0.0, 1.0);
+            let Some(lay) = self.layout.as_ref() else {
+                return;
+            };
+            let offset = scroll::offset_at_share(lay, &self.document, share);
+            self.view.thumb_names(offset);
+            self.resolve_pending();
+            let (view, page) = self.page();
+            view.thumb_waits(&page);
+            self.after_scroll();
+            self.request_redraw();
+            return;
+        }
         let target =
             scrollbar::scroll_for_thumb(cursor_y - grab, thumb_h, vh, self.doc_height(), vh);
-        self.scroll_to(target);
+        let (view, page) = self.page();
+        view.jump_to(&page, target);
+        self.after_scroll();
     }
 
     /// Advances the multi-click chain for a document-area press and
@@ -6104,7 +6543,7 @@ impl App {
     /// a following cursor move does not re-extend character-wise.
     fn select_unit(&mut self, paragraph: bool) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = self.cursor.y as f32 + self.scroll_y;
+        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6143,7 +6582,7 @@ impl App {
     /// selection.
     fn begin_selection(&mut self) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = self.cursor.y as f32 + self.scroll_y;
+        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6166,7 +6605,8 @@ impl App {
             return;
         };
         let x = self.cursor.x as f32 - self.inset();
-        let y = scroll::edge_clamp(self.cursor.y as f32, self.viewport_h()) + self.scroll_y;
+        let y = DocY::from(scroll::edge_clamp(self.cursor.y as f32, self.viewport_h()))
+            + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6222,8 +6662,12 @@ impl App {
             return;
         }
         self.occurrences = occurrences::find(&self.document, sel, occurrences::Match::Text);
-        if self.occurrences.is_some() {
-            self.band = None;
+        if let Some(found) = self.occurrences.as_ref() {
+            // A one-block document's set has no match yet: the frame
+            // searches the held text, and drops the band if any is lit.
+            if !found.draws_nothing() {
+                self.band = None;
+            }
             self.request_redraw();
         }
     }
@@ -6308,7 +6752,14 @@ impl App {
             } else {
                 self.move_ownership(PaneAct::ClickDocument);
                 self.scrollbar_press();
-                if self.drag.is_none() && self.modifiers.shift_key() && self.shift_press() {
+                // While the view asks for the picture of the wait, a
+                // press is read on what the frame shows, before any
+                // reading of the layout.
+                let on_picture =
+                    self.drag.is_none() && self.mode == edit::Mode::Edit && self.press_on_picture();
+                let taken = on_picture
+                    || (self.drag.is_none() && self.modifiers.shift_key() && self.shift_press());
+                if taken {
                 } else if self.drag.is_none() {
                     if self.mode == edit::Mode::Edit {
                         match self.register_click() {
@@ -6336,75 +6787,6 @@ impl App {
             }
         }
         self.wake_field_caret();
-    }
-
-    /// An IME event: the composition itself shows in the system's own
-    /// window; the committed text lands in whatever input site has the
-    /// keyboard, the same place a typed character would.
-    fn ime(&mut self, event: Ime) {
-        if let Ime::Commit(text) = event {
-            self.ime_commit(&text);
-        }
-    }
-
-    /// Routes committed IME text to the focused input site: the find
-    /// bar first, as it also outranks in the key ladder, then the
-    /// sidebar's search field while its panel owns the keys, then the
-    /// editor's caret.
-    fn ime_commit(&mut self, text: &str) {
-        if self.confirm.is_some() || self.overlay.is_some() {
-            return;
-        }
-        if let Some(state) = self.goto.as_mut() {
-            if goto::accepts(text) {
-                state.field.insert(text);
-                self.request_redraw();
-            }
-            return;
-        }
-        if self.search.is_some() {
-            self.push_query(text);
-            return;
-        }
-        if self.sidebar_owns_keys() {
-            let changed = self.sidebar.as_mut().is_some_and(|side| {
-                side.search.active() && side.search.query_field_mut().insert(text) == Edit::Changed
-            });
-            if changed {
-                self.run_current_search();
-            }
-            return;
-        }
-        if self.mode == edit::Mode::Edit {
-            if !self.wrap_selection(text) {
-                self.type_over(text, Kind::Insert);
-            }
-            self.wake_caret();
-        }
-    }
-
-    /// Allows or refuses the IME with the focused input site: the
-    /// editor's caret, the find bar's field, or the sidebar's search
-    /// field while its panel owns the keys. The window is told only on
-    /// a change.
-    fn sync_ime(&mut self) {
-        let wanted = self.confirm.is_none()
-            && self.overlay.is_none()
-            && (self.goto.is_some()
-                || self.search.is_some()
-                || self.mode == edit::Mode::Edit
-                || (self.sidebar_owns_keys()
-                    && self
-                        .sidebar
-                        .as_ref()
-                        .is_some_and(|side| side.search.active())));
-        if wanted == self.ime_on {
-            return;
-        }
-        self.ime_on = wanted;
-        if let Some(gfx) = self.gfx.as_ref() {
-            gfx.window.set_ime_allowed(wanted);
-        }
     }
 
     /// The matching release.
@@ -6559,9 +6941,9 @@ impl App {
         let dt = now.duration_since(at).as_secs_f32();
         if dt > 0.0 {
             let (delta, next) = touch::fling_step(velocity, dt);
-            let before = self.scroll_y;
+            let before = self.view.scroll_y;
             self.scroll_by(delta);
-            let walled = delta.abs() >= 0.5 && self.scroll_y == before;
+            let walled = delta.abs() >= 0.5 && self.view.scroll_y == before;
             if touch::fling_done(next, self.scale) || walled {
                 self.fling = None;
                 return;
@@ -6688,7 +7070,7 @@ impl App {
         let visible = layout::code_lines_in(
             lay,
             &self.document,
-            self.scroll_y - view_h..self.scroll_y + 2.0 * view_h,
+            self.view.scroll_y - DocY::from(view_h)..self.view.scroll_y + 2.0 * DocY::from(view_h),
         );
         let Some((block, band)) = speculation_target(
             &self.document,
@@ -6870,7 +7252,16 @@ impl App {
             }
             return;
         }
+        // The lines each arrival draws otherwise, read before its fold:
+        // only those are shaped again.
+        let mut changed: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
         for arrival in &arrivals {
+            changed.extend(
+                arrival
+                    .changed_lines(&self.document)
+                    .into_iter()
+                    .map(|lines| (arrival.block, lines)),
+            );
             // The table folds the arrival: a chunk's rows and seams, a
             // caret seam (a state and no spans), or a guess's rows. The
             // caret ask that landed is done, whatever the table made of
@@ -6901,11 +7292,7 @@ impl App {
                 self.selection = caret::span_selection(&self.document, x, y);
             }
         }
-        self.pending_recolor.extend(
-            arrivals
-                .iter()
-                .map(|a| (a.block, a.start_line..a.start_line + a.spans.len())),
-        );
+        self.pending_recolor.extend(changed);
         // Recolors land in waves: the model folds immediately, but the
         // run vector rebuilds at most once per wave, so a trickling
         // wash-in pays a handful of ranged rebuilds, not hundreds. The
@@ -6996,6 +7383,7 @@ impl App {
                     ui_scale: self.config.ui_scale,
                     line_numbers: self.config.line_numbers,
                     word_count: self.config.word_count,
+                    input_method: self.config.input_method,
                     save_on_focus_loss: self.config.save_on_focus_loss,
                     save_after_pause: self.config.save_after_pause,
                 },
@@ -7170,35 +7558,12 @@ impl App {
     /// that still waits for the layout answers before the screen, which
     /// has not moved yet (`waiting_place`). An untitled note is no place
     /// to come back to, since it goes when another file opens.
-    fn here(&self) -> Option<history::Entry> {
+    fn here(&mut self) -> Option<history::Entry> {
         if self.on_note() {
             return None;
         }
-        let editing = matches!((self.mode, self.caret), (edit::Mode::Edit, Some(_)));
-        let caret = self.caret.filter(|_| editing).map(|caret| caret.offset);
-        let waiting = waiting_place(self.pending_row, self.pending_offset, caret);
-        let (offset, below, editing, away) = match (caret, waiting) {
-            (Some(caret), Some(place)) => {
-                let (below, away) = waiting_height(place, self.row_h(), self.viewport_h());
-                (caret, below, true, away)
-            }
-            (None, Some(place)) => (place.offset, place.below, place.line, false),
-            (Some(caret), None) => {
-                let (below, away) = self.editor_row_y(caret).map_or((0.0, false), |y| {
-                    filed_height(y, self.row_h(), self.scroll_y, self.viewport_h())
-                });
-                (caret, below, true, away)
-            }
-            (None, None) => {
-                let offset = self.top_offset()?;
-                let below = self
-                    .layout
-                    .as_ref()
-                    .and_then(|lay| scroll::offset_top(lay, &self.document, offset))
-                    .map_or(0.0, |y| y - self.scroll_y);
-                (offset, below, false, false)
-            }
-        };
+        let (view, mut page) = self.page();
+        let (offset, below, editing, away) = view.standing(&mut page)?;
         Some(history::Entry {
             file: self.path.clone(),
             offset,
@@ -7206,15 +7571,6 @@ impl App {
             editing,
             away,
         })
-    }
-
-    /// Drops the landings that still wait for the layout. A new landing
-    /// replaces them, or an older one would move the view after it.
-    fn drop_waiting_landings(&mut self) {
-        self.kept_view = None;
-        self.pending_anchor = None;
-        self.pending_offset = None;
-        self.pending_row = None;
     }
 
     /// Remembers where the reader is standing, so Alt+Left can bring
@@ -7230,23 +7586,43 @@ impl App {
     /// file reopens it, through the unsaved question when there are
     /// edits, and the history moves only once the file really opens.
     fn step_history(&mut self, forward: bool) {
+        // While the layout still owes places, a step inside the open
+        // file waits for the end of the measure (`View::hold_step`),
+        // and so does a step asked after one that waits. A step to
+        // another file opens it now. The place the step goes to is
+        // read as the step will read it, past the place the reader
+        // stands on. During the measure the view is clamped to what
+        // is placed, and that place can wrongly equal the only one
+        // the history has: the history is then read with no place.
+        if !self.page().1.whole() {
+            let waits = self.view.steps_held != 0 || {
+                let here = self.here();
+                self.history
+                    .peek(forward, here.as_ref())
+                    .or_else(|| self.history.peek(forward, None))
+                    .is_some_and(|target| target.file == self.path)
+            };
+            if waits {
+                self.view.hold_step(forward);
+                self.request_redraw();
+                return;
+            }
+        }
         let here = self.here();
         // A place whose file is gone is dropped, with every other place
         // of that file, and the walk goes on to the next; only the one
         // stepped to is looked up on disk, since a stat of every place
-        // held is slow on a network folder.
+        // held is slow on a network folder. The page that says a file
+        // cannot be opened is not that file's document.
+        let open = self.path.clone().filter(|_| !self.open_failed);
         let target = loop {
             let Some(target) = self.history.peek(forward, here.as_ref()).cloned() else {
                 return;
             };
-            match target.file.as_deref() {
-                Some(file) if !file.exists() => {
-                    let gone = file.to_path_buf();
-                    self.history
-                        .retain(|place| place.file.as_deref() != Some(gone.as_path()));
-                }
-                _ => break target,
+            if !place_lost(&target, open.as_deref()) {
+                break target;
             }
+            self.history.retain(|place| place.file != target.file);
         };
         if target.file == self.path {
             self.history.step(forward, here);
@@ -7267,7 +7643,7 @@ impl App {
     /// folded section opened first. A caret's place shown on the page
     /// stands its block there instead, fitted to the view.
     fn land_on(&mut self, place: &history::Entry) {
-        self.drop_waiting_landings();
+        self.view.drop_waits();
         let (offset, below) = (place.offset, place.below);
         let editing = self.mode == edit::Mode::Edit;
         let (view_h, row_h) = (self.viewport_h(), self.row_h());
@@ -7292,7 +7668,7 @@ impl App {
             if let Some((path, mark)) = self.path.clone().zip(step_mark(place)) {
                 self.edit_marks.insert(path, mark);
             }
-            self.pending_offset = Some(
+            self.view.land_at(
                 Place::returned(offset, below, place.away, view_h, row_h, false)
                     .by_line(place.editing),
             );
@@ -7368,6 +7744,7 @@ impl App {
             };
             if let Some(offset) = offset.map(|at| caret::clamp(&self.document, at)) {
                 self.push_jump();
+                self.view.drop_waits();
                 self.caret = Some(Caret::at(offset));
                 self.seat_editor_on(Place::top(offset));
                 self.wake_caret();
@@ -7380,13 +7757,15 @@ impl App {
                 let target = format!("#{anchor}");
                 self.push_jump();
                 if let Some(y) = self.layout.as_ref().and_then(|l| l.anchor_y(&target)) {
-                    self.scroll_to(y);
+                    let (view, page) = self.page();
+                    view.jump_to(&page, y);
+                    self.after_scroll();
                     return;
                 }
                 if self.document.reveal(block) {
                     self.restart_layout();
                 }
-                self.pending_anchor = Some(target);
+                self.view.land_at_anchor(target);
                 self.request_redraw();
             }
             // A book outline entry lands on any block kind; the jump
@@ -7399,7 +7778,7 @@ impl App {
                 if self.document.reveal(block) {
                     self.restart_layout();
                 }
-                self.pending_offset = Some(Place::top(offset));
+                self.view.land_at(Place::top(offset));
                 self.request_redraw();
             }
             None => {}
@@ -7411,7 +7790,11 @@ impl App {
     /// file resting in edit mode is skipped, since it returns through
     /// its caret rather than through a reading position.
     fn remember_position(&mut self) {
-        let Some(offset) = self.top_offset() else {
+        // A place the view still waits for is where the reader is, not
+        // the scroll, which a drop of the thumb leaves at the end of
+        // the measured part.
+        let waiting = self.view.pending_offset.map(|place| place.offset);
+        let Some(offset) = waiting.or_else(|| self.top_offset()) else {
             return;
         };
         if let Some(key) = self.document.book_id.clone() {
@@ -7428,7 +7811,7 @@ impl App {
     /// or a line of a code or text file.
     fn top_offset(&self) -> Option<usize> {
         let lay = self.layout.as_ref()?;
-        Some(scroll::top_offset(lay, &self.document, self.scroll_y))
+        Some(scroll::top_offset(lay, &self.document, self.view.scroll_y))
     }
 
     /// Runs a sidebar action and persists the tree's root when it moved.
@@ -7705,10 +8088,16 @@ impl App {
                 }
             }
         }
-        self.caret = Some(Caret::at(start));
+        // The match is the reader's last movement: what waited for
+        // another place is dropped, then the row of the match is asked
+        // for, as a step of the history lands (`View::drop_waits`).
+        let offset = caret::clamp(&self.document, start);
+        self.view.drop_waits();
         self.selection = None;
         self.sel_anchor = None;
-        self.seat_editor_on(Place::top(start));
+        self.band = None;
+        self.caret = Some(Caret::at(offset));
+        self.seat_editor_on(Place::top(offset));
         self.wake_caret();
         self.request_redraw();
     }
@@ -7944,6 +8333,32 @@ impl App {
         self.key_pane == KeyPane::Sidebar && self.sidebar.is_some()
     }
 
+    /// Whether one of the Files tab's search views has the whole
+    /// keyboard: a search view shows, the panel owns the keys, and no
+    /// question, dialog or field came over it. Its field then takes the
+    /// typing, in either mode, and the input method with it.
+    fn sidebar_search_owns_keys(&self) -> bool {
+        self.sidebar_owns_keys()
+            && matches!(self.key_owner(), KeyOwner::Text | KeyOwner::Code)
+            && self
+                .sidebar
+                .as_ref()
+                .is_some_and(|side| side.search.active())
+    }
+
+    /// Whether a plain slash opens the file search: over the Files
+    /// tree, the panel owning the keys and the page being read, with
+    /// no search view showing.
+    fn slash_opens_file_search(&self, key: &Key, ctrl: bool, alt: bool) -> bool {
+        self.sidebar_owns_keys()
+            && self.mode == edit::Mode::Read
+            && self
+                .sidebar
+                .as_ref()
+                .is_some_and(|side| side.tab() == sidebar::Tab::Files && !side.search.active())
+            && matches!(key, Key::Character(c) if c.as_str() == "/" && !ctrl && !alt)
+    }
+
     /// Feeds an ownership-moving act through the transition table. A
     /// change re-renders the panel, whose live marks dim with ownership.
     fn move_ownership(&mut self, act: PaneAct) {
@@ -8106,6 +8521,7 @@ impl App {
         self.open_failed = !opened;
         // A refused file is a page that says why, in the file's place.
         let o = loaded.unwrap_or_else(|err| load::refused(&err));
+        self.drop_composition();
         self.document = o.document;
         self.lossy = o.lossy;
         self.crlf = o.crlf;
@@ -8143,7 +8559,7 @@ impl App {
         if let Some(job) = book_job {
             self.start_book(job);
         }
-        self.scroll_y = 0.0;
+        self.view.scroll_y = 0.0;
         self.selection = None;
         self.sel_anchor = None;
         self.pending_recolor.clear();
@@ -8165,16 +8581,18 @@ impl App {
         // alone they fire against the new one once its layout grows.
         // The bottom jump is the third, and it would seat a fresh
         // reader at the end of a file they just opened.
-        self.kept_view = None;
-        self.pending_anchor = None;
-        self.pending_row = None;
+        self.view.kept_view = None;
+        self.view.pending_anchor = None;
+        self.view.pending_row = None;
+        self.view.click_mark = None;
         self.pending_goto = None;
-        self.bottom_hold.clear();
+        self.view.bottom_hold.clear();
+        self.view.steps_held = 0;
         // A remembered file resumes where reading stopped, once placed:
         // a book from the persisted store, a plain file from the
         // session's map. A file about to resume editing returns through
         // its caret instead, so no offset target competes with the seat.
-        self.pending_offset = self
+        self.view.pending_offset = self
             .document
             .book_id
             .as_deref()
@@ -8235,6 +8653,15 @@ impl App {
         self.request_redraw();
     }
 
+    /// Holds again the steps of the history that waited before the
+    /// open document was read from disk again, unless the open failed:
+    /// the page that says why is not a place the reader asked to leave.
+    fn give_steps_back(&mut self, steps: i32) {
+        if !self.open_failed {
+            self.view.steps_held = steps;
+        }
+    }
+
     /// F5 and Ctrl+R: a reload discards the buffer, so unsaved edits
     /// put the confirm in front of it.
     fn reload(&mut self) {
@@ -8256,12 +8683,24 @@ impl App {
             self.note_copy.clear();
             let _ = save::write_atomic(&path, b"");
         }
-        let scroll = self.scroll_y;
+        // A reload is not another document: the request that waits for
+        // the layout is still the reader's, a go to line typed while
+        // the page was parsed among them, and so are the steps of the
+        // history, places of this file and of the ones before it.
+        let reload = self.view.before_reload(&self.document.source);
+        let goto = self.pending_goto;
+        let steps = self.view.steps_held;
         self.open_file(&path, false);
-        // The reload keeps its exact scroll; the revisit target would
-        // land it on the block's top instead.
-        self.pending_offset = None;
-        self.scroll_y = scroll;
+        if self.open_failed {
+            // The page that says why is not a place the reader asked
+            // to leave, nor one a request can land on.
+            return;
+        }
+        self.view.steps_held = steps;
+        self.pending_goto = goto;
+        let (view, mut page) = self.page();
+        view.after_reload(&mut page, reload);
+        self.after_scroll();
     }
 
     /// Ctrl+Shift+R: a reload that also discards the remote images this
@@ -8491,6 +8930,7 @@ impl App {
         if self.path.is_some() || self.help_stash.is_some() {
             return;
         }
+        self.drop_composition();
         self.document = oryx::doc::markdown::parse(help::welcome(self.config.tip as usize));
         self.config.tip = self.config.tip.wrapping_add(1);
         config::save(&self.config);
@@ -8544,7 +8984,8 @@ impl App {
             lossy: std::mem::replace(&mut self.lossy, false),
             mode,
             caret: self.caret.take(),
-            scroll_y: self.scroll_y,
+            scroll_y: self.view.scroll_y,
+            steps_held: std::mem::take(&mut self.view.steps_held),
             layout: self.layout.take(),
             pass: self.pass.take(),
             layout_width: self.layout_width,
@@ -8567,6 +9008,7 @@ impl App {
     /// are colored by the guess of the band in view alone, and two of
     /// them near the view keep the guess running without end (issue #9).
     fn show_help_document(&mut self, document: Document, title: &str) {
+        self.drop_composition();
         self.document = document;
         self.start_highlight(load::pending(&self.document));
         self.outline = OutlineTree::build(&self.document);
@@ -8575,14 +9017,10 @@ impl App {
         // document set aside is its own: the stash keeps it, and
         // `help_return` gives it back.
         self.cfg.direction = DirectionMode::Auto;
-        self.scroll_y = 0.0;
+        self.view.other_document();
         self.band = None;
         self.pending_band_for = None;
-        self.kept_view = None;
-        self.pending_anchor = None;
-        self.pending_offset = None;
         self.pending_recolor.clear();
-        self.bottom_hold.clear();
         if let Some(gfx) = self.gfx.as_ref() {
             gfx.window.set_title(title);
         }
@@ -8605,6 +9043,7 @@ impl App {
         self.sel_anchor = None;
         self.selection = None;
         std::mem::take(&mut self.history);
+        self.view.steps_held = 0;
         self.layout = None;
         self.pass = None;
         self.show_help_document(document, title);
@@ -8627,9 +9066,12 @@ impl App {
             // After the open, which files nothing from the help page
             // and would clear the places of a page without a file.
             self.history = stash.history;
+            self.give_steps_back(stash.steps_held);
             return;
         }
         self.history = stash.history;
+        self.view.steps_held = stash.steps_held;
+        self.drop_composition();
         self.document = stash.document;
         self.path = stash.path;
         self.ledger = stash.ledger;
@@ -8640,7 +9082,7 @@ impl App {
         self.lossy = stash.lossy;
         self.mode = stash.mode;
         self.caret = stash.caret;
-        self.scroll_y = stash.scroll_y;
+        self.view.scroll_y = stash.scroll_y;
         self.layout_width = stash.layout_width;
         self.media = stash.media;
         self.book_toc = stash.book_toc;
@@ -8652,7 +9094,7 @@ impl App {
         self.cfg.direction = stash.cfg.direction;
         self.cfg.justify = justify_pref(&self.config, &self.document);
         // A view that the help page still kept is not this document's.
-        self.kept_view = None;
+        self.view.kept_view = None;
         self.layout = stash.layout;
         self.pass = stash.pass;
         let same = same_layout(&self.cfg, &stash.cfg);
@@ -8763,7 +9205,7 @@ impl App {
             return;
         }
         if let Some(offset) = self.top_offset() {
-            self.pending_offset = Some(Place::top(offset));
+            self.view.land_at(Place::top(offset));
         }
         self.cfg.comic = fit;
         self.layout = None;
@@ -8796,12 +9238,12 @@ impl App {
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
-        let mut tops: Vec<f32> = (0..self.document.blocks.len())
+        let mut tops: Vec<DocY> = (0..self.document.blocks.len())
             .filter_map(|i| lay.approx_top(i, 0))
             .collect();
         // Pair members share their row's top.
         tops.dedup();
-        match page_step_target(&tops, self.scroll_y, dir) {
+        match page_step_target(&tops, self.view.scroll_y, dir) {
             Some(y) => self.scroll_to(y),
             None if dir > 0 => self.scroll_to(self.doc_height()),
             None => {}
@@ -8819,7 +9261,10 @@ impl App {
             return;
         };
         let vh = self.viewport_h();
-        let (lo, hi) = (self.scroll_y - vh, self.scroll_y + 2.0 * vh);
+        let (lo, hi) = (
+            self.view.scroll_y - DocY::from(vh),
+            self.view.scroll_y + 2.0 * DocY::from(vh),
+        );
         let keys: Vec<String> = self
             .document
             .blocks
@@ -8847,28 +9292,15 @@ impl App {
     /// landing waits, which says where the view goes, or while an
     /// earlier kept view waits, which is still the place of the reader.
     fn keep_view(&mut self) {
-        self.keep_view_with(self.row_h());
+        let (view, page) = self.page();
+        view.keep_view(&page);
     }
 
     /// As `keep_view`, for a layout made with rows of `row_h`: a page
     /// set aside comes back under the settings of the moment.
     fn keep_view_with(&mut self, row_h: f32) {
-        let landing_waits = self.pending_row.is_some()
-            || self.pending_offset.is_some()
-            || self.pending_anchor.is_some();
-        if landing_waits || self.kept_view.is_some() {
-            return;
-        }
-        let Some(lay) = self.layout.as_ref() else {
-            return;
-        };
-        let caret_row = match (self.mode, self.caret) {
-            (edit::Mode::Edit, Some(caret)) => self.editor_row_y(caret.offset),
-            _ => None,
-        };
-        self.kept_view = Kept::of(caret_row, row_h, self.scroll_y, self.viewport_h(), || {
-            scroll::TopPlace::of(lay, &self.document, self.scroll_y)
-        });
+        let (view, page) = self.page();
+        view.keep_view_with(&page, row_h);
     }
 
     /// Session zoom, never persisted. The view keeps its place: the
@@ -8878,11 +9310,8 @@ impl App {
             return;
         }
         let ratio = zoom / self.cfg.zoom;
-        self.keep_view();
-        self.kept_view = self.kept_view.map(|kept| kept.zoomed(ratio));
-        // What the view shows while the pass runs, until the kept
-        // place is reached.
-        self.scroll_y *= ratio;
+        let (view, page) = self.page();
+        view.zoom_step(&page, ratio);
         self.cfg.zoom = zoom;
         self.layout = None;
         self.band = None;
@@ -9056,6 +9485,10 @@ impl App {
                 self.config.save_on_focus_loss = on;
                 self.view_dirty = true;
             }
+            OverlayResult::Apply(Action::SetInputMethod(on)) => {
+                self.config.input_method = on;
+                self.view_dirty = true;
+            }
             OverlayResult::Apply(Action::SetSaveAfterPause(seconds)) => {
                 self.config.save_after_pause = seconds;
                 self.view_dirty = true;
@@ -9216,7 +9649,7 @@ impl App {
             return;
         };
         let x = self.cursor.x as f32 - self.inset();
-        let y = self.cursor.y as f32 + self.scroll_y;
+        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
         if let Some(block) = lay.checkbox_at(x, y) {
             self.click_checkbox(block);
             return;
@@ -9233,7 +9666,9 @@ impl App {
         };
         if let Some(anchor) = lay.anchor_y(&target) {
             self.push_jump();
-            self.scroll_to(anchor);
+            let (view, page) = self.page();
+            view.jump_to(&page, anchor);
+            self.after_scroll();
         } else if target == help::NEXT_TIP_LINK {
             self.next_tip();
         } else if target == help::MATH_LINK {
@@ -9255,7 +9690,7 @@ impl App {
                         self.restart_layout();
                     }
                 }
-                self.pending_offset = Some(Place::top(offset));
+                self.view.land_at(Place::top(offset));
                 self.request_redraw();
             }
         } else if target.starts_with("http://") || target.starts_with("https://") {
@@ -9271,8 +9706,15 @@ impl App {
             if load::is_text_file(&path) {
                 if self.guard_unsaved(confirm::Pending::Open(path.clone(), false)) {
                     self.open_file(&path, false);
+                    // The link names its place: the heading, not the
+                    // place the file was left at on an earlier visit.
+                    // A file that opens in its editor again has no
+                    // heading to land on, and the seat of its caret
+                    // stays.
                     if let Some(fragment) = fragment {
-                        self.pending_anchor = Some(format!("#{fragment}"));
+                        if self.mode == edit::Mode::Read {
+                            self.view.land_at_anchor(format!("#{fragment}"));
+                        }
                     }
                 }
             } else if let Err(err) = open::that_detached(&path) {
@@ -9286,13 +9728,13 @@ impl App {
             if self.document.reveal(block) {
                 self.restart_layout();
             }
-            self.pending_anchor = Some(target);
+            self.view.land_at_anchor(target);
             self.request_redraw();
         } else if self.layout_pending() {
             // Not in the model yet either; the parse may still deliver
             // it, so the jump waits instead of doing nothing.
             self.push_jump();
-            self.pending_anchor = Some(target);
+            self.view.land_at_anchor(target);
         }
     }
 
@@ -9332,7 +9774,7 @@ impl App {
             self.request_redraw();
         }
         let x = self.cursor.x as f32 - self.inset();
-        let y = self.cursor.y as f32 + self.scroll_y;
+        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
         let on_toggle = self.search.is_some()
             && self
                 .logical_width()
@@ -9402,19 +9844,10 @@ impl App {
         if self.layout.is_some() && (self.layout_width == avail || self.settle_at.is_some()) {
             return false;
         }
-        // A new width, of the window or of the sidebar, with the layout
-        // of the old one still here: the view keeps its place.
-        self.keep_view();
-        let landing_waits = self.pending_row.is_some()
-            || self.pending_offset.is_some()
-            || self.pending_anchor.is_some();
-        if landing_waits {
-            // The landing says where the view goes. A view kept before
-            // it would move the page after it.
-            self.kept_view = None;
-        } else if self.kept_view.is_none() && keeps_scroll(self.scroll_y, landing_waits) {
-            self.kept_view = Some(Kept::Distance(self.scroll_y));
-        }
+        // The layout of the old pass is still here when there is one:
+        // the view reads its place in it.
+        let (view, page) = self.page();
+        view.pass_starts(&page);
         let (out, mut pass) = layout_begin(&self.document, &self.cfg, avail);
         pass.attach_pool(Arc::clone(&self.pool));
         // A fresh pass shapes with the model's current colors; owed
@@ -9422,6 +9855,9 @@ impl App {
         self.pending_recolor.clear();
         self.layout = Some(out);
         self.pass = Some(pass);
+        // A new pass is a new document, a new width, a new size or a
+        // new theme: a preview of the last one shows none of them.
+        self.preview = None;
         self.pass_spent = Duration::ZERO;
         self.layout_width = avail;
         self.band = None;
@@ -9435,6 +9871,18 @@ impl App {
         }
         self.occurrences_moved();
         true
+    }
+
+    /// The width a frame gives the page: the window's, less the
+    /// sidebar's (`redraw`). None for a window with no size, which no
+    /// frame draws.
+    fn page_width(&self) -> Option<f32> {
+        let size = self.gfx.as_ref()?.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let inset = self.inset() as u32;
+        Some(size.width.saturating_sub(inset).max(1) as f32)
     }
 
     /// Whether a pass exists with blocks still to place.
@@ -9461,7 +9909,7 @@ impl App {
         let done = {
             let lay = self.layout.as_mut().expect("a pass has a layout");
             let pass = self.pass.as_mut().expect("a pass is running");
-            pass.retain_around(self.scroll_y, viewport_h);
+            pass.retain_around(self.view.scroll_y, viewport_h);
             layout_more(
                 &self.document,
                 &self.theme,
@@ -9486,26 +9934,21 @@ impl App {
             self.request_redraw();
         }
         self.grow_band(before);
-        // A jump to the bottom taken while the document was still
-        // being placed is spent here, on the whole document.
-        if self
-            .bottom_hold
-            .settle(self.scroll_y, !self.layout_pending())
-        {
-            self.scroll_to(self.doc_height());
-        }
+        let (view, page) = self.page_at(viewport_h);
+        view.pass_sliced(&page);
+        self.after_scroll();
     }
 
     /// Content appended below the painted band leaves its pixels valid,
     /// and only its document height has to follow. Appending into the band
     /// drops it.
-    fn grow_band(&mut self, before: f32) {
+    fn grow_band(&mut self, before: DocY) {
         let after = self.doc_height();
         if after == before {
             return;
         }
         match self.band.as_mut() {
-            Some(band) if before < band.y_top + band.height as f32 => {
+            Some(band) if before < band.y_top + band.height as DocY => {
                 self.band = None;
                 self.pending_band_for = None;
             }
@@ -9514,150 +9957,172 @@ impl App {
         }
     }
 
-    /// The scroll that shows the source line at `offset` with its row
-    /// `below` the top of the view. The row the page drew answers
-    /// exactly. A row not drawn yet stands at its share of its block,
-    /// and `settle_landing` puts the exact row there once the frame's
-    /// slide draws it. A line of code is placed by the block table, and
-    /// a line that draws no row, an image's, stands its block whole in
-    /// the view, or from its top when taller. A blank line after a
-    /// block taller than the view stands at the end of that block.
-    fn line_landing(&self, lay: &LayoutDoc, offset: usize, below: f32) -> Option<f32> {
-        let doc = &self.document;
-        let row =
-            caret::line_top(lay, doc, offset).or_else(|| scroll::line_estimate(lay, doc, offset));
-        if let Some(y) = row {
-            return Some(caret::seated(y, below));
-        }
-        if let Some(end) = caret::tall_block_end(lay, doc, offset, self.viewport_h()) {
-            return Some(caret::seated(end, below));
-        }
-        let below = scroll::fitted_below(lay, doc, offset, below, self.viewport_h());
-        scroll::offset_top(lay, doc, offset).map(|y| caret::seated(y, below))
-    }
-
-    /// Finishes a line landing on the frame that made it: the slide has
-    /// drawn the rows around the landing, so the line's own row now
-    /// answers and stands at its height. A row that still does not
-    /// answer leaves the landing as it was.
-    fn settle_landing(&mut self) {
-        let Some(place) = self.landing_settle.take() else {
-            return;
+    /// The picture of the place the view is going to, while the layout
+    /// of a big code or text file cannot show the view: the pass is
+    /// still measuring, and the lines at the scroll are among those it
+    /// measured and dropped. A view the layout does show is left alone,
+    /// whatever landing waits: the page under the picture takes the
+    /// clicks and the keys, so the picture stands only where that page
+    /// is empty. The one exception is a seat of the editor that waits
+    /// (`row_parked`): the keys go to the caret, so the caret's place
+    /// is shown over the view, and a press of the pointer brings the
+    /// page back. The place shown is the landing that waits, in the
+    /// order `resolve_pending` spends them, then a jump to the end that
+    /// is held, then the scroll's own place; during a gesture of the
+    /// pointer, the scroll's place alone, since the view follows the
+    /// hand. The lines around it are laid out as a preview
+    /// (`paint::preview`) and painted where the landing will put them.
+    /// None in any other case: the frame is then the layout's, as it is
+    /// without this function.
+    fn preview_frame(&mut self, width: u32, height: u32) -> Option<Vec<u32>> {
+        let found = {
+            let (view, page) = self.page_at(height as f32);
+            view.wanted(&page)
         };
-        let row = self
-            .layout
-            .as_ref()
-            .and_then(|lay| caret::line_top(lay, &self.document, place.offset));
-        if let Some(y) = row {
-            self.scroll_to(caret::seated(y, place.below));
+        if found.is_none() {
+            self.preview = None;
         }
+        let (wanted, row, total, piece, _) = found?;
+        let view_h = height as f32;
+        let row_h = self.row_h();
+        let doc = &self.document;
+        let rows = paint::preview::rows_around(total, row, view_h, row_h);
+        // The colored lines among the preview's rows: colors that
+        // arrive above them change nothing in it.
+        let colored = match &doc.blocks[0].kind {
+            BlockKind::CodeBlock { highlights, .. } => highlights.len().clamp(rows.start, rows.end),
+            _ => 0,
+        };
+        // A preview built by rows shows its rows whatever the piece
+        // the place is in.
+        let fresh = self.preview.as_ref().is_some_and(|frame| {
+            frame.asked.0 == rows
+                && (frame.preview.piece.is_none() || frame.asked.1 == piece)
+                && frame.colored == colored
+                && frame.width == width
+        });
+        let asked = (rows.clone(), piece.clone());
+        if !fresh {
+            // The rows around the place, where they are a few tens of
+            // kilobytes. Rows of very long lines are not: the place is
+            // then shown by the pieces around it of its own line.
+            let by_rows = paint::preview::build(
+                &self.document,
+                &self.theme,
+                &mut self.fonts,
+                &mut self.media,
+                &self.cfg,
+                width as f32,
+                rows,
+            );
+            let preview = match (by_rows, piece) {
+                (Some(preview), _) => Some(preview),
+                (None, Some(bytes)) => paint::preview::build_pieces(
+                    &self.document,
+                    &self.theme,
+                    &mut self.fonts,
+                    &mut self.media,
+                    &self.cfg,
+                    width as f32,
+                    row,
+                    bytes,
+                ),
+                (None, None) => None,
+            };
+            // A picture that cannot be built leaves none: the frame is
+            // the page's, and a press is read there where the layout
+            // holds the row (`View::press_reads`).
+            let Some(preview) = preview else {
+                self.preview = None;
+                return None;
+            };
+            self.preview = Some(PreviewFrame {
+                preview,
+                asked,
+                colored,
+                width,
+                painted: None,
+                pixels: Vec::new(),
+            });
+        }
+        let frame = self.preview.as_mut()?;
+        let (lay, doc) = (&frame.preview.lay, &frame.preview.doc);
+        let Some(y) = wanted_scroll(&wanted, lay, doc, view_h, row_h) else {
+            frame.painted = None;
+            return None;
+        };
+        let key = (y.to_bits(), height);
+        if frame.painted != Some(key) {
+            frame.pixels = paint::band_numbered(
+                lay,
+                doc,
+                &self.theme,
+                &mut self.fonts,
+                &mut self.media,
+                &[],
+                // The page has no line numbers while its block is
+                // measured, and the preview stands in for that page.
+                None,
+                y,
+                width,
+                height,
+            );
+            frame.painted = Some(key);
+        }
+        Some(frame.pixels.clone())
     }
 
     /// Applies a scroll position or an anchor asked for before the pass
     /// had placed it.
     fn resolve_pending(&mut self) {
+        self.view.release_thumb_landing();
+        self.view.release_parked_row();
         if !self.parse_pending {
             if let Some(target) = self.pending_goto.take() {
                 self.go_to(target);
             }
         }
-        if self.kept_view.is_none()
-            && self.pending_anchor.is_none()
-            && self.pending_offset.is_none()
-            && self.pending_row.is_none()
-        {
+        if !self.view.waits() {
             return;
         }
-        let height = self.doc_height();
-        let vh = self.viewport_h();
-        if let Some(kept) = self.kept_view {
-            let target = match kept {
-                Kept::Distance(y) => Some(y),
-                Kept::Caret(below) => self
-                    .caret
-                    .and_then(|caret| self.editor_row_y(caret.offset))
-                    .map(|y| caret::seated(y, kept_caret_height(below, vh, self.row_h()))),
-                Kept::Top(place) => self
-                    .layout
-                    .as_ref()
-                    .and_then(|lay| place.scroll(lay, &self.document)),
-            };
-            let settled = !self.layout_pending();
-            match target {
-                Some(y) if scroll::reached(y, height, vh) => {
-                    self.kept_view = None;
-                    self.scroll_y = scroll::clamp(y, height, vh);
-                }
-                // The pass ended short of a kept place, as after a zoom
-                // out near the end of the file: the view shows the end.
-                Some(y) if settled && !matches!(kept, Kept::Distance(_)) => {
-                    self.kept_view = None;
-                    self.scroll_y = scroll::clamp(y, height, vh);
-                }
-                _ if settled => self.kept_view = None,
-                _ => {}
-            }
-        }
-        // A row asked for before the layout reached it: the same
-        // pending discipline as the offset target below, resolved
-        // against rows rather than blocks, since the editor is indexed
-        // by lines and a source view is one block.
-        if let Some(place) = self.pending_row {
-            let target = self
-                .editor_row_y(place.offset)
-                .map(|y| caret::seated(y, place.below));
-            match target {
-                Some(y) if scroll::reached(y, height, vh) || !self.layout_pending() => {
-                    self.pending_row = None;
-                    // A kept view that still waits is older than the
-                    // landing, and would move the view after it.
-                    self.kept_view = None;
-                    self.scroll_to(y);
-                }
-                None if self.layout.is_some() && !self.layout_pending() => self.pending_row = None,
-                _ => {}
-            }
-        }
-        if let Some(place) = self.pending_offset {
-            let Place { offset, below, .. } = place;
-            // Held while the offset lies past the delivered source; the
-            // worker's delivery brings the rest.
-            let covered = offset < self.document.source.len() || !self.parse_pending;
-            if covered {
-                let placed = self.layout.as_ref().and_then(|lay| {
-                    if place.line {
-                        self.line_landing(lay, offset, below)
-                    } else {
-                        scroll::offset_top(lay, &self.document, offset)
-                            .map(|y| caret::seated(y, below))
-                    }
-                });
-                match placed {
-                    Some(y) if scroll::reached(y, height, vh) || !self.layout_pending() => {
-                        self.pending_offset = None;
-                        self.kept_view = None;
-                        self.landing_settle = Some(place).filter(|place| place.line);
-                        self.scroll_to(y);
-                    }
-                    None if !self.layout_pending() && !self.parse_pending => {
-                        self.pending_offset = None;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let Some(name) = self.pending_anchor.clone() else {
+        let (view, mut page) = self.page();
+        view.land(&mut page);
+        self.after_scroll();
+    }
+
+    /// Makes the steps of the history that waited for the measure
+    /// (`View::hold_step`), once the layout is whole and what waited
+    /// before them has landed. Asked by the event loop between two
+    /// frames, never from inside one: a step can open another file or
+    /// a folded section, which drops the layout a frame is drawing.
+    /// Nothing while a question, a dialog or the path field is open:
+    /// the steps wait for it to close, or a step to another file would
+    /// replace the question on screen. A step that starts a measure,
+    /// in another file or in a section it opened, ends the walk, and
+    /// the steps after it wait for that measure: they are places of
+    /// the history, which crosses files. A step that raises the
+    /// unsaved-changes question ends the walk too, and the steps after
+    /// it are dropped: the reader answers first.
+    fn make_held_steps(&mut self) {
+        let busy = self.confirm.is_some() || self.overlay.is_some() || self.path_ask.is_some();
+        if self.view.steps_held == 0 || busy {
             return;
+        }
+        let steps = {
+            let (view, page) = self.page();
+            view.take_steps(&page)
         };
-        match self.layout.as_ref().and_then(|l| l.anchor_y(&name)) {
-            Some(y) if scroll::reached(y, height, vh) || !self.layout_pending() => {
-                self.pending_anchor = None;
-                self.kept_view = None;
-                self.scroll_to(y);
+        let (count, forward) = (steps.map_or(0, i32::abs), steps > Some(0));
+        for made in 0..count {
+            if self.confirm.is_some() {
+                break;
             }
-            // The pass ended without ever placing that heading.
-            None if !self.layout_pending() => self.pending_anchor = None,
-            _ => {}
+            if !self.page().1.whole() {
+                let left = count - made;
+                self.view.steps_held = if forward { left } else { -left };
+                break;
+            }
+            self.step_history(forward);
         }
     }
 
@@ -9673,13 +10138,25 @@ impl App {
         // Frames mean interaction; idle draws nothing, so the disk
         // check rides them without ever waking the loop itself.
         self.check_disk();
-        self.sync_ime();
         self.watch_count();
         let owner = self.key_owner();
         let live = self.follow_caret(owner);
+        // Read before the frame borrows the graphics: the sidebar's
+        // search field draws a composing text only while it has the keys.
+        let search_field = self.sidebar_search_owns_keys();
         // A field paints its caret on the blink's lit half while it has
         // the keys; the owner says which of the bars and the dialog it is.
-        let field_lit = live == Some(CaretAt::Field) && self.blink_visible;
+        // An input method's composing text shows where a caret is live,
+        // so a window in the background draws no box. Its box has the
+        // input method's own cursor: Oryx's caret is not drawn with it.
+        let composing = live
+            .and_then(|_| self.composition.shown(self.method_at()))
+            .map(|shown| (shown.text.to_string(), shown.cursor));
+        let composing = composing.as_ref().map(|(text, cursor)| method::Shown {
+            text,
+            cursor: *cursor,
+        });
+        let field_lit = live == Some(CaretAt::Field) && self.blink_visible && composing.is_none();
         let inset = self.inset() as u32;
         let Some(size) = self.gfx.as_ref().map(|g| g.window.inner_size()) else {
             return;
@@ -9706,6 +10183,18 @@ impl App {
             self.slice(budget);
         }
         self.resolve_pending();
+        // A go to line that waited for the parse, or the line a file
+        // was opened at, is made in `resolve_pending`. When its line
+        // is in a folded section, it opens the section and drops the
+        // layout: the frame lays the page out again and lands, before
+        // it reads the layout below.
+        if self.layout.is_none() {
+            self.start_pass(avail);
+            if self.export.is_none() {
+                self.slice(OPEN_SLICE);
+            }
+            self.resolve_pending();
+        }
         self.prefetch_comic();
         // An open search counts as interactive: every keystroke edits the
         // highlights, so frames paint direct and the expensive band
@@ -9716,8 +10205,11 @@ impl App {
         // anything reads geometry: the full band when settled, only the
         // viewport under a live gesture.
         let mut slid = false;
+        {
+            let (view, page) = self.page_at(size.height as f32);
+            view.clamp(&page);
+        }
         if let Some(lay) = self.layout.as_mut() {
-            self.scroll_y = scroll::clamp(self.scroll_y, lay.height, size.height as f32);
             slid = window_to(
                 &self.document,
                 &self.theme,
@@ -9726,7 +10218,7 @@ impl App {
                 &self.cfg,
                 lay,
                 Some(&self.pool),
-                self.scroll_y,
+                self.view.scroll_y,
                 size.height as f32,
                 !interactive,
             );
@@ -9741,20 +10233,26 @@ impl App {
                 self.pending_band_for = None;
             }
         }
-        let before_search = self.scroll_y;
+        let before_search = self.view.scroll_y;
         self.sync_search();
         self.settle_search_anchor();
-        self.settle_landing();
+        {
+            let (view, page) = self.page_at(size.height as f32);
+            view.settle_landing(&page);
+        }
+        self.after_scroll();
         // A typing edit landed under a fresh layout, or the caret moved
         // to a line the layout did not hold: snap the view to the caret
         // once its line is placed, inside the same re-window the search
         // landing uses. A landing that still waits comes first.
-        if self.caret_snap && self.pending_row.is_none() {
-            self.caret_snap = !self.settle_caret(size.height as f32);
+        if self.view.caret_snap && self.view.pending_row.is_none() {
+            let (view, mut page) = self.page_at(size.height as f32);
+            view.caret_snap = !view.settle_caret(&mut page);
+            self.after_scroll();
         }
         // A search step that scrolled re-slides the window so this
         // frame paints the landing, not a cold viewport.
-        let stepped = self.scroll_y != before_search;
+        let stepped = self.view.scroll_y != before_search;
         if stepped {
             if let Some(lay) = self.layout.as_mut() {
                 window_to(
@@ -9765,7 +10263,7 @@ impl App {
                     &self.cfg,
                     lay,
                     Some(&self.pool),
-                    self.scroll_y,
+                    self.view.scroll_y,
                     size.height as f32,
                     !interactive,
                 );
@@ -9778,7 +10276,8 @@ impl App {
         // brings blocks that had none), after a search step, and when the
         // view left the band they were built over.
         let drifted = self.search.as_ref().is_some_and(|state| {
-            !state.stale && (self.scroll_y - state.rects_scroll).abs() > self.viewport_h()
+            !state.stale
+                && (self.view.scroll_y - state.rects_scroll).abs() > DocY::from(self.viewport_h())
         });
         if slid || stepped || drifted {
             self.refresh_search_rects();
@@ -9789,14 +10288,48 @@ impl App {
         // keystroke's direct frame and the band frame after it would
         // otherwise land a pixel apart at a fractional scroll, the
         // seat of a caret row at a fractional display scale.
-        let frame_y = scroll::frame_offset(self.scroll_y);
+        let frame_y = scroll::frame_offset(self.view.scroll_y);
+        self.view.release_thumb_landing();
+        self.view.release_parked_row();
+        {
+            let (view, page) = self.page_at(size.height as f32);
+            view.show_waiting_row(&page);
+        }
+        let preview = self.preview_frame(avail_px, size.height);
+        let thumb = self.thumb();
         let lay = self.layout.as_ref().expect("layout exists");
+        let numbers = self.numbers_color();
+        let band_usable = self.band.as_ref().is_some_and(|b| {
+            b.width == avail_px
+                && b.height == size.height * 5
+                && !b.needs_repaint(frame_y, size.height as f32)
+        });
+        // The selection's boxes for a frame that paints, on the lines a
+        // band can cover: it starts at most four views above the view,
+        // at the document's end, and ends at most five below its top.
+        // A run is found by its own height and boxed at its line's, so
+        // the runs are read a tallest line further, in a window of a
+        // few pixels too.
+        let view_h = size.height as f32;
+        let reach = view_h.max(metrics::tallest_line(
+            self.cfg.body_size,
+            self.cfg.code_size,
+            self.cfg.zoom,
+        ));
         let mut highlight: Vec<DecoRect> = match &self.selection {
-            Some(sel) => selection::rects(sel, lay, &self.document, &mut self.fonts)
-                .into_iter()
-                .map(|(x, y, w, h)| DecoRect::fill(x, y, w, h, self.theme.ui.selection_bg))
-                .collect(),
-            None => Vec::new(),
+            Some(sel) if !band_usable => selection::rects_between(
+                sel,
+                lay,
+                &self.document,
+                &mut self.fonts,
+                frame_y - 4.0 * DocY::from(view_h),
+                frame_y + 5.0 * DocY::from(view_h),
+                reach,
+            )
+            .into_iter()
+            .map(|(x, y, w, h)| DecoRect::fill(x, y, w, DocY::from(h), self.theme.ui.selection_bg))
+            .collect(),
+            _ => Vec::new(),
         };
         if let Some(state) = self.search.as_ref() {
             for &(index, (x, y, w, h)) in &state.rects {
@@ -9805,7 +10338,7 @@ impl App {
                 } else {
                     self.theme.ui.search_match_bg
                 };
-                highlight.push(DecoRect::fill(x, y, w, h, color));
+                highlight.push(DecoRect::fill(x, y, w, DocY::from(h), color));
             }
         }
         if let Some(found) = self.occurrences.as_ref() {
@@ -9814,16 +10347,10 @@ impl App {
                 found
                     .rects
                     .iter()
-                    .map(|&(x, y, w, h)| DecoRect::fill(x, y, w, h, color)),
+                    .map(|&(x, y, w, h)| DecoRect::fill(x, y, w, DocY::from(h), color)),
             );
         }
 
-        let numbers = self.numbers_color();
-        let band_usable = self.band.as_ref().is_some_and(|b| {
-            b.width == avail_px
-                && b.height == size.height * 5
-                && !b.needs_repaint(frame_y, size.height as f32)
-        });
         let size_tag = (size.width, size.height);
         let mut direct: Option<Vec<u32>> = None;
         if !band_usable {
@@ -9858,6 +10385,11 @@ impl App {
                 self.pending_band_for = (!interactive).then_some(size_tag);
             }
         }
+        // While a big file is measured, the place the view is going to
+        // is shown before the layout can show it.
+        if preview.is_some() {
+            direct = preview;
+        }
         let view: &[u32] = match &direct {
             Some(pixels) => pixels,
             None => self
@@ -9870,6 +10402,13 @@ impl App {
         // Read before the frame borrows the graphics: the outline's end
         // of the page waits for a layout still pending.
         let pending = self.layout_pending();
+        // The corner's dot, read here for the same reason, after the
+        // frame's slice: a pass that ended in this frame shows no dot.
+        let working = self.work().any();
+        let now = Instant::now();
+        self.busy.note(working, now);
+        let dot = self.busy.shows(now);
+        self.dot_shown = dot;
         let Some(gfx) = self.gfx.as_mut() else {
             return;
         };
@@ -9925,13 +10464,7 @@ impl App {
                 draw_strip(&mut buffer, size.width, size.height, inset, frame_y, &strip);
             }
         }
-        if let Some(thumb) = scrollbar::thumb(
-            lay.height,
-            size.height as f32,
-            self.scroll_y,
-            size.height as f32,
-            self.scale,
-        ) {
+        if let Some(thumb) = thumb {
             let color = if matches!(self.drag, Some(Drag::Scrollbar(_))) {
                 self.theme.ui.scrollbar_hover
             } else {
@@ -9960,28 +10493,63 @@ impl App {
                 }
             }
         }
-        if live == Some(CaretAt::Text) && self.blink_visible {
+        // The caret is placed on the lit half of its blink, and on
+        // the other half too while the input method is on or a
+        // composing text shows: the system opens its candidates beside
+        // the caret, and the box is drawn at it.
+        self.text_caret = None;
+        let mut composing_at = None;
+        let placed = self.blink_visible || self.input_method_on || composing.is_some();
+        if live == Some(CaretAt::Text) && placed {
             if let Some(c) = self.caret {
                 if let Some(b) = c.geometry(lay, &self.document, &mut self.fonts) {
-                    // The IME's composition window follows the caret,
-                    // so the typing reads where it lands.
-                    let x = inset as f32 + b.x.max(0.0) * self.scale;
-                    let y = (b.y - self.scroll_y).max(0.0) * self.scale;
-                    gfx.window.set_ime_cursor_area(
-                        PhysicalPosition::new(x, y),
-                        PhysicalSize::new((b.h * self.scale).max(1.0), (b.h * self.scale).max(1.0)),
-                    );
-                    draw_caret(
-                        &mut buffer,
-                        size.width,
-                        size.height,
-                        inset,
-                        frame_y,
-                        self.scale,
-                        b,
-                        self.theme.text.body,
-                    );
+                    let (w, h) = (size.width, size.height);
+                    self.text_caret = Some(caret_bar(w, h, inset, frame_y, self.scale, b));
+                    if composing.is_some() {
+                        composing_at = Some((c, b));
+                    } else if self.blink_visible {
+                        draw_caret(
+                            &mut buffer,
+                            size.width,
+                            size.height,
+                            inset,
+                            frame_y,
+                            self.scale,
+                            b,
+                            self.theme.text.body,
+                        );
+                    }
                 }
+            }
+        }
+        // The composing text in the editor, over the page and under
+        // the panels. It borrows the notices' canvas.
+        if let (Some(shown), Some((c, b))) = (composing, composing_at) {
+            let fits = self
+                .notice_canvas
+                .as_ref()
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == size.height);
+            if !fits {
+                self.notice_canvas =
+                    tiny_skia::Pixmap::new(size.width, size.height).map(|pixmap| (pixmap, None));
+            }
+            if let Some((canvas, stale)) = self.notice_canvas.as_mut() {
+                let face = c.face(lay, &self.document);
+                let gutter = self.cfg.gutter;
+                let spot = compose_spot(
+                    size.width,
+                    inset,
+                    frame_y,
+                    self.scale,
+                    gutter,
+                    b,
+                    face,
+                    &self.theme,
+                );
+                let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
+                compose::draw(&mut painter, shown, spot);
+                painter.composite(&mut buffer, size.width);
+                *stale = painter.dirty();
             }
         }
         // While editing the caret owns every bare key, so the panel's
@@ -9989,6 +10557,12 @@ impl App {
         // ownership machine is a read-mode concept.
         let owns_keys = self.key_pane == KeyPane::Sidebar && self.mode == edit::Mode::Read;
         if let Some(side) = self.sidebar.as_mut() {
+            // The query field of the Files tab's search draws the
+            // composing text while it has the keys; a field without
+            // them shows none.
+            side.search.composing = composing
+                .filter(|_| search_field)
+                .map(|shown| (shown.text.to_string(), shown.cursor));
             // The outline describes the rendered page, so while the
             // source is on screen it holds the mark it had rather than
             // tracking a layout of a different model.
@@ -9997,7 +10571,7 @@ impl App {
                     &mut self.outline,
                     side,
                     lay,
-                    self.scroll_y,
+                    self.view.scroll_y,
                     size.height as f32,
                     pending,
                 )
@@ -10042,6 +10616,7 @@ impl App {
                     state,
                     size.width as f32 / self.scale,
                     field_lit && owner == KeyOwner::Search,
+                    composing.filter(|_| owner == KeyOwner::Search),
                 );
                 painter.composite(&mut buffer, size.width);
                 *stale = painter.dirty();
@@ -10089,6 +10664,7 @@ impl App {
                     state,
                     size.width as f32 / self.scale,
                     field_lit && owner == KeyOwner::Path,
+                    composing.filter(|_| owner == KeyOwner::Path),
                 );
                 painter.composite(&mut buffer, size.width);
                 *stale = painter.dirty();
@@ -10099,7 +10675,8 @@ impl App {
             .notice
             .as_ref()
             .is_some_and(|notice| notice.alpha(Instant::now()).is_some());
-        if let Some(text) = self.count_line.as_deref().filter(|_| !noticed) {
+        let count = self.count_line.as_deref();
+        if !noticed && (count.is_some() || dot) {
             let fits = self
                 .notice_canvas
                 .as_ref()
@@ -10113,7 +10690,8 @@ impl App {
                 wordcount::draw(
                     &mut painter,
                     &self.theme,
-                    text,
+                    count,
+                    dot,
                     paint::paper(&self.document, &self.theme),
                     size.width as f32 / self.scale,
                     size.height as f32 / self.scale,
@@ -10221,6 +10799,14 @@ impl App {
                     &self.theme,
                     field_lit && matches!(owner, KeyOwner::Dialog { .. }),
                 );
+                // The dialog's text field, painted just above, says
+                // where its box goes.
+                let in_field = owner == (KeyOwner::Dialog { field: true });
+                if let Some(shown) = composing.filter(|_| in_field) {
+                    if let Some(spot) = overlay.compose_spot(&self.theme) {
+                        compose::draw(&mut painter, shown, spot);
+                    }
+                }
                 painter.composite(&mut buffer, size.width);
                 *stale = painter.dirty();
             }
@@ -10248,6 +10834,7 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        self.make_held_steps();
         let mut wake = Wake::default();
         if !self.pending_recolor.is_empty() {
             let due = self.last_recolor + RECOLOR_WAVE;
@@ -10262,9 +10849,11 @@ impl ApplicationHandler for App {
                 wake.by(at);
             } else {
                 self.settle_at = None;
-                self.keep_view();
-                self.layout = None;
-                self.pass = None;
+                if scroll::relayout_after_resize(self.layout_width, self.page_width()) {
+                    self.keep_view();
+                    self.layout = None;
+                    self.pass = None;
+                }
                 self.request_redraw();
             }
         }
@@ -10284,6 +10873,9 @@ impl ApplicationHandler for App {
                 wake.by(at);
             }
         }
+        self.settle_composition();
+        self.sync_input_method();
+        self.sync_caret_area();
         let blinking = match self.caret_now() {
             Some(CaretAt::Text) => self.caret.is_some(),
             Some(CaretAt::Field) => true,
@@ -10352,6 +10944,19 @@ impl ApplicationHandler for App {
         self.ask_caret_seam();
         self.step_fling(&mut wake);
         self.step_edge_scroll(&mut wake);
+        // The corner's dot: one frame when its answer changes, and a
+        // wake while work runs, since the end of the coloring sends no
+        // sure one.
+        let now = Instant::now();
+        self.busy.note(self.work().any(), now);
+        let dot = self.busy.shows(now);
+        if dot != self.dot_shown {
+            self.dot_shown = dot;
+            self.request_redraw();
+        }
+        if let Some(at) = self.busy.wake(now) {
+            wake.by(at);
+        }
         event_loop.set_control_flow(wake.control_flow());
     }
 
@@ -10451,7 +11056,10 @@ impl ApplicationHandler for App {
         {
             self.drops = wayland_drops(&window, self.waker.clone());
         }
+        self.caret_point = takes_a_point(&window);
         self.gfx = Some(Gfx { window, surface });
+        self.input_method_on = false;
+        self.caret_sent.forget();
         self.rescale(scale);
         // The panel comes back the way it was left, at its saved width.
         if self.config.sidebar_open {
@@ -10483,6 +11091,10 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.input_log.is_some() {
+            self.log_input(&event);
+        }
+        self.settle_composition();
         match event {
             WindowEvent::CloseRequested => {
                 if self.guard_unsaved(confirm::Pending::Quit) {
@@ -10500,8 +11112,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(false) => {
                 // The caret goes with the focus, as in a native text box.
-                // The button's release goes elsewhere too.
+                // The button's release goes elsewhere too, and so do
+                // the releases of the keys that are down.
                 self.focused = false;
+                self.held.clear();
+                self.drop_composition();
                 self.left_held = false;
                 self.drop_grab();
                 self.request_redraw();
@@ -10511,7 +11126,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::Ime(event) => self.ime(event),
+            WindowEvent::Ime(event) => self.method_event(&event, event_loop),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -10526,13 +11141,32 @@ impl ApplicationHandler for App {
                     repeat,
                     ..
                 } = event;
+                let owner = self.key_owner();
+                let at = route::HeldAt {
+                    owner,
+                    mode: self.mode,
+                    help: self.help_stash.is_some(),
+                };
+                let gate = method::gate(
+                    &mut self.held,
+                    self.config.input_method,
+                    &logical_key,
+                    physical_key,
+                    at,
+                    repeat,
+                    is_synthetic,
+                );
+                // With the setting on, a key the system's input method
+                // uses arrives as `Process` on Windows, a shortcut
+                // included: it is the input method's.
+                if gate == Gate::Method {
+                    return;
+                }
                 self.fling = None;
-                // A synthetic press reports a key that was already held
-                // when focus arrived, not a keystroke. On Windows the
-                // Escape that cancels a native file dialog comes back
-                // exactly so when the window regains focus, and acting
-                // on it quit the app.
-                if is_synthetic {
+                // What is not a keystroke stops here: a synthetic
+                // press, and a repeat of a key that was pressed under
+                // another owner of the keys.
+                if gate == Gate::Stale {
                     return;
                 }
                 // On a layout that types another script, a chord is
@@ -10542,17 +11176,6 @@ impl ApplicationHandler for App {
                 // with Ctrl and Alt both held, an AltGr character on
                 // Windows.
                 let latin = keymap::latin_key(&logical_key, physical_key);
-                // The confirm modal owns the keyboard outright until a
-                // decision lands.
-                if self.confirm.is_some() {
-                    // A held key repeating into the modal answers nothing:
-                    // the Enter that opened it from the sidebar must not
-                    // answer it too.
-                    if !repeat {
-                        self.confirm_key(&latin, event_loop);
-                    }
-                    return;
-                }
                 let ctrl = chord_key(self.modifiers);
                 let shift = self.modifiers.shift_key();
                 let alt = self.modifiers.alt_key();
@@ -10565,132 +11188,99 @@ impl ApplicationHandler for App {
                         shift,
                         alt,
                     },
-                    self.key_owner(),
+                    owner,
                 );
-                // A character typed with Alt held (Option on a Mac) is
-                // typing when no chord of the keymap claims the key. A
-                // command with no receiver in what has the keys claims
-                // nothing (`Command::live`).
-                let claimed = resolved.is_some();
-                let alt = alt
-                    && !keymap::alt_typing(
-                        &logical_key,
-                        ctrl,
-                        alt,
-                        claimed,
-                        cfg!(target_os = "macos"),
-                    );
-                let key = if keymap::chord_held(ctrl, alt) {
-                    &latin
-                } else {
-                    &logical_key
-                };
-                // The text fields of the panels insert a character with
-                // Alt held (Option types one on a Mac), so the panels take
-                // the Latin key with Ctrl alone.
-                let panel_key = if ctrl && !alt { &latin } else { &logical_key };
-                // A held Escape repeats, and the ladder must not climb by
-                // itself: each rung, the quit included, takes its own
-                // press. The same held key kept repeating into the window
-                // after a dialog closed on it.
-                if repeat && resolved == Some(Command::Quit) {
-                    return;
-                }
-                // The overlay toggles stay global so their chord closes the
-                // overlay it opened; everything else feeds an open overlay.
-                match resolved {
-                    Some(
-                        cmd @ (Command::ThemeBrowser
-                        | Command::Settings
-                        | Command::Sidebar
-                        | Command::OpenFile),
-                    ) => {
-                        self.run_command(cmd, event_loop);
+                // A command with no receiver in what has the keys
+                // claims nothing (`Command::live`).
+                let route::Keys {
+                    alt,
+                    key,
+                    panel_key,
+                } = route::keys(
+                    &logical_key,
+                    &latin,
+                    ctrl,
+                    alt,
+                    resolved.is_some(),
+                    cfg!(target_os = "macos"),
+                );
+                let editing = self.mode == edit::Mode::Edit;
+                let reader = route::first(owner, editing, repeat, resolved);
+                let taken = match reader {
+                    First::Nobody => return,
+                    First::Question => {
+                        self.confirm_key(&latin, event_loop);
+                        return;
                     }
-                    _ if self.overlay.is_some() => {
+                    First::Toggle(cmd) => {
+                        self.run_command(cmd, event_loop);
+                        true
+                    }
+                    First::Dialog => {
                         let overlay = self.overlay.as_mut().expect("overlay open");
                         let result = overlay.key(panel_key, ctrl, shift);
                         self.overlay_result(result);
+                        true
                     }
-                    _ if self.path_key(key, ctrl, shift, alt, repeat) => {}
-                    // The path field has the keyboard, under the go to
-                    // line field's rule below.
-                    _ if self.path_ask.is_some() => {
-                        if let Some(cmd) = resolved {
-                            self.run_command(cmd, event_loop);
-                        }
+                    First::Field(Field::Path) => {
+                        self.path_key(key, ctrl, shift, alt, repeat, event_loop)
                     }
-                    _ if self.goto_key(key, ctrl, shift, alt) => {}
-                    // The go to line field has the keyboard, under the
-                    // search field's own rule: what it did not claim
-                    // acts only when it is app-wide, which `resolved`
-                    // already holds to (`Command::live`).
-                    _ if self.goto.is_some() => {
-                        if let Some(cmd) = resolved {
-                            self.run_command(cmd, event_loop);
-                        }
+                    First::Field(Field::GoTo) => self.goto_key(key, ctrl, shift, alt),
+                    First::Field(Field::Search) => self.search_key(key, ctrl, shift, alt),
+                    // The Files tab's search views take the whole keyboard
+                    // next, the way the find bar does: while the panel
+                    // owns the keys and a search view shows, its field
+                    // reads the press first. What it leaves goes on to
+                    // the editor's own keys, among the rest.
+                    reader @ (First::Editor | First::Page) if self.sidebar_search_owns_keys() => {
+                        self.sidebar_search_key(key, ctrl, shift, alt)
+                            || (reader == First::Editor && self.edit_key(key, ctrl, shift, alt))
                     }
-                    _ if self.search_key(key, ctrl, shift, alt) => {}
-                    // The Files tab's search views take the whole
-                    // keyboard next, the way the find bar does.
-                    _ if self.sidebar_search_key(key, ctrl, shift, alt) => {}
-                    // A search field has the keyboard: what the bar did
-                    // not claim acts only when it is app-wide, which
-                    // `resolved` already holds to. Nothing reaches the
-                    // editor's own keys or the document's editing chords
-                    // while a field is open.
-                    _ if self.search.is_some() => {
-                        if let Some(cmd) = resolved {
-                            self.run_command(cmd, event_loop);
-                        }
-                    }
-                    _ if self.mode == edit::Mode::Edit && self.edit_key(key, ctrl, shift, alt) => {}
-                    // A plain slash over the Files tree, the panel
-                    // owning the keys, opens the file search.
-                    None if self.sidebar_owns_keys()
-                        && self.mode == edit::Mode::Read
-                        && self.sidebar.as_ref().is_some_and(|s| {
-                            s.tab() == sidebar::Tab::Files && !s.search.active()
-                        })
-                        && matches!(key, Key::Character(c)
-                            if c.as_str() == "/" && !ctrl && !alt) =>
-                    {
-                        self.open_sidebar_search(FilesView::FileSearch);
-                    }
-                    Some(Command::LineUp) if self.sidebar_owns_keys() => {
-                        self.sidebar_move(-1);
-                    }
-                    Some(Command::LineDown) if self.sidebar_owns_keys() => {
-                        self.sidebar_move(1);
-                    }
-                    None if self.sidebar_owns_keys()
-                        && ctrl
-                        && matches!(logical_key, Key::Named(NamedKey::Enter)) =>
-                    {
-                        self.open_selected_beside();
-                    }
-                    None if self.sidebar_owns_keys()
-                        && matches!(logical_key, Key::Named(NamedKey::Enter)) =>
-                    {
-                        let outline_tab = self
-                            .sidebar
-                            .as_ref()
-                            .is_some_and(|s| s.tab() == sidebar::Tab::Outline);
-                        if outline_tab {
-                            if let Some(block) = self.outline.selected_block() {
-                                self.jump_to_heading(block);
+                    First::Editor => self.edit_key(key, ctrl, shift, alt),
+                    First::Page => false,
+                };
+                if !taken {
+                    // A key function that leaves a press has changed
+                    // nothing, so the rest goes by the owner read
+                    // before it.
+                    debug_assert_eq!(self.key_owner(), owner);
+                    let enter = matches!(logical_key, Key::Named(NamedKey::Enter));
+                    match route::after(reader, resolved, self.sidebar_owns_keys(), ctrl, enter) {
+                        After::Nothing => {
+                            // A plain slash over the Files tree, the panel
+                            // owning the keys, opens the file search. The
+                            // page's own key: a field types it.
+                            if reader == First::Page && self.slash_opens_file_search(key, ctrl, alt)
+                            {
+                                self.open_sidebar_search(FilesView::FileSearch);
                             }
-                        } else {
-                            self.sidebar_action(|side| side.enter());
                         }
-                        // Activation keeps the keys: the table says Enter
-                        // holds, so arrow-and-enter stepping stays a flow.
-                        self.move_ownership(PaneAct::Enter);
+                        After::Command(cmd) => self.run_command(cmd, event_loop),
+                        After::SidebarMove(by) => self.sidebar_move(by),
+                        After::OpenBeside => self.open_selected_beside(),
+                        After::SidebarEnter => {
+                            let outline_tab = self
+                                .sidebar
+                                .as_ref()
+                                .is_some_and(|s| s.tab() == sidebar::Tab::Outline);
+                            if outline_tab {
+                                if let Some(block) = self.outline.selected_block() {
+                                    self.jump_to_heading(block);
+                                }
+                            } else {
+                                self.sidebar_action(|side| side.enter());
+                            }
+                            // Activation keeps the keys: the table says
+                            // Enter holds, so arrow-and-enter stepping
+                            // stays a flow.
+                            self.move_ownership(PaneAct::Enter);
+                        }
                     }
-                    Some(cmd) => self.run_command(cmd, event_loop),
-                    None => {}
                 }
                 self.wake_field_caret();
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+                self.held.release(event.physical_key);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.fling = None;
@@ -10936,6 +11526,8 @@ impl ApplicationHandler for App {
 
 #[cfg(test)]
 mod tests {
+    use oryx::layout::DocY;
+
     /// Two code blocks with a language, one line each, both cold: the
     /// shape of the help page's syntax section near the view.
     fn two_cold_blocks() -> super::Document {
@@ -11560,6 +12152,89 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_that_owes_the_view_to_its_caret_keeps_no_other_view() {
+        use super::Kept;
+        let top = a_top_place();
+        assert_eq!(Kept::Top(top).under_snap(true), None);
+        assert_eq!(Kept::Distance(2000.0).under_snap(true), None);
+        assert_eq!(
+            Kept::Caret(300.0).under_snap(true),
+            Some(Kept::Caret(300.0)),
+            "the caret's row at its height agrees with the edit"
+        );
+        assert_eq!(
+            Kept::Edit(2000.0).under_snap(true),
+            Some(Kept::Edit(2000.0)),
+            "the view of an edit made in view agrees with the edit"
+        );
+        assert_eq!(Kept::Top(top).under_snap(false), Some(Kept::Top(top)));
+        assert_eq!(
+            Kept::Distance(2000.0).under_snap(false),
+            Some(Kept::Distance(2000.0))
+        );
+    }
+
+    #[test]
+    fn an_edit_in_view_keeps_the_scroll_and_an_edit_out_of_view_keeps_nothing() {
+        use super::Kept;
+        let (row_h, view_h) = (20.0, 600.0);
+        assert_eq!(
+            Kept::of_edit(Some(2300.0), row_h, 2000.0, view_h),
+            Some(Kept::Edit(2000.0)),
+            "the row of the edit stands in the view"
+        );
+        assert_eq!(
+            Kept::of_edit(Some(100.0), row_h, 2000.0, view_h),
+            None,
+            "an edit above the view: the view goes to the caret"
+        );
+        assert_eq!(
+            Kept::of_edit(Some(9000.0), row_h, 2000.0, view_h),
+            None,
+            "an edit under the view"
+        );
+        assert_eq!(
+            Kept::of_edit(Some(1992.0), row_h, 2000.0, view_h),
+            None,
+            "a row the top edge cuts is brought into view"
+        );
+        assert_eq!(
+            Kept::of_edit(None, row_h, 2000.0, view_h),
+            None,
+            "no row to read"
+        );
+        assert_eq!(
+            Kept::of_edit(Some(100.0), row_h, 0.0, view_h),
+            None,
+            "at the top of the file the view stays"
+        );
+        assert_eq!(Kept::Edit(2000.0).zoomed(1.5), Kept::Edit(3000.0));
+        let row = |y: DocY| oryx::edit::caret::CaretBox {
+            x: 80.0,
+            y,
+            h: row_h,
+        };
+        assert_eq!(
+            Kept::Edit(2000.0).edit_holds(row(2300.0), view_h),
+            Some(true)
+        );
+        assert_eq!(
+            Kept::Edit(2000.0).edit_holds(row(40.0), view_h),
+            Some(false),
+            "the caret ended far from the edit"
+        );
+        assert_eq!(
+            Kept::Edit(2000.0).edit_holds(row(2590.0), view_h),
+            Some(false),
+            "a row the bottom edge cuts"
+        );
+        assert_eq!(Kept::Caret(300.0).edit_holds(row(2300.0), view_h), None);
+        assert_eq!(Kept::Distance(2000.0).edit_holds(row(2300.0), view_h), None);
+        assert!(Kept::Edit(2000.0).shows_caret() && Kept::Caret(300.0).shows_caret());
+        assert!(!Kept::Distance(2000.0).shows_caret());
+    }
+
+    #[test]
     fn a_zoom_step_on_a_view_that_waits_grows_a_distance_and_holds_a_place() {
         use super::Kept;
         let top = a_top_place();
@@ -11624,6 +12299,45 @@ mod tests {
     }
 
     #[test]
+    fn a_box_past_the_placed_height_is_a_guess_while_the_pass_runs() {
+        use super::{caret_row, CaretRow};
+        use oryx::edit::caret::CaretBox;
+        let row = |y: DocY| CaretBox {
+            x: 80.0,
+            y,
+            h: 33.0,
+        };
+        // The placed height is 288,281, as in the trace of the fault.
+        let placed = 288_281.0;
+        assert_eq!(
+            caret_row(Some(row(1_243_757.0)), placed, true),
+            CaretRow::Guess,
+            "the table's seat for a line the pass has not reached"
+        );
+        assert_eq!(
+            caret_row(Some(row(placed - 20.0)), placed, true),
+            CaretRow::Guess,
+            "a row the placed height cuts is not placed yet"
+        );
+        assert_eq!(
+            caret_row(Some(row(placed - 33.0)), placed, true),
+            CaretRow::Placed(row(placed - 33.0)),
+            "the last placed row"
+        );
+        assert_eq!(
+            caret_row(Some(row(5_000.0)), placed, true),
+            CaretRow::Placed(row(5_000.0))
+        );
+        assert_eq!(
+            caret_row(Some(row(1_243_757.0)), placed, false),
+            CaretRow::Placed(row(1_243_757.0)),
+            "the pass has ended: the table is whole"
+        );
+        assert_eq!(caret_row(None, placed, true), CaretRow::Unknown);
+        assert_eq!(caret_row(None, placed, false), CaretRow::Unknown);
+    }
+
+    #[test]
     fn a_seated_caret_line_leaves_the_view_to_the_wheel() {
         use super::{caret_due, CaretDue, CaretSeat};
         let seat = Some(CaretSeat {
@@ -11684,6 +12398,82 @@ mod tests {
             })
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_line_landing_inside_a_long_line_stands_on_its_row() {
+        use super::{caret, line_landing, scroll};
+        let long: String = (0..3_000).map(|i| format!("word{i} ")).collect();
+        assert!(long.len() > 2 * oryx::style::highlight::LONG_LINE);
+        let base = format!("first\n{long}\nlast line\n");
+        let path =
+            std::env::temp_dir().join(format!("oryx-line-landing-{}.txt", std::process::id()));
+        std::fs::write(&path, &base).unwrap();
+        let doc = oryx::doc::load::open(&path, None).unwrap().document;
+        std::fs::remove_file(&path).ok();
+        let mut fonts = super::FontStore::new();
+        let mut media = super::MediaCache::offline(std::path::PathBuf::from("."));
+        let lay = oryx::layout::layout(
+            &doc,
+            &super::Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &oryx::layout::ViewConfig::default(),
+            600.0,
+        );
+        let (below, view_h) = (100.0, 400.0);
+        // Deep in the second piece of the long line.
+        let at = "first\n".len() + 14_000;
+        let row = caret::row_top(&lay, &doc, at).expect("the layout holds the row");
+        let piece = scroll::offset_top(&lay, &doc, at).expect("the table places the piece");
+        assert!(
+            row > piece + 40.0,
+            "the row {row} is under its piece's top {piece}"
+        );
+        assert_eq!(
+            line_landing(&lay, &doc, at, below, view_h),
+            Some(caret::seated(row, below)),
+            "the row itself stands at the height asked, not the top of its piece"
+        );
+        // A line of at most `LONG_LINE` is placed by the block table.
+        let last = base.len() - 3;
+        assert_eq!(
+            line_landing(&lay, &doc, last, below, view_h),
+            scroll::offset_top(&lay, &doc, last).map(|y| caret::seated(y, below)),
+        );
+    }
+
+    #[test]
+    fn a_line_landing_in_a_fenced_long_line_of_a_page_is_placed_by_the_table() {
+        use super::{caret, line_landing, scroll};
+        let long: String = (0..3_000).map(|i| format!("word{i} ")).collect();
+        let head = "# Title\n\nA paragraph.\n\n```\n";
+        let doc = oryx::doc::markdown::parse(format!("{head}{long}\n```\n\nAfter.\n"));
+        assert!(!doc.code_file && !doc.plain_file);
+        let mut fonts = super::FontStore::new();
+        let mut media = super::MediaCache::offline(std::path::PathBuf::from("."));
+        let lay = oryx::layout::layout(
+            &doc,
+            &super::Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &oryx::layout::ViewConfig::default(),
+            600.0,
+        );
+        let (below, view_h) = (100.0, 400.0);
+        // Deep in the second piece of the fenced line, and the closing
+        // fence, which the table gives to the block's last line.
+        let inside = head.len() + 14_000;
+        let fence = head.len() + long.len() + 2;
+        assert!(scroll::offset_piece(&lay, &doc, inside).is_some());
+        for at in [inside, fence] {
+            let fitted = scroll::fitted_below(&lay, &doc, at, below, view_h);
+            assert_eq!(
+                line_landing(&lay, &doc, at, below, view_h),
+                scroll::offset_top(&lay, &doc, at).map(|y| caret::seated(y, fitted)),
+                "a rendered page lands the place {at} as the block table places it"
+            );
+        }
     }
 
     #[test]
@@ -11997,9 +12787,9 @@ mod tests {
             .expect("the caret painted");
         // The band paints document y 100 at row 100 - floor(50.6); the
         // caret lands on that same row instead of one above it.
-        assert_eq!(first as f32, caret.y - frame_offset(scroll));
+        assert_eq!(first as DocY, caret.y - frame_offset(scroll));
         assert_ne!(
-            first as f32,
+            first as DocY,
             (caret.y - scroll).floor(),
             "the raw position sat a pixel off"
         );
@@ -12025,6 +12815,132 @@ mod tests {
         super::draw_caret(&mut frame, width, height, 0, 0.0, 1.0, caret, color);
         let painted = frame.iter().find(|p| **p != 0).expect("the caret painted");
         assert_eq!(painted >> 24, 0xFF);
+    }
+
+    /// The box of a composing text stands on the caret's bar: its text
+    /// starts at the bar's x, the box covers the caret's row, and its
+    /// room is the pane right of the sidebar. The text has the size of
+    /// the face and is centered on the row. With the sidebar's inset,
+    /// a scrolled page and a scale of one and a half and of two.
+    #[test]
+    fn the_composing_box_stands_on_the_carets_bar() {
+        use oryx::edit::caret::{CaretBox, Face};
+        let (width, height) = (600u32, 400u32);
+        let theme = oryx::style::theme::Theme::default_dark();
+        let cases = [
+            (0u32, 0.0, 1.0f32, 50.0f32, 90.0, 30.0f32, 20.0f32),
+            (120, 0.0, 1.0, 50.0, 90.0, 30.0, 20.0),
+            (120, 60.0, 1.5, 50.4, 90.0, 45.0, 30.0),
+            (0, 30.0, 2.0, 7.0, 150.0, 60.0, 40.0),
+        ];
+        for (inset, scroll, scale, x, y, h, size) in cases {
+            let caret = CaretBox { x, y: y as DocY, h };
+            let face = Face {
+                family: "Hack",
+                size,
+                weight: 700,
+            };
+            let bar = super::caret_bar(width, height, inset, scroll, scale, caret);
+            let gutter = inset as f32 / 3.0;
+            let spot =
+                super::compose_spot(width, inset, scroll, scale, gutter, caret, face, &theme);
+            let state = format!("inset {inset}, scroll {scroll}, scale {scale}: {spot:?}");
+            assert!((spot.x * scale - bar.x as f32).abs() < 1.0, "{state}");
+            assert!((spot.top * scale - bar.y as f32).abs() < 1.0, "{state}");
+            assert!((spot.height * scale - bar.h as f32).abs() < 1.0, "{state}");
+            // From the end of the line numbers' room to the scrollbar's
+            // strip.
+            assert_eq!(
+                spot.room,
+                (
+                    (inset as f32 + gutter) / scale,
+                    width as f32 / scale - oryx::ui::scrollbar::STRIP_WIDTH
+                ),
+                "{state}"
+            );
+            assert_eq!((spot.family, spot.weight), ("Hack", 700), "{state}");
+            assert!((spot.size * scale - size).abs() < 0.01, "{state}");
+            let (row, line) = (
+                spot.top + spot.height / 2.0,
+                spot.text_top + spot.size * 0.625,
+            );
+            assert!(
+                (row - line).abs() < 0.01,
+                "the text centered on the row: {state}"
+            );
+            assert_eq!(
+                (spot.bg, spot.fg),
+                (theme.ui.overlay_bg, theme.ui.overlay_fg)
+            );
+            assert!(!spot.edged, "on the page the box's color is its edge");
+        }
+    }
+
+    /// The bar given to the system's input method is the one the
+    /// caret paints: with the sidebar's inset, a scrolled page, a
+    /// scale of two, and a caret cut by the frame's edges.
+    #[test]
+    fn the_carets_bar_is_what_the_caret_paints() {
+        use oryx::edit::caret::CaretBox;
+        use oryx::input::method::Area;
+        let (width, height) = (60u32, 40u32);
+        let color = oryx::style::theme::Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        let cases = [
+            (0u32, 0.0, 1.0f32, 5.0f32, 5.0, 10.0f32),
+            (12, 0.0, 1.0, 5.0, 5.0, 10.0),
+            (12, 30.6, 1.0, 5.0, 40.0, 10.0),
+            (0, 0.0, 2.0, 7.4, 3.0, 20.0),
+            (0, 0.0, 1.0, 59.0, 35.0, 10.0),
+            (0, 20.0, 1.0, 5.0, 15.0, 10.0),
+            (50, 0.0, 2.0, 9.5, 0.0, 12.0),
+        ];
+        for (inset, scroll, scale, x, y, h) in cases {
+            let caret = CaretBox { x, y: y as DocY, h };
+            let mut frame = vec![0u32; (width * height) as usize];
+            super::draw_caret(
+                &mut frame, width, height, inset, scroll, scale, caret, color,
+            );
+            let lit: Vec<(u32, u32)> = (0..height)
+                .flat_map(|py| (0..width).map(move |px| (px, py)))
+                .filter(|&(px, py)| frame[(py * width + px) as usize] != 0)
+                .collect();
+            assert!(!lit.is_empty(), "the case paints: {x} {y} {inset}");
+            let (x0, x1) = (
+                lit.iter().map(|p| p.0).min().unwrap(),
+                lit.iter().map(|p| p.0).max().unwrap(),
+            );
+            let (y0, y1) = (
+                lit.iter().map(|p| p.1).min().unwrap(),
+                lit.iter().map(|p| p.1).max().unwrap(),
+            );
+            assert_eq!(
+                lit.len() as u32,
+                (x1 - x0 + 1) * (y1 - y0 + 1),
+                "a full bar"
+            );
+            assert_eq!(
+                super::caret_bar(width, height, inset, scroll, scale, caret),
+                Area {
+                    x: x0 as i32,
+                    y: y0 as i32,
+                    w: x1 - x0 + 1,
+                    h: y1 - y0 + 1,
+                },
+                "inset {inset}, scroll {scroll}, scale {scale}, caret {x} {y} {h}"
+            );
+        }
+        // A caret below the frame paints nothing, and its bar is empty.
+        let below = CaretBox {
+            x: 5.0,
+            y: 500.0,
+            h: 10.0,
+        };
+        assert_eq!(super::caret_bar(width, height, 0, 0.0, 1.0, below).h, 0);
     }
 
     #[test]
@@ -12400,6 +13316,17 @@ mod tests {
         );
     }
 
+    /// The pin of Task 442: the notes are under the state folder the
+    /// system names, or the local data folder where it names none.
+    #[test]
+    fn the_notes_root_is_the_folder_the_system_names() {
+        let dirs = directories::ProjectDirs::from("", "", "oryx").expect("a home folder");
+        assert_eq!(
+            super::notes_root(),
+            Some(super::notes::root(dirs.state_dir(), dirs.data_local_dir()))
+        );
+    }
+
     #[test]
     fn theme_dirs_from_reads_each_xdg_data_dirs_entry_in_order() {
         use std::path::PathBuf;
@@ -12444,6 +13371,126 @@ mod tests {
             }
             assert_eq!(wake.control_flow(), ControlFlow::WaitUntil(near));
         }
+    }
+
+    /// The features a build with no flag turns on, by a manifest's
+    /// table: the default ones, and those they name.
+    fn default_features(manifest: &str) -> Vec<String> {
+        let manifest: toml::Table = manifest.parse().expect("the manifest is TOML");
+        let features = manifest
+            .get("features")
+            .and_then(|features| features.as_table())
+            .expect("the manifest has a table of features");
+        let mut on = vec!["default".to_string()];
+        let mut at = 0;
+        while at < on.len() {
+            let named = features.get(&on[at]).and_then(|list| list.as_array());
+            for name in named.into_iter().flatten().filter_map(|name| name.as_str()) {
+                if !on.iter().any(|seen| seen == name) {
+                    on.push(name.to_string());
+                }
+            }
+            at += 1;
+        }
+        on
+    }
+
+    /// The input log has the keys typed. It is in a build only when the
+    /// build asks for it, and a release asks for nothing.
+    #[test]
+    fn the_input_log_is_a_build_option_that_is_off_by_default() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            manifest.contains("\ninput-log = []\n"),
+            "the option exists and turns nothing else on"
+        );
+        let on = default_features(manifest);
+        assert!(
+            !on.iter().any(|name| name == "input-log"),
+            "a release is built with the default features: {on:?}"
+        );
+        let through_another =
+            "[features]\ndefault = [\"probe\"]\nprobe = [\"input-log\"]\ninput-log = []\n";
+        assert!(
+            default_features(through_another)
+                .iter()
+                .any(|name| name == "input-log"),
+            "a default feature that names the option turns it on"
+        );
+    }
+
+    #[test]
+    fn the_input_log_names_the_session_winit_opens() {
+        use super::log_session;
+        use std::ffi::OsStr;
+        let s = |text: &'static str| Some(OsStr::new(text));
+        assert_eq!(log_session(true, s("wayland-1"), None, s(":0")), " wayland");
+        assert_eq!(
+            log_session(true, s(""), None, s(":99")),
+            " x11",
+            "an empty name is no display"
+        );
+        assert_eq!(
+            log_session(true, None, s("5"), s(":0")),
+            " wayland",
+            "a launcher's socket"
+        );
+        assert_eq!(log_session(true, None, s(""), s(":0")), " x11");
+        assert_eq!(log_session(true, None, None, s(":0")), " x11");
+        assert_eq!(log_session(true, None, None, s("")), "");
+        assert_eq!(log_session(true, None, None, None), "");
+        assert_eq!(
+            log_session(false, None, None, s(":0")),
+            "",
+            "a Mac with an X server"
+        );
+    }
+
+    /// The input method is wanted only where a focused window would
+    /// have a live caret: in the editor with a caret, and in a field
+    /// that takes text. The rule is `method::takes_text`, with its
+    /// tests, and it does not read the focus: a window in the
+    /// background keeps the answer of what has the keys.
+    #[test]
+    fn the_input_method_is_wanted_only_where_a_caret_is_live() {
+        use super::{live_caret, KeyOwner};
+        use oryx::input::method::At;
+        let owners = [
+            KeyOwner::Question,
+            KeyOwner::Dialog { field: false },
+            KeyOwner::Dialog { field: true },
+            KeyOwner::Path,
+            KeyOwner::GoTo,
+            KeyOwner::Search,
+            KeyOwner::Text,
+            KeyOwner::Code,
+        ];
+        let both = [true, false];
+        let mut on = 0;
+        for owner in owners {
+            for editing in both {
+                for has_caret in both {
+                    for dialog_text in both {
+                        let wanted = |setting| {
+                            At::new(setting, owner, editing, has_caret, dialog_text).wanted()
+                        };
+                        let state = format!(
+                            "{owner:?}, editing {editing}, caret {has_caret}, text {dialog_text}"
+                        );
+                        assert!(!wanted(false), "the setting off: {state}");
+                        if live_caret(owner, editing, true).is_none() {
+                            assert!(!wanted(true), "no live caret: {state}");
+                        }
+                        assert!(
+                            live_caret(owner, editing, false).is_none(),
+                            "no caret is live in the background: {state}"
+                        );
+                        on += usize::from(wanted(true));
+                    }
+                }
+            }
+        }
+        assert!(on > 0, "the walk reaches a state where it is on");
     }
 
     /// The live caret is where the next key lands: in the text field
@@ -12598,6 +13645,37 @@ mod tests {
             "on Wayland the compositor places it, and the copy is still a second window"
         );
         assert_eq!(super::beside_step((100, 200)), (140, 240));
+    }
+
+    #[test]
+    fn a_place_of_the_open_document_needs_no_file_on_disk() {
+        let place = |file: Option<&str>| super::history::Entry {
+            file: file.map(std::path::PathBuf::from),
+            offset: 0,
+            below: 0.0,
+            editing: false,
+            away: false,
+        };
+        let gone = "/no/such/folder/gone.md";
+        let kept = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let open = Some(std::path::Path::new(gone));
+        assert!(
+            !super::place_lost(&place(Some(gone)), open),
+            "the file was removed while its document is on screen: the text is in memory"
+        );
+        assert!(
+            super::place_lost(&place(Some(gone)), None),
+            "the page that says the file is gone is on screen, not its document"
+        );
+        assert!(
+            super::place_lost(&place(Some(gone)), Some(std::path::Path::new(kept))),
+            "a place of another file, removed"
+        );
+        assert!(!super::place_lost(&place(Some(kept)), open));
+        assert!(
+            !super::place_lost(&place(None), open),
+            "a page with no file"
+        );
     }
 
     #[test]

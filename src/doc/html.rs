@@ -7,12 +7,19 @@
 //! `slug` and `trim_cell` it shares so books and READMEs agree. Anything
 //! unmapped strips to its inner text.
 
-use html5ever::tendril::TendrilSink;
+use std::cell::Cell;
+
+use html5ever::buffer_queue::BufferQueue;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
+use html5ever::tree_builder::{TreeBuilder, TreeSink};
+use html5ever::TokenizerResult;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
 use crate::doc::markdown::{slug, trim_cell};
 use crate::doc::model::{
-    seal_blocks, Block, BlockKind, CodeBody, DetailsGroup, Marker, Span, SpanImage, SpanScript,
+    seal_blocks, space_separator, Block, BlockKind, CodeBody, DetailsGroup, Marker, Span,
+    SpanImage, SpanScript,
 };
 
 /// Structural containers with no mapping of their own: a paragraph ends
@@ -66,6 +73,8 @@ pub struct EmphasisFlags {
     pub sup: bool,
     pub mono: bool,
     pub centered: bool,
+    /// Text placed at the right: each line ends at the right edge.
+    pub right: bool,
     /// Justified text: not centered, and no word on where a single
     /// line goes, so a lone image under it is not placed.
     pub justified: bool,
@@ -79,6 +88,15 @@ pub struct Emphasis {
     pub clear: EmphasisFlags,
 }
 
+/// Where a block's lines go, by the word of a paragraph or a division.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Center,
+    Right,
+    /// Left, start or end: where the lines' direction puts them.
+    Natural,
+}
+
 macro_rules! each_trait {
     ($macro:ident) => {
         $macro!(italic);
@@ -89,6 +107,7 @@ macro_rules! each_trait {
         $macro!(sup);
         $macro!(mono);
         $macro!(centered);
+        $macro!(right);
         $macro!(justified);
     };
 }
@@ -107,8 +126,8 @@ impl Emphasis {
         each_trait!(merge);
     }
 
-    /// Whether any span trait is mentioned; centered is a block trait
-    /// and rides its own path.
+    /// Whether any span trait is mentioned; the place of the lines is a
+    /// block trait and goes its own path.
     fn mentions_inline(&self) -> bool {
         let (s, c) = (&self.set, &self.clear);
         s.italic
@@ -127,13 +146,14 @@ impl Emphasis {
             || c.mono
     }
 
-    /// The block trait: Some(true) centered, Some(false) explicitly not,
-    /// None unmentioned.
-    fn centered(&self) -> Option<bool> {
+    /// The block trait: where the lines go, None unmentioned.
+    fn place(&self) -> Option<Place> {
         if self.set.centered {
-            Some(true)
+            Some(Place::Center)
+        } else if self.set.right {
+            Some(Place::Right)
         } else if self.clear.centered {
-            Some(false)
+            Some(Place::Natural)
         } else {
             None
         }
@@ -233,11 +253,8 @@ impl EmphasisTable {
                 continue;
             };
             let property = property.trim().to_ascii_lowercase();
-            let value = value
-                .trim()
-                .trim_end_matches("!important")
-                .trim()
-                .to_ascii_lowercase();
+            let value = value.trim().to_ascii_lowercase();
+            let value = without_important(&value).to_string();
             match property.as_str() {
                 "font-style" => {
                     if value.contains("italic") || value.contains("oblique") {
@@ -305,27 +322,24 @@ impl EmphasisTable {
                     }
                     _ => {}
                 },
-                "text-align" => match value.as_str() {
-                    "center" => {
-                        out.set.centered = true;
-                        out.clear.centered = false;
-                        out.set.justified = false;
-                        out.clear.justified = true;
-                    }
-                    "left" | "right" | "start" | "end" => {
-                        out.set.centered = false;
-                        out.clear.centered = true;
-                        out.set.justified = false;
-                        out.clear.justified = true;
-                    }
-                    "justify" => {
-                        out.set.centered = false;
-                        out.clear.centered = true;
-                        out.set.justified = true;
-                        out.clear.justified = false;
-                    }
-                    _ => {}
-                },
+                // `left`, `start` and `end` leave the lines where their
+                // direction puts them: the walker does not know the
+                // direction, which `start` and `end` follow.
+                "text-align" => {
+                    let (centered, right, justified) = match value.as_str() {
+                        "center" => (true, false, false),
+                        "right" => (false, true, false),
+                        "left" | "start" | "end" => (false, false, false),
+                        "justify" => (false, false, true),
+                        _ => continue,
+                    };
+                    out.set.centered = centered;
+                    out.clear.centered = !centered;
+                    out.set.right = right;
+                    out.clear.right = !right;
+                    out.set.justified = justified;
+                    out.clear.justified = !justified;
+                }
                 "font-family" => {
                     let mut families = value
                         .split(',')
@@ -379,6 +393,81 @@ fn collect_text(node: &Handle, out: &mut String) {
     for child in node.children.borrow().iter() {
         collect_text(child, out);
     }
+}
+
+/// A declaration's value without its `!important`, which CSS allows
+/// with blanks between the two words. The value is in lower case.
+fn without_important(value: &str) -> &str {
+    let value = value.trim();
+    match value.strip_suffix("important") {
+        Some(rest) => match rest.trim_end().strip_suffix('!') {
+            Some(rest) => rest.trim_end(),
+            None => value,
+        },
+        None => value,
+    }
+}
+
+/// The tokens of a chapter on their way to the tree builder. A chapter
+/// is XHTML, where `<br></br>` is one break, and HTML reads the end tag
+/// `</br>` as a second `<br>`. The end tag that closes an open `<br>` is
+/// dropped here. Any other `</br>` is a break, as HTML reads it.
+struct ChapterTokens {
+    tree: TreeBuilder<Handle, RcDom>,
+    /// The `<br>` start tags not self-closed and not closed yet. Text
+    /// sets it back to zero: hand-written HTML writes `<br>` with no end
+    /// tag, and a later `</br>` there is a break.
+    open_breaks: Cell<usize>,
+}
+
+impl TokenSink for ChapterTokens {
+    type Handle = Handle;
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<Handle> {
+        match &token {
+            Token::TagToken(tag) if tag.name == html5ever::local_name!("br") => {
+                let open = self.open_breaks.get();
+                match tag.kind {
+                    TagKind::StartTag if !tag.self_closing => self.open_breaks.set(open + 1),
+                    TagKind::EndTag if open > 0 => {
+                        self.open_breaks.set(open - 1);
+                        return TokenSinkResult::Continue;
+                    }
+                    _ => {}
+                }
+            }
+            Token::CharacterTokens(text) if !text.bytes().all(|b| b.is_ascii_whitespace()) => {
+                self.open_breaks.set(0)
+            }
+            Token::NullCharacterToken => self.open_breaks.set(0),
+            _ => {}
+        }
+        self.tree.process_token(token, line_number)
+    }
+
+    fn end(&self) {
+        self.tree.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.tree
+            .adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
+/// `html5ever::parse_document` with `ChapterTokens` between the
+/// tokenizer and the tree builder; the loop is the driver's.
+fn parse_chapter(xhtml: &str) -> RcDom {
+    let tokens = ChapterTokens {
+        tree: TreeBuilder::new(RcDom::default(), Default::default()),
+        open_breaks: Cell::new(0),
+    };
+    let tokenizer = Tokenizer::new(tokens, Default::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice(xhtml));
+    while !matches!(tokenizer.feed(&input), TokenizerResult::Done) {}
+    tokenizer.end();
+    tokenizer.sink.tree.sink.finish()
 }
 
 /// `element`, `.class`, or `element.class`; anything else is None.
@@ -574,10 +663,9 @@ pub struct Walker {
     /// A whitespace run is pending; the next visible character spends it.
     space: bool,
     quote_depth: u8,
-    /// The word of each open paragraph or division on its alignment:
-    /// Some(true) centered, Some(false) placed left or right, None when
-    /// it says nothing.
-    center: Vec<Option<bool>>,
+    /// The word of each open paragraph or division on where its lines
+    /// go, None when it says nothing.
+    place: Vec<Option<Place>>,
     bold: u16,
     italic: u16,
     strike: u16,
@@ -631,7 +719,7 @@ impl Walker {
             spans: Vec::new(),
             space: false,
             quote_depth: 0,
-            center: Vec::new(),
+            place: Vec::new(),
             bold: 0,
             italic: 0,
             strike: 0,
@@ -706,9 +794,7 @@ impl Walker {
     /// Parses one chapter and walks it. html5ever never fails; malformed
     /// markup yields whatever text it holds.
     pub fn walk_chapter(&mut self, xhtml: &str) {
-        let dom = html5ever::parse_document(RcDom::default(), Default::default())
-            .from_utf8()
-            .one(xhtml.as_bytes());
+        let dom = parse_chapter(xhtml);
         self.walk(&dom.document);
         self.flush();
     }
@@ -920,22 +1006,23 @@ impl Walker {
                 // stylesheet says nothing: the attribute is a presentational
                 // hint, which any stylesheet rule overrides. Justify places
                 // nothing: a justified single line stays where it starts.
-                let word = match emphasis.centered() {
-                    Some(true) => Some(true),
-                    Some(false) => (!emphasis.justified()).then_some(false),
-                    None => match attr("align").map(|a| a.to_ascii_lowercase()) {
-                        Some(a) if a == "center" => Some(true),
-                        Some(a) if a == "left" || a == "right" => Some(false),
+                let word = match emphasis.place() {
+                    Some(Place::Natural) => (!emphasis.justified()).then_some(Place::Natural),
+                    Some(place) => Some(place),
+                    None => match attr("align").map(|a| a.to_ascii_lowercase()).as_deref() {
+                        Some("center") => Some(Place::Center),
+                        Some("right") => Some(Place::Right),
+                        Some("left") => Some(Place::Natural),
                         _ => None,
                     },
                 };
                 // The content pending before this block belongs to the
                 // enclosing blocks and takes their words, not this one's.
                 self.flush();
-                self.center.push(word);
+                self.place.push(word);
                 self.children(node);
                 self.flush();
-                self.center.pop();
+                self.place.pop();
             }
             "blockquote" if !in_table => {
                 self.flush();
@@ -1146,14 +1233,17 @@ impl Walker {
     }
 
     /// Appends text in the current style, merging into the last span
-    /// when the styles match.
+    /// when the styles match. A `<br>` stays a span of its own: the
+    /// layout breaks a line only at a span that is `"\n"` alone.
     fn push_str(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         let style = self.style();
         match self.spans.last_mut() {
-            Some(last) if Self::same_style(last, &style) => last.raw_text_mut().push_str(text),
+            Some(last) if last.raw_text() != "\n" && Self::same_style(last, &style) => {
+                last.raw_text_mut().push_str(text)
+            }
             _ => {
                 let mut span = style;
                 span.set_text(text);
@@ -1194,7 +1284,7 @@ impl Walker {
         }
         let mut pending = String::new();
         for ch in text.chars() {
-            if ch.is_whitespace() {
+            if Self::folds(ch) {
                 self.space = !self.spans.is_empty() || !pending.is_empty();
             } else {
                 if std::mem::take(&mut self.space) && !self.ends_with_newline(&pending) {
@@ -1206,6 +1296,16 @@ impl Walker {
         let keep_space = self.space;
         self.push_str(&pending);
         self.space = keep_space;
+    }
+
+    /// Whether `ch` joins the run of blanks between two words. HTML
+    /// folds its own blanks, the ASCII ones. A no-break space, a thin
+    /// space and the other space separators are text, as on a markdown
+    /// page. A vertical tab, a next line and the separators of lines and
+    /// paragraphs fold too: the layout breaks a line only at a span that
+    /// is a line break alone.
+    fn folds(ch: char) -> bool {
+        ch.is_whitespace() && !space_separator(ch)
     }
 
     fn ends_with_newline(&self, pending: &str) -> bool {
@@ -1322,9 +1422,9 @@ impl Walker {
             return;
         };
         if let Some(caption) = t.caption.take() {
-            self.center.push(Some(true));
+            self.place.push(Some(Place::Center));
             self.emit(BlockKind::Paragraph { spans: caption });
-            self.center.pop();
+            self.place.pop();
         }
         if t.header.is_empty() && t.rows.is_empty() {
             return;
@@ -1451,14 +1551,17 @@ impl Walker {
         // The word of the innermost block that carries one places the
         // block, as the model says; with no word said, a lone image is
         // centered.
-        let word = self.center.iter().rev().find_map(|word| *word);
-        let centered = word.unwrap_or_else(|| self.lone_image(&kind));
+        let word = self.place.iter().rev().find_map(|word| *word);
+        let centered = match word {
+            Some(place) => place == Place::Center,
+            None => self.lone_image(&kind),
+        };
         self.blocks.push(Block {
             quote_depth: self.quote_depth,
             alert: None,
             range,
             centered,
-            right: false,
+            right: word == Some(Place::Right),
             left: false,
             details,
             kind,
@@ -1712,6 +1815,548 @@ mod tests {
             blocks[0].centered,
             "a centered paragraph inside a left division"
         );
+    }
+
+    /// A dateline, a signature: `text-align: right` and `align="right"`
+    /// place the block at the right, as markdown's `align="right"` does.
+    #[test]
+    fn text_align_right_places_the_block_at_the_right() {
+        let (blocks, _, _) = walk_styled(
+            ".r { text-align: right }",
+            "<html><body><p class=\"r\">London, May 1889.</p></body></html>",
+        );
+        let b = &blocks[0];
+        assert!(
+            b.right && !b.centered && !b.left,
+            "the stylesheet says right"
+        );
+        let (blocks, _, _) = walk("<html><body><p align=\"RIGHT\">Yours, S. H.</p></body></html>");
+        let b = &blocks[0];
+        assert!(
+            b.right && !b.centered && !b.left,
+            "the attribute says right"
+        );
+        let (blocks, _, _) = walk_styled(
+            "div { text-align: right }",
+            "<html><body><div><p>One.</p><p>Two.</p></div></body></html>",
+        );
+        assert!(
+            blocks.iter().all(|b| b.right && !b.centered),
+            "the paragraphs take the division's word"
+        );
+        let (blocks, _, _) = walk_styled(
+            ".r { text-align: right }",
+            "<html><body><p class=\"r\"><img src=\"a.png\"/></p></body></html>",
+        );
+        let b = &blocks[0];
+        assert!(b.right && !b.centered, "a lone image the book puts right");
+    }
+
+    /// The innermost word places the block: right inside a centered
+    /// division, centered inside a right one, and left inside a right
+    /// one; justify says nothing, so the division's word holds.
+    #[test]
+    fn the_innermost_word_places_a_block_between_center_and_right() {
+        let css = ".c { text-align: center } .r { text-align: right } \
+                   .l { text-align: left } .j { text-align: justify }";
+        let (blocks, _, _) = walk_styled(
+            css,
+            "<html><body><div class=\"c\"><p class=\"r\">A</p><p>B</p></div></body></html>",
+        );
+        assert!(blocks[0].right && !blocks[0].centered, "A says right");
+        assert!(blocks[1].centered && !blocks[1].right, "B takes center");
+        let (blocks, _, _) = walk_styled(
+            css,
+            "<html><body><div class=\"r\"><p class=\"c\">A</p><p>B</p><p class=\"l\">C</p><p class=\"j\">D</p></div></body></html>",
+        );
+        assert!(blocks[0].centered && !blocks[0].right, "A says center");
+        assert!(blocks[1].right && !blocks[1].centered, "B takes right");
+        assert!(!blocks[2].right && !blocks[2].centered, "C says left");
+        assert!(blocks[3].right && !blocks[3].centered, "D takes right");
+    }
+
+    /// `left`, `start`, `end` and `justify` place nothing at the right:
+    /// the lines start where their direction puts them, as before.
+    #[test]
+    fn left_start_end_and_justify_place_no_block_at_the_right() {
+        for value in ["left", "start", "end", "justify"] {
+            let (blocks, _, _) = walk_styled(
+                &format!("p {{ text-align: {value} }}"),
+                "<html><body><p>Words.</p></body></html>",
+            );
+            let b = &blocks[0];
+            assert!(!b.right && !b.centered && !b.left, "{value}");
+        }
+        let (blocks, _, _) = walk("<html><body><p align=\"left\">Words.</p></body></html>");
+        let b = &blocks[0];
+        assert!(
+            !b.right && !b.centered && !b.left,
+            "the attribute says left"
+        );
+    }
+
+    /// `<br>` is a span of its own, `"\n"` alone, whatever follows it, so
+    /// the layout breaks the line there. Text in the same style after it
+    /// was merged into it, and the lines ran together.
+    #[test]
+    fn a_line_break_stays_a_span_of_its_own() {
+        let cases = [
+            (
+                "<p>Roses are red,<br/>Violets are blue.</p>",
+                "Violets are blue.",
+            ),
+            (
+                "<p>Roses are red,<br/>\nViolets are blue.</p>",
+                "Violets are blue.",
+            ),
+            ("<p>One<br/><i>Two</i></p>", "Two"),
+            ("<p>She said<br/><q>yes</q></p>", "\u{201C}yes\u{201D}"),
+            ("<p>A<br/>B<br/>C</p>", "B\nC"),
+        ];
+        for (xhtml, after) in cases {
+            let (blocks, source, _) = walk(&format!("<html><body>{xhtml}</body></html>"));
+            let texts: Vec<&str> = spans_of(&blocks[0])
+                .iter()
+                .map(|s| s.text(&source))
+                .collect();
+            let at = texts
+                .iter()
+                .position(|t| *t == "\n")
+                .unwrap_or_else(|| panic!("{xhtml}: no break alone in {texts:?}"));
+            assert_eq!(texts[at + 1..].concat(), after, "{xhtml}: {texts:?}");
+            assert!(
+                texts.iter().all(|t| *t == "\n" || !t.contains('\n')),
+                "{xhtml}: a break inside a span of text: {texts:?}"
+            );
+        }
+        let (blocks, source, _) = walk("<html><body><p>A<br/><br/>B</p></body></html>");
+        let texts: Vec<&str> = spans_of(&blocks[0])
+            .iter()
+            .map(|s| s.text(&source))
+            .collect();
+        assert_eq!(
+            texts,
+            ["A", "\n", "\n", "B"],
+            "two breaks leave a blank line"
+        );
+    }
+
+    /// A chapter is XHTML, where `<br></br>` is one break: the end tag is
+    /// no second break, in text and in a `<pre>`.
+    #[test]
+    fn an_end_tag_of_br_is_no_second_break() {
+        for (xhtml, expected) in [
+            (
+                "<p>verse one,<br></br>verse two</p>",
+                vec!["verse one,", "\n", "verse two"],
+            ),
+            ("<p>a<BR></BR>b</p>", vec!["a", "\n", "b"]),
+            ("<p>a<br></br ><br></br>b</p>", vec!["a", "\n", "\n", "b"]),
+            (
+                "<p>a<code>x<br></br>y</code></p>",
+                vec!["a", "x", "\n", "y"],
+            ),
+        ] {
+            let (blocks, source, _) = walk(&format!("<html><body>{xhtml}</body></html>"));
+            let texts: Vec<&str> = spans_of(&blocks[0])
+                .iter()
+                .map(|s| s.text(&source))
+                .collect();
+            assert_eq!(texts, expected, "{xhtml}");
+        }
+        let (blocks, source, _) = walk("<html><body><pre>a<br></br>b</pre></body></html>");
+        let BlockKind::CodeBlock { lines, .. } = &blocks[0].kind else {
+            panic!("expected a code block, got {:?}", blocks[0].kind);
+        };
+        assert_eq!(lines.len(), 2, "one break in the pre");
+        assert_eq!(lines.line(&source, 1), "b");
+    }
+
+    /// The text of a chapter's first paragraph, the blanks around each
+    /// break taken off: a break is a `\n`.
+    fn lines_of(body: &str) -> String {
+        let (blocks, source, _) = walk(&format!("<html><body>{body}</body></html>"));
+        let text: String = spans_of(&blocks[0])
+            .iter()
+            .map(|s| s.text(&source))
+            .collect();
+        text.split('\n')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A lone `</br>` is a break, as HTML reads it. Other end tags, a
+    /// comment, an escaped tag and a tag cut by the chapter's end are
+    /// read as html5ever reads them.
+    #[test]
+    fn a_lone_end_tag_of_br_is_a_break() {
+        for (body, expected) in [
+            ("<p>one</br>two</p>", "one\ntwo"),
+            ("<p>one</BR >two</p>", "one\ntwo"),
+            ("<p>one</br\n>two</p>", "one\ntwo"),
+            ("<p>one</br>two</br>three</p>", "one\ntwo\nthree"),
+            ("<p>one</b>two</p>", "onetwo"),
+            ("<p>one</brx>two</p>", "onetwo"),
+            ("<p>one</ br>two</p>", "onetwo"),
+            ("<p>one&lt;/br&gt;two</p>", "one</br>two"),
+        ] {
+            assert_eq!(lines_of(body), expected, "{body}");
+        }
+        let (blocks, source, _) = walk("<p>one</br");
+        assert_eq!(spans_of(&blocks[0])[0].text(&source), "one");
+        let (blocks, source, _) =
+            walk("<html><body><pre>pre three</br>pre four</pre></body></html>");
+        let BlockKind::CodeBlock { lines, .. } = &blocks[0].kind else {
+            panic!("expected a code block, got {:?}", blocks[0].kind);
+        };
+        assert_eq!(lines.len(), 2, "a break in the pre");
+        assert_eq!(lines.line(&source, 1), "pre four");
+    }
+
+    /// `</br>` and `<br>` inside an alt text or the text of a `<textarea>`
+    /// are text, not tags.
+    #[test]
+    fn an_end_tag_of_br_in_an_alt_text_or_raw_text_is_text() {
+        for (body, expected) in [
+            ("<p><img alt=\"first</br>second\"/></p>", "first</br>second"),
+            ("<p><textarea>ta</br>tb</textarea></p>", "ta</br>tb"),
+            ("<p><img alt=\"<br>\"/>one</br>two</p>", "<br>one\ntwo"),
+        ] {
+            assert_eq!(lines_of(body), expected, "{body}");
+        }
+    }
+
+    /// html5ever reads `</br class="x">` and `</br/>` as end tags `br`:
+    /// after a `<br>` they close it.
+    #[test]
+    fn an_end_tag_of_br_with_attributes_or_a_slash_closes_its_br() {
+        for body in [
+            "<p>one<br></br class=\"x\">two</p>",
+            "<p>one<br></br/>two</p>",
+            "<p>one<br></br title=\">\">two</p>",
+        ] {
+            assert_eq!(lines_of(body), "one\ntwo", "{body}");
+        }
+    }
+
+    /// Blanks, a comment and a tag between a `<br>` and its end tag leave
+    /// it open; text closes it, as HTML reads a `<br>`. A self-closed
+    /// `<br/>` opens nothing.
+    #[test]
+    fn what_stands_between_a_br_and_its_end_tag() {
+        for (body, expected) in [
+            ("<p>one<br> </br>two</p>", "one\ntwo"),
+            ("<p>one<br>\n</br>two</p>", "one\ntwo"),
+            ("<p>one<br>\r\n</br>two</p>", "one\ntwo"),
+            ("<p>one<br>\r</br>two</p>", "one\ntwo"),
+            ("<p>one<br><!-- c --></br>two</p>", "one\ntwo"),
+            ("<p>one<br><a id=\"fp12\"></a></br>two</p>", "one\ntwo"),
+            ("<p>é<br></br>漢</p>", "é\n漢"),
+            ("<p>one<br><br></br></br>two</p>", "one\n\ntwo"),
+            ("<p>a<br>b</br>c</p>", "a\nb\nc"),
+            ("<p>a<br>&nbsp;</br>b</p>", "a\n\nb"),
+            ("<p>one<br/></br>two</p>", "one\n\ntwo"),
+            ("<p>one<br />\n</br>two</p>", "one\n\ntwo"),
+        ] {
+            assert_eq!(lines_of(body), expected, "{body}");
+        }
+    }
+
+    /// The breaks of a paragraph against a plain model of the rule, on
+    /// random runs of the tags of `br`, blanks, comments, anchors and
+    /// words between two words. HTML reads each tag of `br` as a break.
+    /// The end tag that closes an open `<br>` is no break, and a word
+    /// closes the open ones. The words come out whole.
+    #[test]
+    #[ignore]
+    fn fuzz_chapter_breaks() {
+        use proptest::prelude::*;
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Open,
+            SelfClosed,
+            End,
+            Blank,
+            Tag,
+            Word(&'static str),
+        }
+        const PIECES: &[(&str, Kind)] = &[
+            ("<br>", Kind::Open),
+            ("<BR clear=\"all\">", Kind::Open),
+            ("<br/>", Kind::SelfClosed),
+            ("<br />", Kind::SelfClosed),
+            ("</br>", Kind::End),
+            ("</BR >", Kind::End),
+            ("</br class=\"x\">", Kind::End),
+            ("</br/>", Kind::End),
+            (" ", Kind::Blank),
+            ("\r\n", Kind::Blank),
+            ("<!-- c -->", Kind::Tag),
+            ("<a id=\"fp1\"></a>", Kind::Tag),
+            ("w", Kind::Word("w")),
+            ("é", Kind::Word("é")),
+            ("&nbsp;", Kind::Word("")),
+        ];
+        let config = ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        proptest!(config, |(picks in prop::collection::vec(0..PIECES.len(), 0..40))| {
+            let mut body = String::from("<html><body><p>x");
+            let mut words = String::from("x");
+            let (mut open, mut breaks) = (0usize, 0usize);
+            for &i in &picks {
+                let (markup, kind) = PIECES[i];
+                body.push_str(markup);
+                match kind {
+                    Kind::Open => {
+                        open += 1;
+                        breaks += 1;
+                    }
+                    Kind::SelfClosed => breaks += 1,
+                    Kind::End if open > 0 => open -= 1,
+                    Kind::End => breaks += 1,
+                    Kind::Word(shown) => {
+                        open = 0;
+                        words.push_str(shown);
+                    }
+                    Kind::Blank | Kind::Tag => {}
+                }
+            }
+            body.push_str("y</p></body></html>");
+            words.push('y');
+            let (blocks, source, _) = walk(&body);
+            let text: String = spans_of(&blocks[0])
+                .iter()
+                .map(|s| s.text(&source))
+                .collect();
+            prop_assert_eq!(text.matches('\n').count(), breaks, "{:?}", body);
+            let shown: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            prop_assert_eq!(shown, words, "{:?}", body);
+        });
+    }
+
+    /// The spaces a book writes on purpose: Unicode's space separators
+    /// other than the plain space.
+    const SPACES: [char; 16] = [
+        '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{202f}',
+        '\u{205f}', '\u{3000}',
+    ];
+
+    fn paragraphs(body: &str) -> Vec<String> {
+        let (blocks, source, _) = walk(&format!("<html><body>{body}</body></html>"));
+        blocks
+            .iter()
+            .map(|b| text_of(spans_of(b), &source))
+            .collect()
+    }
+
+    /// HTML folds its own blanks, the ASCII ones. A no-break space, a
+    /// thin space or an ideographic space is text: it stays between two
+    /// words, at the start of a paragraph and beside a folded blank.
+    #[test]
+    fn a_book_keeps_its_no_break_spaces() {
+        assert_eq!(
+            paragraphs("<p>Mr.&#160;Holmes</p>"),
+            ["Mr.\u{a0}Holmes"],
+            "the entity"
+        );
+        assert_eq!(
+            paragraphs("<p>Quoi&nbsp;? dit\u{202f}: « oui\u{a0}»</p>"),
+            ["Quoi\u{a0}? dit\u{202f}: « oui\u{a0}»"]
+        );
+        for space in SPACES {
+            assert_eq!(
+                paragraphs(&format!("<p>a{space}b</p>")),
+                [format!("a{space}b")],
+                "U+{:04X} between two words",
+                space as u32
+            );
+            assert_eq!(
+                paragraphs(&format!("<p>\n  {space}{space}a \n {space} b{space}\n</p>")),
+                [format!("{space}{space}a {space} b{space}")],
+                "U+{:04X} at the edges and beside blanks",
+                space as u32
+            );
+        }
+        assert_eq!(
+            paragraphs("<p>a&nbsp;<i>b</i>&nbsp;c</p>"),
+            ["a\u{a0}b\u{a0}c"],
+            "across a change of style"
+        );
+    }
+
+    /// A paragraph, a list item or a cell that holds a no-break space
+    /// alone is there: the blank line a book writes as `<p>&nbsp;</p>`.
+    /// A block of ASCII blanks alone is still nothing.
+    #[test]
+    fn a_paragraph_of_a_no_break_space_is_a_blank_line() {
+        assert_eq!(
+            paragraphs("<p>a</p><p>&#160;</p><p>b</p>"),
+            ["a", "\u{a0}", "b"]
+        );
+        assert_eq!(
+            paragraphs("<p>a</p><p> \n\t</p><div>\r\n</div><p>b</p>"),
+            ["a", "b"]
+        );
+        let (blocks, source, _) =
+            walk("<html><body><ul><li>&nbsp;</li><li> </li><li>x</li></ul></body></html>");
+        let items: Vec<String> = blocks
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::ListItem { spans, .. } => text_of(spans, &source),
+                other => panic!("expected an item, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(items, ["\u{a0}", "x"]);
+        let (blocks, source, _) = walk(
+            "<html><body><table><tr><td>&nbsp;</td><td> a&nbsp;&nbsp;b </td></tr></table>\
+             </body></html>",
+        );
+        let BlockKind::Table { rows, header, .. } = &blocks[0].kind else {
+            panic!("expected a table, got {:?}", blocks[0].kind);
+        };
+        let row = rows.first().or(Some(header)).expect("a row");
+        let cells: Vec<String> = row.iter().map(|c| text_of(c, &source)).collect();
+        assert_eq!(cells, ["\u{a0}", "a\u{a0}\u{a0}b"], "as on a markdown page");
+    }
+
+    /// A vertical tab, a next line and the two separators of lines fold
+    /// as the ASCII blanks do: the layout breaks a line only at a span
+    /// that is a line break alone.
+    #[test]
+    fn the_separators_of_lines_fold_as_blanks() {
+        for blank in [
+            '\u{b}', '\u{85}', '\u{2028}', '\u{2029}', '\t', '\n', '\u{c}', '\r',
+        ] {
+            assert_eq!(
+                paragraphs(&format!("<p>{blank}a{blank}{blank}b{blank}</p>")),
+                ["a b"],
+                "U+{:04X}",
+                blank as u32
+            );
+        }
+        let folded = (0..=0x3000u32)
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_whitespace() && !SPACES.contains(c))
+            .count();
+        assert_eq!(folded, 9, "each blank is of one kind or of the other");
+    }
+
+    /// A lone image stays a lone image beside a no-break space, and is
+    /// centered when the book says nothing of its place.
+    #[test]
+    fn an_image_beside_a_no_break_space_is_still_a_lone_image() {
+        let (blocks, _, _) =
+            walk("<html><body><p><img src=\"a.png\"/>&nbsp;</p><p>&nbsp;</p></body></html>");
+        assert!(blocks[0].centered, "the image and a no-break space");
+        assert!(!blocks[1].centered, "a blank line is not an image");
+    }
+
+    /// A value that ends in "important" with no `!` is read whole.
+    #[test]
+    fn important_with_no_bang_is_part_of_the_value() {
+        assert_eq!(without_important("right important"), "right important");
+        assert_eq!(without_important("unimportant"), "unimportant");
+        assert_eq!(without_important("right ! important"), "right");
+        let e = EmphasisTable::declarations("text-align: right important");
+        assert_eq!(e.place(), None);
+        let e = EmphasisTable::declarations("font-family: monospace important");
+        assert!(!e.set.mono && e.clear.mono);
+    }
+
+    /// The gaps the read of `030b3de` named: a break before alt text, in
+    /// a heading and in a table cell.
+    #[test]
+    fn a_line_break_before_alt_text_in_a_heading_and_in_a_cell() {
+        let (blocks, source, _) =
+            walk("<html><body><p>See<br/><img alt=\"Fig. 1\"/></p></body></html>");
+        let texts: Vec<&str> = spans_of(&blocks[0])
+            .iter()
+            .map(|s| s.text(&source))
+            .collect();
+        assert_eq!(texts, ["See", "\n", "Fig. 1"]);
+        let (blocks, source, _) = walk("<html><body><h2>One<br/>Two</h2></body></html>");
+        let BlockKind::Heading { spans, .. } = &blocks[0].kind else {
+            panic!("expected a heading, got {:?}", blocks[0].kind);
+        };
+        let texts: Vec<&str> = spans.iter().map(|s| s.text(&source)).collect();
+        assert_eq!(texts, ["One", "\n", "Two"]);
+        let (blocks, source, _) =
+            walk("<html><body><table><tr><td>One<br/>Two</td></tr></table></body></html>");
+        let BlockKind::Table { header, rows, .. } = &blocks[0].kind else {
+            panic!("expected a table, got {:?}", blocks[0].kind);
+        };
+        let cell = rows
+            .first()
+            .and_then(|r| r.first())
+            .or(header.first())
+            .expect("a cell");
+        let texts: Vec<&str> = cell.iter().map(|s| s.text(&source)).collect();
+        assert_eq!(texts, ["One", "\n", "Two"]);
+    }
+
+    /// `! important` with blanks after the `!`, which CSS allows, and a
+    /// clear with `!IMPORTANT`: a rule that turns off the italic of `<i>`.
+    #[test]
+    fn important_with_blanks_and_a_clear_are_read() {
+        let e = EmphasisTable::declarations("text-align: right ! important");
+        assert_eq!(e.place(), Some(Place::Right));
+        let e = EmphasisTable::declarations("text-align: center !\timportant");
+        assert_eq!(e.place(), Some(Place::Center));
+        let e = EmphasisTable::declarations("font-style: normal !IMPORTANT");
+        assert!(e.clear.italic && !e.set.italic);
+        let (blocks, source, _) = walk_styled(
+            ".n { font-style: normal !IMPORTANT }",
+            "<html><body><p><i class=\"n\">upright</i></p></body></html>",
+        );
+        let span = spans_of(&blocks[0])
+            .iter()
+            .find(|s| s.text(&source) == "upright")
+            .expect("the span");
+        assert!(!span.italic, "the rule turns the italic off");
+    }
+
+    /// `!important` is read in any case, as CSS reads its keywords.
+    #[test]
+    fn important_in_any_case_leaves_the_value_read() {
+        for (declaration, place) in [
+            ("text-align: right !IMPORTANT", Place::Right),
+            ("text-align: center !Important", Place::Center),
+            ("text-align: right!important", Place::Right),
+        ] {
+            let e = EmphasisTable::declarations(declaration);
+            assert_eq!(e.place(), Some(place), "{declaration}");
+        }
+        assert!(
+            EmphasisTable::declarations("font-weight: bold !IMPORTANT")
+                .set
+                .bold
+        );
+    }
+
+    /// A `style` attribute places the block, and wins over the class.
+    #[test]
+    fn a_style_attribute_places_the_block_at_the_right() {
+        let (blocks, _, _) =
+            walk("<html><body><p style=\"text-align: right\">Yours.</p></body></html>");
+        assert!(blocks[0].right && !blocks[0].centered);
+        let (blocks, _, _) = walk_styled(
+            ".c { text-align: center }",
+            "<html><body><p class=\"c\" style=\"text-align:right\">Yours.</p></body></html>",
+        );
+        assert!(blocks[0].right && !blocks[0].centered, "the style wins");
+    }
+
+    /// A value the walker does not read, `inherit` among them, leaves
+    /// the place unsaid and the rest of the rule read.
+    #[test]
+    fn an_unknown_text_align_value_leaves_the_rest_of_the_rule_read() {
+        let e = EmphasisTable::declarations("text-align: inherit; font-style: italic");
+        assert!(e.set.italic);
+        assert_eq!(e.place(), None);
     }
 
     #[test]

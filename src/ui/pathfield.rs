@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 
+use crate::input::method::Shown;
 use crate::paint::painter::Painter;
 use crate::style::fonts::CODE_FAMILY;
 use crate::style::theme::{Rgba, Theme};
@@ -49,6 +50,15 @@ pub struct PathState {
     pub view: FieldView,
     pub folder: PathBuf,
     armed: Option<PathBuf>,
+    /// Set each time a flow with no dialog asks through this field. The
+    /// unsaved-changes question clears it before its save and reads it
+    /// after, to know that this save is the one that asked.
+    pub asked: bool,
+    /// The step the unsaved-changes question held when its Save asked
+    /// through this field, with the history step that waited on it. It
+    /// runs after a save from the field; a field closed or replaced
+    /// otherwise drops both.
+    pub then: Option<(super::confirm::Pending, Option<bool>)>,
 }
 
 impl PathState {
@@ -72,6 +82,8 @@ impl PathState {
             view: FieldView::default(),
             folder,
             armed: None,
+            asked: true,
+            then: None,
         }
     }
 
@@ -140,13 +152,15 @@ pub fn bar_hit(width: f32, px: f32, py: f32) -> bool {
 
 /// The floating pill over the document's top-right corner, where the
 /// search bar stands: the ask's word on the left, the field after it.
-/// `caret_lit` is the blink's lit half while the field has the keys.
+/// `caret_lit` is the blink's lit half while the field has the keys,
+/// and `composing` the composing text of an input method then.
 pub fn draw_bar(
     painter: &mut Painter,
     theme: &Theme,
     state: &mut PathState,
     width: f32,
     caret_lit: bool,
+    composing: Option<Shown>,
 ) {
     let ui = &theme.ui;
     let (x, y, w, h) = bar_rect(width);
@@ -192,6 +206,7 @@ pub fn draw_bar(
         true,
         caret_lit,
         state.view.window.start,
+        composing,
     );
 }
 

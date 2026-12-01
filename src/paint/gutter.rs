@@ -13,7 +13,7 @@ use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping};
 use tiny_skia::Pixmap;
 
 use crate::doc::model::{BlockKind, Document};
-use crate::layout::{code_lines_in, metrics, LayoutDoc, LineSeat};
+use crate::layout::{code_lines_in, metrics, relative_y, DocY, LayoutDoc, LineSeat};
 use crate::paint::band::blend_buffer;
 use crate::paint::painter::round_rect;
 use crate::style::fonts::FontStore;
@@ -95,9 +95,9 @@ pub(crate) fn paint(
     layout: &LayoutDoc,
     doc: &Document,
     color: Rgba,
-    y_top: f32,
+    y_top: DocY,
 ) {
-    let bottom = y_top + pixmap.height() as f32;
+    let bottom = y_top + pixmap.height() as DocY;
     let mut baseline = None;
     for (block, lines) in code_lines_in(layout, doc, y_top..bottom) {
         for line in lines {
@@ -123,7 +123,7 @@ pub struct Strip {
     pub width: u32,
     pub height: u32,
     /// The strip's top in document space, a whole pixel.
-    pub y: f32,
+    pub y: DocY,
 }
 
 /// The strip of line `line` of code block `block`, None before the pass
@@ -148,22 +148,25 @@ pub fn strip(
     let width = (seat.x - 0.5 * GAP * SCALE * layout.code_size)
         .floor()
         .max(1.0) as u32;
-    let height = ((seat.y + seat.height).floor() - y).max(1.0) as u32;
+    let height = ((seat.y + DocY::from(seat.height)).floor() - y).max(1.0) as u32;
     let mut pixmap = Pixmap::new(width, height)?;
     pixmap.fill(tiny_skia::Color::from_rgba8(paper.r, paper.g, paper.b, 255));
     let size = SCALE * layout.code_size;
     let mut digits = shaped(fonts, &(line + 1).to_string(), &layout.code_family, size);
     let (digits_w, own_baseline) = line_metrics(&digits);
     let right = seat.x - GAP * size;
-    let origin_y = seat.y + text_baseline(fonts, layout, seat.height) - own_baseline - y;
+    let origin_y = relative_y(
+        seat.y + DocY::from(text_baseline(fonts, layout, seat.height)) - DocY::from(own_baseline),
+        y,
+    );
     let (pad, box_h) = (BOX_PAD * size, (BOX_HEIGHT * size).min(height as f32));
     // The box is centered on the digits' ink, not on the row: digits
     // stand on the baseline with nothing under it, so the row's middle
     // lies below theirs, by more as the size grows.
-    let middle = ink_rows(fonts, &mut digits)
-        .map_or((seat.y - y) + seat.height / 2.0, |(first, last)| {
-            origin_y.trunc() + (first + last + 1) as f32 / 2.0
-        });
+    let middle = ink_rows(fonts, &mut digits).map_or(
+        relative_y(seat.y, y) + seat.height / 2.0,
+        |(first, last)| origin_y.trunc() + (first + last + 1) as f32 / 2.0,
+    );
     let top = (middle - box_h / 2.0).clamp(0.0, height as f32 - box_h);
     let left = right - digits_w - pad;
     if let Some(path) = round_rect(left, top, right + pad - left, box_h, BOX_RADIUS * size) {
@@ -241,7 +244,7 @@ fn number(
     line: usize,
     color: Rgba,
     text_baseline: f32,
-    y_top: f32,
+    y_top: DocY,
 ) {
     let size = SCALE * layout.code_size;
     let mut buffer = shaped(fonts, &(line + 1).to_string(), &layout.code_family, size);
@@ -253,7 +256,10 @@ fn number(
         &mut buffer,
         Color::rgba(color.r, color.g, color.b, color.a),
         right - width,
-        seat.y + text_baseline - own_baseline - y_top,
+        relative_y(
+            seat.y + DocY::from(text_baseline) - DocY::from(own_baseline),
+            y_top,
+        ),
     );
 }
 
@@ -335,7 +341,7 @@ mod tests {
 
     /// Whether any pixel of the margin left of `x`, on the rows from
     /// `top` to `bottom`, differs from the page's color.
-    fn inked(pixels: &[u32], paper: u32, x: f32, top: f32, bottom: f32) -> bool {
+    fn inked(pixels: &[u32], paper: u32, x: f32, top: DocY, bottom: DocY) -> bool {
         (top as usize..bottom as usize).any(|row| {
             let start = row * WIDTH as usize;
             pixels[start..start + x as usize]
@@ -354,7 +360,7 @@ mod tests {
         let numbered = painted(&doc, &lay, &mut fonts, true);
         for line in 0..3 {
             let seat = lay.code_line_seat(0, line).expect("placed");
-            let (top, bottom) = (seat.y, seat.y + seat.height);
+            let (top, bottom) = (seat.y, seat.y + DocY::from(seat.height));
             assert!(
                 !inked(&plain, paper, seat.x, top, bottom),
                 "line {line}: an empty margin without the setting"
@@ -392,7 +398,7 @@ mod tests {
         let first = lay.code_line_seat(0, 0).unwrap();
         let second = lay.code_line_seat(0, 1).unwrap();
         assert!(
-            second.y - first.y > 2.5 * first.height,
+            second.y - first.y > DocY::from(2.5 * first.height),
             "the long line wraps over several rows"
         );
         assert!(inked(
@@ -400,10 +406,16 @@ mod tests {
             paper,
             first.x,
             first.y,
-            first.y + first.height
+            first.y + DocY::from(first.height)
         ));
         assert!(
-            !inked(&numbered, paper, first.x, first.y + first.height, second.y),
+            !inked(
+                &numbered,
+                paper,
+                first.x,
+                first.y + DocY::from(first.height),
+                second.y
+            ),
             "the rows a line wraps onto carry no number"
         );
     }
@@ -507,7 +519,7 @@ mod tests {
         let last = lay.code_line_seat(0, 1).unwrap();
         let strip = strip(&mut fonts, &lay, &doc, 0, 2, page, theme.surface.foreground)
             .expect("the row below the last line");
-        assert_eq!(strip.y, (last.y + last.height).floor());
+        assert_eq!(strip.y, (last.y + DocY::from(last.height)).floor());
         assert!(
             strip.pixels.iter().any(|&p| p != packed(page)),
             "the strip carries the number 3"

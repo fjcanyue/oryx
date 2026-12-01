@@ -5,11 +5,14 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::doc::model::Document;
+use crate::doc::model::{space_separator, BlockKind, CodeBody, Document};
 use crate::edit::caret::word_char;
+use crate::input::method::Shown;
+use crate::layout::DocY;
 use crate::paint::painter::Painter;
 use crate::style::fonts::CODE_FAMILY;
 use crate::style::theme::{Rgba, Theme};
+use crate::ui::compose;
 use crate::ui::selection::{block_pieces, ModelPos, Piece, Selection};
 use crate::ui::textfield::TextField;
 
@@ -67,12 +70,16 @@ pub struct SearchState {
     pub matches: Vec<Selection>,
     /// Highlight rects for the matches inside the band window alone;
     /// the counter and navigation use the full match list.
-    pub rects: Vec<(usize, (f32, f32, f32, f32))>,
+    pub rects: Vec<(usize, (f32, DocY, f32, f32))>,
     /// The scroll position `rects` was computed around, so drifting a
     /// viewport past it triggers a refresh.
-    pub rects_scroll: f32,
+    pub rects_scroll: DocY,
     pub current: usize,
     pub stale: bool,
+    /// The reader changed the query since the matches were last
+    /// computed: the run that follows is a request of theirs, as a step
+    /// of the search is.
+    pub asked: bool,
     /// The current match landed on its recorded block top because its
     /// region was cold; the exact anchor still owes a centering.
     pub settle: bool,
@@ -90,6 +97,11 @@ pub struct FieldView {
     /// The bytes drawn, which the next frame keeps while the caret
     /// stays inside them.
     pub window: Range<usize>,
+    /// The caret's bar as this paint places it, lit or not, in the
+    /// window's logical pixels: the x of the middle of its stroke, its
+    /// top, its width and its height. The system's input method opens
+    /// its candidates beside it.
+    pub caret: [f32; 4],
 }
 
 /// The second row of the bar: the replacement text and whether its
@@ -131,13 +143,16 @@ impl SearchState {
 /// The floating pill over the document's top-right corner: query on the
 /// left, match counter on the right, in the theme's overlay colors. The
 /// fields' views are refreshed for the mouse. `caret_lit` is the blink's
-/// lit half while the bar has the keys.
+/// lit half while the bar has the keys. `composing` is the composing
+/// text of an input method while the bar has the keys: the field the
+/// keyboard feeds draws it.
 pub fn draw_bar(
     painter: &mut Painter,
     theme: &Theme,
     state: &mut SearchState,
     width: f32,
     caret_lit: bool,
+    composing: Option<Shown>,
 ) {
     let ui = &theme.ui;
     let x = (width - BAR_WIDTH - MARGIN).max(MARGIN);
@@ -231,6 +246,7 @@ pub fn draw_bar(
         !state.replace_focused(),
         caret_lit,
         state.query_view.window.start,
+        composing,
     );
 
     if let Some(row) = state.replace.as_ref() {
@@ -266,6 +282,7 @@ pub fn draw_bar(
             row.focused,
             caret_lit,
             state.replace_view.window.start,
+            composing,
         );
     }
 }
@@ -302,6 +319,11 @@ pub fn bar_hit(width: f32, replace_row: bool, px: f32, py: f32) -> Option<BarHit
 /// placeholder when empty, the selection drawn only on the field the
 /// keyboard feeds, and its caret only on the blink's lit half
 /// (`caret_lit`). Answers where the text stands, for the mouse.
+///
+/// With a composing text of an input method (`composing`), the field
+/// the keyboard feeds draws it in a box at its caret, inside the
+/// field's room, and draws no placeholder. The box covers the caret's
+/// place, and the caller asks for no caret then.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_field(
     painter: &mut Painter,
@@ -314,8 +336,10 @@ pub(crate) fn draw_field(
     focused: bool,
     caret_lit: bool,
     previous_start: usize,
+    composing: Option<Shown>,
 ) -> FieldView {
     let ui = &theme.ui;
+    let composing = composing.filter(|_| focused);
     let text = field.text();
     let (window, cut) = window_fit(painter, text, field.caret(), avail, previous_start);
     let shown = if cut {
@@ -347,7 +371,9 @@ pub(crate) fn draw_field(
             );
         }
     }
-    if text.is_empty() {
+    if text.is_empty() && composing.is_some() {
+        // The box is drawn where the placeholder would be.
+    } else if text.is_empty() {
         painter.text(
             left + 6.0,
             top + TEXT_DROP,
@@ -368,9 +394,31 @@ pub(crate) fn draw_field(
             ui.overlay_fg,
         );
     }
+    let caret_x = left + x_of(field.caret()) + 1.0;
     if focused && caret_lit {
-        let caret_x = left + x_of(field.caret()) + 1.0;
         painter.line(caret_x, top + 1.0, caret_x, top + 19.0, 1.0, ui.overlay_fg);
+    }
+    if let Some(shown) = composing {
+        compose::draw(
+            painter,
+            shown,
+            compose::Spot {
+                x: caret_x,
+                top: top - 1.0,
+                height: 22.0,
+                text_top: top + TEXT_DROP,
+                room: (left, left + avail),
+                family: CODE_FAMILY,
+                size: QUERY_SIZE,
+                weight: 400,
+                // The bar's own background: a selection beside the
+                // box keeps its color. The edge shows where the box
+                // covers the text after the caret.
+                bg: ui.overlay_bg,
+                fg: ui.overlay_fg,
+                edged: true,
+            },
+        );
     }
     // Every boundary from the drawn window's start, the hidden ones
     // placed beyond the drawn text on the side where the text goes on:
@@ -436,6 +484,7 @@ pub(crate) fn draw_field(
         left,
         offsets,
         window,
+        caret: [caret_x, top + 1.0, 1.0, 18.0],
     }
 }
 
@@ -708,8 +757,29 @@ pub fn matches(doc: &Document, query: &str) -> Vec<Selection> {
     if query.is_empty() {
         return Vec::new();
     }
+    if let Some(lines) = sole_code_lines(doc, query) {
+        return if smart_case_sensitive(query) {
+            let finder = memchr::memmem::Finder::new(query);
+            line_matches(doc, lines, whole_lines(lines), 0, |line, _, out| {
+                exact_in_line(line, &finder, out)
+            })
+        } else {
+            let needle: String = query.chars().map(fold).collect();
+            line_matches(doc, lines, whole_lines(lines), 0, |line, _, out| {
+                folded_in_line(line, query, &needle, out)
+            })
+        };
+    }
+    matches_by_haystack(doc, query)
+}
+
+/// `matches` through the flattened text of the page.
+fn matches_by_haystack(doc: &Document, query: &str) -> Vec<Selection> {
     let hay = Haystack::build(doc);
-    let found = if smart_case_sensitive(query) {
+    let exact = smart_case_sensitive(query);
+    let found = if reads_spaces(doc, &hay.text, query) {
+        find_spaced(&hay.text, query, exact)
+    } else if exact {
         find_exact(&hay.text, query)
     } else {
         find_folded(&hay.text, query)
@@ -728,6 +798,85 @@ pub fn word_matches(doc: &Document, word: &str) -> Vec<Selection> {
     if word.is_empty() {
         return Vec::new();
     }
+    if let Some(lines) = sole_code_lines(doc, word) {
+        return words_in_lines(doc, lines, word, whole_lines(lines));
+    }
+    word_matches_by_haystack(doc, word)
+}
+
+/// A part of a line: the line's index, the part's first byte and the
+/// byte it ends before. The lines a layout holds are such parts: a line
+/// is held whole, but a line of more than `LONG_LINE` bytes is held by
+/// its pieces around the view. In a part that starts inside its line
+/// the scan starts just before the part's first byte: for a text that
+/// overlaps itself (`aa` in `aaaa`) and a part cut inside such a
+/// stretch, the occurrences found can be other ones than a scan of the
+/// whole line finds.
+pub type LinePart = (usize, usize, usize);
+
+/// Each line of a block, whole.
+fn whole_lines(lines: &CodeBody) -> impl Iterator<Item = LinePart> {
+    (0..lines.len()).map(|line| (line, 0, usize::MAX))
+}
+
+/// `word_matches` in the line parts `starts` of a document that is one
+/// code block: the occurrences that begin in those bytes, which are the
+/// ones a search of the whole file finds there. None in any other
+/// document, and none for a word with a line break.
+pub fn word_matches_in(doc: &Document, word: &str, starts: &[LinePart]) -> Vec<Selection> {
+    match sole_code_lines(doc, word) {
+        Some(body) if !word.is_empty() => words_in_lines(doc, body, word, starts.iter().copied()),
+        _ => Vec::new(),
+    }
+}
+
+/// `text_matches` in the line parts `starts` of a document that is one
+/// code block. None in any other document, and none for a text with a
+/// line break.
+pub fn text_matches_in(doc: &Document, text: &str, starts: &[LinePart]) -> Vec<Selection> {
+    match sole_code_lines(doc, text) {
+        Some(body) if !text.is_empty() => {
+            let finder = memchr::memmem::Finder::new(text);
+            line_matches(
+                doc,
+                body,
+                starts.iter().copied(),
+                text.len() - 1,
+                |line, part, out| exact_in_part(line, part, &finder, out),
+            )
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The whole-word occurrences of `word` in the line parts `within` of
+/// a one-block document.
+fn words_in_lines(
+    doc: &Document,
+    lines: &CodeBody,
+    word: &str,
+    within: impl Iterator<Item = LinePart>,
+) -> Vec<Selection> {
+    let finder = memchr::memmem::Finder::new(word);
+    line_matches(doc, lines, within, word.len() - 1, |line, part, out| {
+        let from = out.len();
+        exact_in_part(line, part, &finder, out);
+        // A line's neighbour is a line break, never a word character.
+        let mut kept = from;
+        for i in from..out.len() {
+            let range = out[i].clone();
+            let before = line[..range.start].chars().next_back();
+            let after = line[range.end..].chars().next();
+            if !before.is_some_and(word_char) && !after.is_some_and(word_char) {
+                out[kept] = range;
+                kept += 1;
+            }
+        }
+        out.truncate(kept);
+    })
+}
+
+fn word_matches_by_haystack(doc: &Document, word: &str) -> Vec<Selection> {
     let hay = Haystack::build(doc);
     find_exact(&hay.text, word)
         .into_iter()
@@ -748,11 +897,167 @@ pub fn text_matches(doc: &Document, text: &str) -> Vec<Selection> {
     if text.is_empty() {
         return Vec::new();
     }
+    if let Some(lines) = sole_code_lines(doc, text) {
+        let finder = memchr::memmem::Finder::new(text);
+        return line_matches(doc, lines, whole_lines(lines), 0, |line, part, out| {
+            exact_in_part(line, part, &finder, out)
+        });
+    }
+    text_matches_by_haystack(doc, text)
+}
+
+fn text_matches_by_haystack(doc: &Document, text: &str) -> Vec<Selection> {
     let hay = Haystack::build(doc);
     find_exact(&hay.text, text)
         .into_iter()
         .filter_map(|range| hay.selection(range))
         .collect()
+}
+
+/// The lines of a document that is one code block (a code file, a text
+/// file, the source view), when `needle` holds no line break. The
+/// flattened text of such a document is its lines joined by line
+/// breaks, so a needle without one matches inside a line or not at all,
+/// and the lines can be searched where they are: no copy of the file,
+/// and a match's line is the line it was found in.
+fn sole_code_lines<'a>(doc: &'a Document, needle: &str) -> Option<&'a CodeBody> {
+    if needle.contains('\n') {
+        return None;
+    }
+    match &doc.blocks[..] {
+        [block] => match &block.kind {
+            BlockKind::CodeBlock { lines, .. } => Some(lines),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the document is one code block: a code file, a text file,
+/// the source view of the editor.
+pub fn sole_code_block(doc: &Document) -> bool {
+    sole_code_lines(doc, "").is_some()
+}
+
+/// The matches `find` reports in each of the line parts `within` of a
+/// one-block document, in document order. `find` is given the line and
+/// the bytes of its search: from `reach` bytes before the part's first
+/// byte to a character boundary `reach` bytes past the part's end or
+/// more, so that a match with a byte in the part is found whole; it
+/// appends the byte ranges of the matches, counted from the line's
+/// start.
+fn line_matches(
+    doc: &Document,
+    lines: &CodeBody,
+    within: impl Iterator<Item = LinePart>,
+    reach: usize,
+    mut find: impl FnMut(&str, Range<usize>, &mut Vec<Range<usize>>),
+) -> Vec<Selection> {
+    let mut out = Vec::new();
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for (span, from, to) in within {
+        if span >= lines.len() {
+            continue;
+        }
+        let line = lines.line(&doc.source, span);
+        if line.is_empty() {
+            continue;
+        }
+        let mut end = to.saturating_add(reach).min(line.len());
+        while !line.is_char_boundary(end) {
+            end += 1;
+        }
+        // A match that begins before the part and ends in it has a
+        // box in the part's first row: the scan starts `reach` bytes
+        // early for it.
+        let mut start = from.saturating_sub(reach).min(end);
+        while !line.is_char_boundary(start) {
+            start -= 1;
+        }
+        found.clear();
+        find(line, start..end, &mut found);
+        out.extend(found.iter().map(|range| Selection {
+            start: ModelPos {
+                block: 0,
+                span,
+                byte: range.start,
+            },
+            end: ModelPos {
+                block: 0,
+                span,
+                byte: range.end,
+            },
+        }));
+    }
+    out
+}
+
+/// `exact_in_line` on the bytes `part` of a line, the ranges counted
+/// from the line's start.
+fn exact_in_part(
+    line: &str,
+    part: Range<usize>,
+    query: &memchr::memmem::Finder,
+    out: &mut Vec<Range<usize>>,
+) {
+    let from = out.len();
+    let base = part.start;
+    exact_in_line(&line[part], query, out);
+    for range in &mut out[from..] {
+        *range = range.start + base..range.end + base;
+    }
+}
+
+/// `find_exact` on one line, appended to `out`: the occurrences in
+/// order, the scan resuming at each match's end.
+fn exact_in_line(line: &str, query: &memchr::memmem::Finder, out: &mut Vec<Range<usize>>) {
+    let len = query.needle().len();
+    out.extend(
+        query
+            .find_iter(line.as_bytes())
+            .map(|start| start..start + len),
+    );
+}
+
+/// `find_folded` on one line, appended to `out`. A line of ASCII folds
+/// byte for byte, so it is compared where it is; any other line goes
+/// through the fold and its offset table.
+fn folded_in_line(line: &str, query: &str, needle: &str, out: &mut Vec<Range<usize>>) {
+    if !line.is_ascii() {
+        out.extend(find_folded(line, query));
+        return;
+    }
+    // A folded character outside ASCII is in no ASCII line.
+    if !needle.is_ascii() {
+        return;
+    }
+    let (hay, needle) = (line.as_bytes(), needle.as_bytes());
+    let Some((&first, rest)) = needle.split_first() else {
+        return;
+    };
+    // The folded needle is lowercase: its first byte stands in the
+    // line as itself or as its capital.
+    let capital = first.to_ascii_uppercase();
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        let Some(step) = memchr::memchr2(first, capital, &hay[at..]) else {
+            return;
+        };
+        at += step;
+        if at + needle.len() > hay.len() {
+            return;
+        }
+        if hay[at + 1..at + needle.len()]
+            .iter()
+            .zip(rest)
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            out.push(at..at + needle.len());
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+    }
 }
 
 /// Every regex match in document order, or `None` when the pattern does
@@ -767,11 +1072,38 @@ pub fn regex_matches(doc: &Document, pattern: &str) -> Option<Vec<Selection>> {
     }
     let regex = compile(pattern)?;
     let hay = Haystack::build(doc);
-    let found = walk_blocks(&hay, |text, pos| {
+    let found = walk_page(doc, &hay, pattern, |text, pos| {
         let found = regex.find_from_pos(text, pos).ok()?;
         Some(found.map(|m| (m.start()..m.end(), ())))
     })?;
     Some(found.into_iter().map(|(selection, ())| selection).collect())
+}
+
+/// The regex walk over the text a pattern reads. A pattern with a typed
+/// space, on a page or in a book that holds a space separator, runs on
+/// the text as `Spaced` reads it, so the typed space finds what it
+/// finds in a plain search. Any other pattern runs on the flattened
+/// text as it is: a pattern that names a no-break space still finds it.
+fn walk_page<T>(
+    doc: &Document,
+    hay: &Haystack,
+    pattern: &str,
+    find: impl FnMut(&str, usize) -> Option<Option<(Range<usize>, T)>>,
+) -> Option<Vec<(Selection, T)>> {
+    let spaces = pattern.contains(' ')
+        && !pattern.contains(space_separator)
+        && reads_spaces(doc, &hay.text, pattern);
+    if !spaces {
+        return walk_blocks(&hay.text, hay.blocks(), |range| hay.selection(range), find);
+    }
+    let page = Spaced::of(&hay.text, true);
+    walk_blocks(
+        &page.read,
+        hay.blocks()
+            .map(|block| page.place(block.start)..page.place(block.end)),
+        |range| hay.selection(page.seat(range.start)..page.seat(range.end)),
+        find,
+    )
 }
 
 /// The regex walk over a page, one block at a time: the pattern runs on
@@ -779,22 +1111,26 @@ pub fn regex_matches(doc: &Document, pattern: &str) -> Option<Vec<Selection>> {
 /// next block and the page is read once. The text before the block
 /// stays in view for a lookbehind. `find` answers the first match from
 /// a position, beside what the caller keeps of it, or `None` when the
-/// engine fails. A match that converts to no selection (an empty one,
+/// engine fails. `page` is the text the pattern runs on, `blocks` its
+/// stretch per block and `selection` what a range of it selects. A
+/// match that converts to no selection (an empty one,
 /// or the line breaks beside a separator alone) resumes one character
 /// on, so the real matches it covered are still found.
 fn walk_blocks<T>(
-    hay: &Haystack,
+    page: &str,
+    blocks: impl Iterator<Item = Range<usize>>,
+    selection: impl Fn(Range<usize>) -> Option<Selection>,
     mut find: impl FnMut(&str, usize) -> Option<Option<(Range<usize>, T)>>,
 ) -> Option<Vec<(Selection, T)>> {
     let mut out = Vec::new();
-    for block in hay.blocks() {
-        let text = &hay.text[..block.end];
+    for block in blocks {
+        let text = &page[..block.end];
         let mut pos = block.start;
         while pos <= block.end {
             let Some((found, kept)) = find(text, pos)? else {
                 break;
             };
-            match hay.selection(found.clone()) {
+            match selection(found.clone()) {
                 Some(selection) => {
                     out.push((selection, kept));
                     pos = found.end;
@@ -832,7 +1168,7 @@ pub fn regex_replacements(
     let hay = Haystack::build(doc);
     let template = unescape_template(template);
     let expander = fancy_regex::Expander::default();
-    walk_blocks(&hay, |text, pos| {
+    walk_page(doc, &hay, pattern, |text, pos| {
         let captures = regex.captures_from_pos(text, pos).ok()?;
         Some(captures.map(|captures| {
             let found = captures.get(0).expect("a match always captures group 0");
@@ -903,17 +1239,12 @@ fn regex_case_sensitive(pattern: &str) -> bool {
 /// resumes at each match's end. An empty needle finds nothing, which
 /// also keeps the scan from standing still.
 fn find_exact(text: &str, query: &str) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
     if query.is_empty() {
-        return out;
+        return Vec::new();
     }
-    let mut from = 0;
-    while let Some(at) = text[from..].find(query) {
-        let start = from + at;
-        out.push(start..start + query.len());
-        from = start + query.len();
-    }
-    out
+    memchr::memmem::find_iter(text.as_bytes(), query.as_bytes())
+        .map(|start| start..start + query.len())
+        .collect()
 }
 
 /// Case-insensitive occurrences: haystack and needle fold to the same
@@ -933,6 +1264,138 @@ fn find_folded(text: &str, query: &str) -> Vec<Range<usize>> {
         .into_iter()
         .map(|range| seat(range.start)..seat(range.end))
         .collect()
+}
+
+/// Whether a search of this page reads its spaces as `Spaced` does: on
+/// a page or in a book, for a query that holds a space, when the text
+/// or the query holds a space separator. A query with no space finds
+/// the same matches either way, since `Spaced` changes runs of spaces
+/// alone, so it takes the exact search and its cost, as a document
+/// that is one code block does, and a page with no separator.
+fn reads_spaces(doc: &Document, text: &str, query: &str) -> bool {
+    let separator = query.contains(space_separator);
+    (separator || query.contains(' '))
+        && !sole_code_block(doc)
+        && (separator || separators(text).next().is_some())
+}
+
+/// Where each space separator of `text` starts, in order. Each is two
+/// or three bytes that open with 0xC2, 0xE1, 0xE2 or 0xE3, so the walk
+/// stops at those bytes alone and a text of ASCII is passed at the
+/// speed of a byte search.
+fn separators(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let bytes = text.as_bytes();
+    let mut common = memchr::memchr3_iter(0xC2, 0xE2, 0xE3, bytes).peekable();
+    let mut ogham = memchr::memchr_iter(0xE1, bytes).peekable();
+    std::iter::from_fn(move || loop {
+        let at = match (common.peek(), ogham.peek()) {
+            (Some(&a), Some(&b)) if b < a => ogham.next(),
+            (Some(_), _) => common.next(),
+            (None, _) => ogham.next(),
+        }?;
+        if text[at..].chars().next().is_some_and(space_separator) {
+            return Some(at);
+        }
+    })
+}
+
+/// The occurrences of `query` in the text of a page or a book, where a
+/// space is a space: a no-break space, a thin space or another space
+/// separator counts as the plain one, and a run of spaces that holds
+/// one counts as one space, the gap the reader sees. `exact` keeps the
+/// case. A match covers the text as the page has it, the whole of a
+/// run it ends on.
+fn find_spaced(text: &str, query: &str, exact: bool) -> Vec<Range<usize>> {
+    let needle = Spaced::of(query, exact).read;
+    let page = Spaced::of(text, exact);
+    find_exact(&page.read, &needle)
+        .into_iter()
+        .map(|range| page.seat(range.start)..page.seat(range.end))
+        .collect()
+}
+
+/// A text as `find_spaced` reads it: each run of spaces that holds a
+/// space separator is one plain space, and the letters are folded
+/// unless the case counts.
+struct Spaced {
+    read: String,
+    /// Where an offset of `read` is in the text: `(read, text)` pairs
+    /// in order, each good up to the next. A pair is noted only where
+    /// the two drift apart, after a run or a letter whose fold has
+    /// another length, so a text with a few runs has a few pairs.
+    drift: Vec<(usize, usize)>,
+}
+
+impl Spaced {
+    fn of(text: &str, exact: bool) -> Spaced {
+        let bytes = text.as_bytes();
+        let mut out = Spaced {
+            read: String::with_capacity(text.len()),
+            drift: vec![(0, 0)],
+        };
+        // The text up to here is read.
+        let mut done = 0;
+        for at in separators(text) {
+            if at < done {
+                continue;
+            }
+            // The run around this separator: the plain spaces before
+            // it, and the spaces of both kinds after it.
+            let mut start = at;
+            while start > done && bytes[start - 1] == b' ' {
+                start -= 1;
+            }
+            let run: usize = text[at..]
+                .chars()
+                .take_while(|&c| c == ' ' || space_separator(c))
+                .map(char::len_utf8)
+                .sum();
+            out.push(&text[done..start], done, exact);
+            out.note(start);
+            out.read.push(' ');
+            done = at + run;
+        }
+        out.push(&text[done..], done, exact);
+        out.note(text.len());
+        out
+    }
+
+    /// Reads a stretch with no run in it, which starts at `at`.
+    fn push(&mut self, stretch: &str, at: usize, exact: bool) {
+        self.note(at);
+        if exact {
+            self.read.push_str(stretch);
+            return;
+        }
+        for (i, c) in stretch.char_indices() {
+            self.note(at + i);
+            self.read.push(fold(c));
+        }
+    }
+
+    /// Notes that the next character of `read` starts at `at` in the
+    /// text, when the last pair no longer says so.
+    fn note(&mut self, at: usize) {
+        let &(read, text) = self.drift.last().expect("the first pair");
+        if text + (self.read.len() - read) != at {
+            self.drift.push((self.read.len(), at));
+        }
+    }
+
+    /// Where an offset of `read` is in the text: the start of the
+    /// character there, or the end. The end of a match that ends on a
+    /// run is the end of the run.
+    fn seat(&self, at: usize) -> usize {
+        let (read, text) = self.drift[self.drift.partition_point(|&(r, _)| r <= at) - 1];
+        text + (at - read)
+    }
+
+    /// Where an offset of the text is in `read`, for an offset outside
+    /// a run of spaces: a block's edge.
+    fn place(&self, at: usize) -> usize {
+        let (read, text) = self.drift[self.drift.partition_point(|&(_, t)| t <= at) - 1];
+        read + (at - text)
+    }
 }
 
 /// The neighboring match index with wraparound in either direction.
@@ -979,6 +1442,7 @@ mod tests {
                 focused,
                 caret_lit,
                 0,
+                None,
             );
             drop(painter);
             pixmap
@@ -997,6 +1461,117 @@ mod tests {
             dark.data() == unfocused.data(),
             "a field without the keys paints no caret"
         );
+    }
+
+    /// With an input method's composing text, the field the keyboard
+    /// feeds draws its box at the caret, over the caret's place, and no
+    /// placeholder. A field without the keys draws as it does with no
+    /// composing text.
+    #[test]
+    fn a_field_draws_the_composing_text_in_place_of_its_caret_and_its_placeholder() {
+        let mut fonts = FontStore::new();
+        let theme = Theme::default_dark();
+        let shown = Shown {
+            text: "ni",
+            cursor: None,
+        };
+        let mut drawn = |text: &str, focused: bool, lit: bool, composing: Option<Shown>| {
+            let field = TextField::new(text.to_string());
+            let mut pixmap = Pixmap::new(200, 40).unwrap();
+            let mut painter = Painter::new(&mut pixmap, &mut fonts, None, 1.0);
+            draw_field(
+                &mut painter,
+                &theme,
+                &field,
+                10.0,
+                10.0,
+                160.0,
+                "a long placeholder",
+                focused,
+                lit,
+                0,
+                composing,
+            );
+            drop(painter);
+            pixmap
+        };
+        let painted = |pixmap: &Pixmap, columns: std::ops::Range<u32>| {
+            columns
+                .flat_map(|x| (0..40).map(move |y| (x, y)))
+                .any(|(x, y)| pixmap.pixel(x, y).is_some_and(|p| p.alpha() > 0))
+        };
+        let empty = drawn("", true, true, Some(shown));
+        assert!(
+            empty.data() == drawn("", true, false, Some(shown)).data(),
+            "the box covers the caret: the lit half paints what the dark half does"
+        );
+        assert!(painted(&empty, 9..30), "the box at the caret");
+        assert!(!painted(&empty, 60..200), "no placeholder beside the box");
+        assert!(
+            painted(&drawn("", true, false, None), 60..200),
+            "the placeholder is there with no composing text"
+        );
+        assert!(
+            drawn("abc", false, true, Some(shown)).data() == drawn("abc", false, true, None).data(),
+            "a field without the keys draws no box"
+        );
+        // The caret is after "abc": the box starts there and goes on.
+        let after = drawn("abc", true, false, Some(shown));
+        let plain = drawn("abc", true, false, None);
+        let differ: Vec<u32> = (0..200)
+            .filter(|&x| (0..40).any(|y| after.pixel(x, y) != plain.pixel(x, y)))
+            .collect();
+        let (first, last) = (differ[0], differ[differ.len() - 1]);
+        assert!(
+            first >= 30 && last <= 70,
+            "the box after the text: {first} to {last}"
+        );
+    }
+
+    /// The bar opens again with its last query selected. The box of
+    /// a composing text then has the bar's own background, not the
+    /// selection's: the two do not read as one highlight.
+    #[test]
+    fn the_composing_box_of_a_field_does_not_have_the_selections_color() {
+        let mut fonts = FontStore::new();
+        let theme = Theme::default_dark();
+        let mut field = TextField::new("abc".to_string());
+        field.select_all();
+        let mut pixmap = Pixmap::new(200, 40).unwrap();
+        let mut painter = Painter::new(&mut pixmap, &mut fonts, None, 1.0);
+        let shown = Shown {
+            text: "ni",
+            cursor: None,
+        };
+        let view = draw_field(
+            &mut painter,
+            &theme,
+            &field,
+            10.0,
+            10.0,
+            160.0,
+            "",
+            true,
+            false,
+            0,
+            Some(shown),
+        );
+        drop(painter);
+        let color = |x: u32, y: u32| {
+            let p = pixmap.pixel(x, y).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        let rgb = |c: Rgba| (c.r, c.g, c.b);
+        assert_ne!(rgb(theme.ui.overlay_bg), rgb(theme.ui.selection_bg));
+        // Left of the first letter, in the middle of the row: the
+        // selection. Above the composing text, right of the caret:
+        // the box.
+        assert_eq!(color(9, 20), rgb(theme.ui.selection_bg), "the selection");
+        let caret = view.caret[0] as u32;
+        assert_eq!(color(caret + 4, 10), rgb(theme.ui.overlay_bg), "the box");
+        // The box has the bar's color, so a line around it shows where
+        // it is: its top row is not the bar's color.
+        assert_ne!(color(caret + 4, 9), rgb(theme.ui.overlay_bg), "its edge");
     }
 
     /// A query longer than the pill, the caret at its start: the drawn
@@ -1022,6 +1597,7 @@ mod tests {
             true,
             true,
             0,
+            None,
         );
         assert_eq!(view.offsets.len(), 61);
         assert!(
@@ -1055,6 +1631,7 @@ mod tests {
             true,
             true,
             0,
+            None,
         );
         let (window, cut) = window_fit(&mut painter, query, 0, 120.0, 0);
         assert!(!cut && window.start == 0 && window.end < query.len());
@@ -1108,6 +1685,7 @@ mod tests {
             true,
             true,
             0,
+            None,
         );
         let took = started.elapsed();
         assert!(view.offsets.windows(2).all(|w| w[0] < w[1]));
@@ -1138,6 +1716,7 @@ mod tests {
                 true,
                 true,
                 previous,
+                None,
             )
             .window
         };
@@ -1200,6 +1779,7 @@ mod tests {
                 true,
                 true,
                 previous,
+                None,
             )
             .window
         };
@@ -1292,6 +1872,7 @@ mod tests {
             true,
             true,
             0,
+            None,
         );
         let (window, cut) = window_fit(&mut painter, &query, 0, 120.0, 0);
         assert!(!cut && window.start == 0 && window.end < query.len());
@@ -1340,6 +1921,7 @@ mod tests {
             true,
             true,
             0,
+            None,
         );
         let (window, _) = window_fit(&mut painter, &query, 0, 120.0, 0);
         assert!(
@@ -1367,6 +1949,7 @@ mod tests {
             true,
             true,
             0,
+            None,
         );
         let (window, _) = window_fit(&mut painter, &query, query.len(), 120.0, 0);
         assert!(
@@ -1672,6 +2255,128 @@ mod tests {
         assert!(find_exact("abc", "").is_empty());
     }
 
+    /// On a page or in a book a typed space finds each space the text
+    /// holds, a no-break space or a thin one too, and a pasted no-break
+    /// space finds a plain one. A match covers the text as the page has
+    /// it. The case rule is the same.
+    #[test]
+    fn a_typed_space_finds_a_no_break_space_on_a_page() {
+        let doc = markdown::parse(
+            "Mr.&nbsp;Holmes met Mr. Holmes and MR.\u{202f}HOLMES.\n\nA thin\u{2009}space, \
+             an ideographic\u{3000}space.",
+        );
+        let ends = |query: &str| -> Vec<(usize, usize, usize)> {
+            matches(&doc, query)
+                .iter()
+                .map(|s| (s.start.block, s.start.byte, s.end.byte))
+                .collect()
+        };
+        assert_eq!(ends("Mr. Holmes"), [(0, 0, 11), (0, 16, 26)]);
+        assert_eq!(ends("Mr.\u{a0}Holmes"), [(0, 0, 11), (0, 16, 26)]);
+        assert_eq!(ends("mr. holmes"), [(0, 0, 11), (0, 16, 26), (0, 31, 43)]);
+        assert_eq!(ends("thin space"), [(1, 2, 14)]);
+        assert_eq!(ends("ideographic SPACE"), []);
+        assert_eq!(ends("ideographic space"), [(1, 19, 38)]);
+        assert_eq!(ends("Holmes  met"), [], "two spaces are not one");
+    }
+
+    /// A run of spaces that holds a no-break space is one gap: a typed
+    /// space finds it whole. A run of plain spaces is as many spaces as
+    /// before.
+    #[test]
+    fn a_run_of_spaces_with_a_no_break_space_is_one_space() {
+        let doc = markdown::parse(
+            "1.1 &nbsp;Why does it end.&nbsp; Next a&nbsp;&nbsp;b and x  y.\n\n&nbsp;Lead and tail&nbsp;",
+        );
+        let ends = |query: &str| -> Vec<(usize, usize, usize)> {
+            matches(&doc, query)
+                .iter()
+                .map(|s| (s.start.block, s.start.byte, s.end.byte))
+                .collect()
+        };
+        assert_eq!(ends("1.1 Why"), [(0, 0, 9)]);
+        assert_eq!(ends("Why"), [(0, 6, 9)], "a match starts after the run");
+        assert_eq!(ends("1.1"), [(0, 0, 3)], "and ends before it");
+        assert_eq!(ends("1.1 "), [(0, 0, 6)], "or covers it whole");
+        assert_eq!(
+            ends("1.1 \u{a0}Why"),
+            [(0, 0, 9)],
+            "pasted as the page has it"
+        );
+        assert_eq!(ends("end. Next"), [(0, 18, 29)]);
+        assert_eq!(ends("a b"), [(0, 30, 36)]);
+        assert_eq!(ends("x y"), []);
+        assert_eq!(ends("x  y"), [(0, 41, 45)]);
+        assert_eq!(ends("Lead"), [(1, 2, 6)]);
+        assert_eq!(ends(" Lead"), [(1, 0, 6)]);
+        assert_eq!(ends("tail "), [(1, 11, 17)]);
+    }
+
+    /// The search of a book finds what it found when the book reader
+    /// made each of its spaces a plain one: each pair of words next to
+    /// each other is found as often in the chapter as in the same
+    /// chapter written with plain spaces.
+    #[test]
+    fn a_book_with_no_break_spaces_is_searched_as_with_plain_ones() {
+        let chapter = "<html><body><h2>1.1 &nbsp;Why Does It</h2>\
+            <p>Then Mr.&#160;Holmes said: «&nbsp;Quoi&nbsp;? » to Mr.&#160;Holmes.&nbsp; Then \
+            he left\u{2009}/\u{2009}at once&nbsp;&nbsp;and Mr. Holmes followed.</p>\
+            <p>&nbsp;</p><p>\u{3000}Then Mr.\u{202f}Holmes came&nbsp;</p>\
+            <table><tr><td>&nbsp;</td><td>Mr.&nbsp;Holmes said</td></tr></table>\
+            </body></html>";
+        let book = |xhtml: &str| {
+            let mut walker = crate::doc::html::Walker::new();
+            walker.walk_chapter(xhtml);
+            let (blocks, source, details) = walker.finish();
+            Document {
+                blocks,
+                source: source.into(),
+                details,
+                ..Document::default()
+            }
+        };
+        let kept = book(chapter);
+        let mut plain = chapter.replace("&nbsp;", " ").replace("&#160;", " ");
+        plain.retain(|c| c != '\u{feff}');
+        let plain: String = plain
+            .chars()
+            .map(|c| if space_separator(c) { ' ' } else { c })
+            .collect();
+        let plain = book(&plain);
+        let words: Vec<&str> = "Then Mr. Holmes said: « Quoi ? » to Mr. Holmes. Then he left \
+            / at once and Mr. Holmes followed. Then Mr. Holmes came Mr. Holmes said 1.1 Why Does It"
+            .split(' ')
+            .collect();
+        let mut checked = 0;
+        for pair in words.windows(2) {
+            for query in [pair.join(" "), pair.join(" ").to_lowercase()] {
+                let (a, b) = (matches(&kept, &query).len(), matches(&plain, &query).len());
+                assert_eq!(a, b, "{query:?}");
+                let pattern = fancy_regex::escape(&query);
+                let regex = |doc: &Document| regex_matches(doc, &pattern).expect("valid").len();
+                assert_eq!(regex(&kept), regex(&plain), "the regex {pattern:?}");
+                checked += b;
+            }
+        }
+        assert!(checked > 60, "{checked} matches compared");
+    }
+
+    /// A code file, a text file and the source view of the editor keep
+    /// the exact search: a typed space finds a plain space alone, by the
+    /// line path and by the flattened text a query with a line break
+    /// takes.
+    #[test]
+    fn a_typed_space_in_a_code_file_finds_plain_spaces_alone() {
+        let doc = code_doc("a b\na\u{a0}b\nA\u{3000}B\n");
+        assert_eq!(matches(&doc, "a b").len(), 1);
+        assert_eq!(matches(&doc, "A B").len(), 0);
+        assert_eq!(matches(&doc, "a\u{a0}b").len(), 1);
+        assert_eq!(matches(&doc, "a\u{3000}b").len(), 1);
+        assert_eq!(matches(&doc, "b\na b").len(), 0);
+        assert_eq!(matches(&doc, "b\na\u{a0}b").len(), 1);
+        assert_eq!(matches(&doc, "B\nA B").len(), 0);
+    }
+
     #[test]
     fn regex_invalid_pattern_reports_as_invalid() {
         let doc = markdown::parse("anything");
@@ -1684,10 +2389,280 @@ mod tests {
         assert!(regex_matches(&doc, r"(?:(x+)\1)+y").is_none());
     }
 
+    /// The exact search as it was written before it took the byte
+    /// search of the line path: the model of the tests below.
+    fn find_exact_before(text: &str, query: &str) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        if query.is_empty() {
+            return out;
+        }
+        let mut from = 0;
+        while let Some(at) = text[from..].find(query) {
+            let start = from + at;
+            out.push(start..start + query.len());
+            from = start + query.len();
+        }
+        out
+    }
+
+    /// The search that ignores the case, on that model.
+    fn find_folded_before(text: &str, query: &str) -> Vec<Range<usize>> {
+        let needle: String = query.chars().map(fold).collect();
+        let mut folded = String::with_capacity(text.len());
+        let mut map: Vec<(usize, usize)> = Vec::new();
+        for (at, c) in text.char_indices() {
+            map.push((folded.len(), at));
+            folded.push(fold(c));
+        }
+        map.push((folded.len(), text.len()));
+        let seat = |at: usize| map[map.partition_point(|&(f, _)| f < at)].1;
+        find_exact_before(&folded, &needle)
+            .into_iter()
+            .map(|range| seat(range.start)..seat(range.end))
+            .collect()
+    }
+
+    /// A page's text as `Spaced` reads it, written the plain way: a
+    /// character at a time, with where each kept character starts.
+    fn spaced_model(text: &str, exact: bool) -> (String, Vec<(usize, usize)>) {
+        let mut read = String::new();
+        let mut map = Vec::new();
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let space = |c: char| c == ' ' || space_separator(c);
+        let mut i = 0;
+        while i < chars.len() {
+            let (at, c) = chars[i];
+            if !space(c) {
+                map.push((read.len(), at));
+                read.push(if exact { c } else { fold(c) });
+                i += 1;
+                continue;
+            }
+            let mut end = i;
+            while end < chars.len() && space(chars[end].1) {
+                end += 1;
+            }
+            let kept = if chars[i..end].iter().any(|&(_, c)| space_separator(c)) {
+                1
+            } else {
+                end - i
+            };
+            for &(at, _) in &chars[i..i + kept] {
+                map.push((read.len(), at));
+                read.push(' ');
+            }
+            i = end;
+        }
+        map.push((read.len(), text.len()));
+        (read, map)
+    }
+
+    fn find_spaced_model(text: &str, query: &str, exact: bool) -> Vec<Range<usize>> {
+        let (needle, _) = spaced_model(query, exact);
+        let (read, map) = spaced_model(text, exact);
+        let seat = |at: usize| map[map.partition_point(|&(r, _)| r < at)].1;
+        find_exact_before(&read, &needle)
+            .into_iter()
+            .map(|range| seat(range.start)..seat(range.end))
+            .collect()
+    }
+
+    /// Each string of up to `len` characters of `alphabet`.
+    fn strings(alphabet: &[char], len: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut last = vec![String::new()];
+        for _ in 0..len {
+            last = last
+                .iter()
+                .flat_map(|head| alphabet.iter().map(move |&c| format!("{head}{c}")))
+                .collect();
+            all.extend(last.iter().cloned());
+        }
+        all
+    }
+
+    /// The search of a page against its plain models, on each text of
+    /// up to five characters and each query of up to three: the exact
+    /// search finds what it found before it took the byte search, and
+    /// `find_spaced` finds what the model finds. A query with no space
+    /// finds the same matches with `find_spaced` and without it, which
+    /// is why such a query takes the exact search.
+    #[test]
+    fn the_search_of_a_page_agrees_with_its_plain_models() {
+        let alphabet = ['a', 'A', ' ', '\u{a0}'];
+        let queries = strings(&alphabet, 3);
+        let mut compared = 0;
+        for text in strings(&alphabet, 5) {
+            for query in &queries {
+                assert_eq!(
+                    find_exact(&text, query),
+                    find_exact_before(&text, query),
+                    "{text:?}, {query:?}"
+                );
+                for exact in [true, false] {
+                    let found = find_spaced(&text, query, exact);
+                    assert_eq!(
+                        found,
+                        find_spaced_model(&text, query, exact),
+                        "{text:?}, {query:?}, exact {exact}"
+                    );
+                    if !query.contains([' ', '\u{a0}']) {
+                        let plain = if exact {
+                            find_exact_before(&text, query)
+                        } else {
+                            find_folded_before(&text, query)
+                        };
+                        assert_eq!(found, plain, "{text:?}, {query:?}, exact {exact}");
+                    }
+                    compared += found.len();
+                }
+            }
+        }
+        assert!(compared > 10_000, "{compared} matches compared");
+        // Letters whose fold has another length, beside the runs.
+        let alphabet = ['\u{130}', 'é', ' ', '\u{2009}', '\u{3000}', 'i'];
+        let queries = strings(&alphabet, 2);
+        for text in strings(&alphabet, 4) {
+            for query in &queries {
+                for exact in [true, false] {
+                    assert_eq!(
+                        find_spaced(&text, query, exact),
+                        find_spaced_model(&text, query, exact),
+                        "{text:?}, {query:?}, exact {exact}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A typed space of a regex finds what it finds in a plain search:
+    /// a no-break space, and a run of spaces that holds one. A pattern
+    /// with no typed space runs on the text as it is, so `\s` and a
+    /// pattern that names the no-break space find what they found.
+    /// Before, in a book, the regex `Mr. Holmes` found nothing where
+    /// the book wrote a no-break space.
+    #[test]
+    fn a_typed_space_of_a_regex_finds_a_no_break_space() {
+        let doc =
+            markdown::parse("Mr.&nbsp;Holmes met Mr. Holmes, 1.1 &nbsp;Why.\n\nMrs.\u{a0}Hudson");
+        let ends = |pattern: &str| -> Vec<(usize, usize, usize)> {
+            regex_matches(&doc, pattern)
+                .expect("a valid pattern")
+                .iter()
+                .map(|s| (s.start.block, s.start.byte, s.end.byte))
+                .collect()
+        };
+        assert_eq!(ends("Mr. Holmes"), [(0, 0, 11), (0, 16, 26)]);
+        assert_eq!(ends(r"Mrs?\. H\w+"), [(0, 0, 11), (0, 16, 26), (1, 0, 12)]);
+        assert_eq!(ends("1.1 Why"), [(0, 28, 37)]);
+        assert_eq!(
+            ends("(?<=1.1 )Why"),
+            [(0, 34, 37)],
+            "a lookbehind reads the same text"
+        );
+        assert_eq!(ends(r"Mr\.\sHolmes"), [(0, 0, 11), (0, 16, 26)]);
+        assert_eq!(ends("Mr.\u{a0}Holmes"), [(0, 0, 11)]);
+        assert_eq!(ends(r"\x{a0}"), [(0, 3, 5), (0, 32, 34), (1, 4, 6)]);
+        let replaced = regex_replacements(&doc, "Mr. (Holmes)", "$1")
+            .expect("a valid pattern")
+            .iter()
+            .map(|(s, text)| (s.start.byte, s.end.byte, text.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            replaced,
+            [
+                (0, 11, "Holmes".to_string()),
+                (16, 26, "Holmes".to_string())
+            ],
+            "the replacements go with the matches"
+        );
+        let code = code_doc("a b\na\u{a0}b\n");
+        let count = |pattern: &str| regex_matches(&code, pattern).expect("valid").len();
+        assert_eq!(count("a b"), 1, "a code file keeps the exact regex");
+        assert_eq!(count(r"a\sb"), 2);
+    }
+
     // ---- Line breaks as matches: the joiners between pieces ----
 
     fn code_doc(text: &str) -> Document {
         crate::doc::load::code_document(None, text)
+    }
+
+    /// A code file with what a fold can trip on: capitals, letters
+    /// whose lowercase is longer or shorter in bytes, empty lines,
+    /// matches at both ends of a line and matches that touch.
+    fn mixed_code_text(lines: usize) -> String {
+        let mut text = String::new();
+        for i in 0..lines {
+            match i % 9 {
+                0 => text.push_str(&format!("let Count_{i} = count + recount; // COUNT count\n")),
+                1 => text.push('\n'),
+                2 => text.push_str("caf\u{e9} CAF\u{c9} \u{130}stanbul stra\u{df}e \u{212a}elvin \u{3a3}\u{3c3}\u{3c2} count\n"),
+                3 => text.push_str("aaaa AAAA aAaA countcount\n"),
+                4 => text.push_str("count\n"),
+                5 => text.push_str(&format!("  http://example.org:80/Series/{i}/x-count.mkv  \n")),
+                6 => text.push_str("\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629} count \u{5e2}\u{5d1}\u{5e8}\u{5d9}\u{5ea}\n"),
+                _ => text.push_str(&format!("fn f{i}() {{ call({i}); }}\n")),
+            }
+        }
+        text
+    }
+
+    const QUERIES: [&str; 16] = [
+        "count",
+        "Count",
+        "COUNT",
+        "aa",
+        "a",
+        "e",
+        " ",
+        "caf\u{e9}",
+        "\u{e9}",
+        "i",
+        "k",
+        "ss",
+        "\u{3c3}",
+        "://",
+        "x-count.mkv  ",
+        "\u{639}\u{631}",
+    ];
+
+    #[test]
+    fn a_code_file_searched_line_by_line_finds_what_the_flattened_text_finds() {
+        for text in [
+            mixed_code_text(400),
+            "count".to_string(),
+            "\n\ncount\n\n".to_string(),
+            String::new(),
+        ] {
+            let doc = code_doc(&text);
+            for query in QUERIES {
+                assert_eq!(
+                    matches(&doc, query),
+                    matches_by_haystack(&doc, query),
+                    "{query:?}"
+                );
+                assert_eq!(
+                    word_matches(&doc, query),
+                    word_matches_by_haystack(&doc, query),
+                    "word {query:?}"
+                );
+                assert_eq!(
+                    text_matches(&doc, query),
+                    text_matches_by_haystack(&doc, query),
+                    "text {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_with_a_line_break_goes_through_the_flattened_text() {
+        let doc = code_doc("count\ncount\n");
+        assert!(sole_code_lines(&doc, "count").is_some());
+        assert!(sole_code_lines(&doc, "t\nc").is_none());
+        assert_eq!(matches(&doc, "t\nc"), matches_by_haystack(&doc, "t\nc"));
+        assert_eq!(matches(&doc, "t\nc").len(), 1);
     }
 
     fn sel(a: (usize, usize, usize), b: (usize, usize, usize)) -> Selection {
@@ -1711,6 +2686,35 @@ mod tests {
         let mut out = doc.source.to_string();
         out.replace_range(region, &text);
         out
+    }
+
+    /// A part of a line that starts inside a word: a piece of a line
+    /// with no space is cut there. The occurrence that begins before
+    /// the part and ends in it is found, as a word and as a text.
+    #[test]
+    fn an_occurrence_across_the_first_byte_of_a_part_is_found() {
+        let doc = crate::doc::load::code_document(None, "name0,name1,name0,name2\n");
+        let at = |range: Range<usize>| Selection {
+            start: ModelPos {
+                block: 0,
+                span: 0,
+                byte: range.start,
+            },
+            end: ModelPos {
+                block: 0,
+                span: 0,
+                byte: range.end,
+            },
+        };
+        // The part starts inside the second `name0`, bytes 12 to 17.
+        for from in [13, 16] {
+            let part = [(0, from, 23)];
+            assert_eq!(word_matches_in(&doc, "name0", &part), [at(12..17)]);
+            assert_eq!(text_matches_in(&doc, "name0", &part), [at(12..17)]);
+        }
+        // One that ends before the part is not.
+        assert_eq!(text_matches_in(&doc, "name0", &[(0, 17, 23)]), []);
+        assert_eq!(text_matches_in(&doc, "name", &[(0, 17, 23)]), [at(18..22)]);
     }
 
     #[test]

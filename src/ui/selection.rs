@@ -11,7 +11,7 @@ use cosmic_text::{Attrs, Buffer, Family, LayoutGlyph, Metrics, Shaping, Style, W
 
 use crate::doc::model::{BlockKind, Document, Span};
 use crate::edit::caret;
-use crate::layout::{metrics, LayoutDoc, TextRef, TextRun};
+use crate::layout::{metrics, DocY, LayoutDoc, TextRef, TextRun};
 use crate::style::fonts::FontStore;
 
 /// Marker runs (bullets, numbers, checkmarks, alert titles) carry this
@@ -134,6 +134,57 @@ pub(crate) fn block_pieces(doc: &Document, index: usize) -> Vec<Piece<'_>> {
     out
 }
 
+/// A block's display text for an action on the spans `first..=last`. A
+/// code block answers the pieces of those lines alone, each with the
+/// separator before it: a code or text file is one block of all its
+/// lines, and the whole list is millions of pieces. Any other block
+/// answers its whole list.
+pub(crate) fn block_pieces_between(
+    doc: &Document,
+    index: usize,
+    first: usize,
+    last: usize,
+) -> Vec<Piece<'_>> {
+    let BlockKind::CodeBlock { lines, .. } = &doc.blocks[index].kind else {
+        return block_pieces(doc, index);
+    };
+    let mut out = Vec::new();
+    for i in first..lines.len().min(last.saturating_add(1)) {
+        if i > 0 {
+            out.push(Piece::Sep("\n"));
+        }
+        out.push(Piece::Addr {
+            span: i,
+            text: lines.line(&doc.source, i).into(),
+        });
+    }
+    out
+}
+
+/// The end of a block's last addressed piece. None for a block with no
+/// text.
+fn last_addr(doc: &Document, index: usize) -> Option<ModelPos> {
+    if let BlockKind::CodeBlock { lines, .. } = &doc.blocks[index].kind {
+        let span = lines.len().checked_sub(1)?;
+        return Some(ModelPos {
+            block: index,
+            span,
+            byte: lines.line(&doc.source, span).len(),
+        });
+    }
+    block_pieces(doc, index)
+        .into_iter()
+        .rev()
+        .find_map(|piece| match piece {
+            Piece::Addr { span, text } => Some(ModelPos {
+                block: index,
+                span,
+                byte: text.len(),
+            }),
+            _ => None,
+        })
+}
+
 /// Inline spans as addressed pieces. A footnote reference reads with a
 /// space before its label, the separation its raised baseline gives it
 /// on screen.
@@ -159,19 +210,9 @@ fn span_pieces<'a>(out: &mut Vec<Piece<'a>>, spans: &'a [Span], base: usize, sou
 /// when nothing is selectable, a document of pictures alone.
 pub fn all(doc: &Document) -> Option<Selection> {
     let last = doc.blocks.len().checked_sub(1)?;
-    let mut end: Option<ModelPos> = None;
-    for index in 0..doc.blocks.len() {
-        for piece in block_pieces(doc, index) {
-            if let Piece::Addr { span, text } = piece {
-                end = Some(ModelPos {
-                    block: index,
-                    span,
-                    byte: text.len(),
-                });
-            }
-        }
-    }
-    let end = end?;
+    let end = (0..doc.blocks.len())
+        .rev()
+        .find_map(|index| last_addr(doc, index))?;
     Some(Selection {
         start: ModelPos {
             block: 0,
@@ -195,6 +236,16 @@ pub fn all(doc: &Document) -> Option<Selection> {
 /// display separators `block_pieces` defines. Only the endpoint blocks
 /// slice; everything between comes whole.
 pub fn plain_text(sel: &Selection, doc: &Document) -> String {
+    plain_text_from(sel, doc, block_pieces_between)
+}
+
+/// `plain_text` over the pieces `pieces` answers for a block and the
+/// spans the selection reaches in it.
+fn plain_text_from<'a>(
+    sel: &Selection,
+    doc: &'a Document,
+    pieces: impl Fn(&'a Document, usize, usize, usize) -> Vec<Piece<'a>>,
+) -> String {
     if sel.is_empty() || doc.blocks.is_empty() {
         return String::new();
     }
@@ -208,7 +259,9 @@ pub fn plain_text(sel: &Selection, doc: &Document) -> String {
         // a selection made of line breaks alone starts at a piece's end
         // and copies the breaks after it.
         let mut started = index != a.block;
-        for piece in block_pieces(doc, index) {
+        let first = if index == a.block { a.span } else { 0 };
+        let last = if index == b.block { b.span } else { usize::MAX };
+        for piece in pieces(doc, index, first, last) {
             match piece {
                 Piece::Sep(sep) => {
                     if started {
@@ -272,6 +325,44 @@ pub fn plain_text(sel: &Selection, doc: &Document) -> String {
         out.push_str(&block_text);
     }
     out
+}
+
+/// For a selection inside one code block: whether its text, trimmed of
+/// the whitespace at its ends, is not empty and lies on one line. None
+/// for any other selection. It says of the text what a search for a
+/// line break in it would say, and reads the lines from each end of
+/// the selection until a character that is not whitespace, so a
+/// selection of half a file is answered without its text being built.
+pub fn code_text_on_one_line(sel: &Selection, doc: &Document) -> Option<bool> {
+    let (a, b) = sel.ordered();
+    if a.block != b.block {
+        return None;
+    }
+    let BlockKind::CodeBlock { lines, .. } = &doc.blocks.get(a.block)?.kind else {
+        return None;
+    };
+    let Some(last) = lines.len().checked_sub(1) else {
+        return Some(false);
+    };
+    let inked = |i: usize| {
+        let text = lines.line(&doc.source, i);
+        let from = if i == a.span {
+            floor_boundary(text, a.byte)
+        } else {
+            0
+        };
+        let to = if i == b.span {
+            floor_boundary(text, b.byte)
+        } else {
+            text.len()
+        };
+        from < to && !text[from..to].chars().all(char::is_whitespace)
+    };
+    let reach = a.span..=b.span.min(last);
+    let Some(first) = reach.clone().find(|&i| inked(i)) else {
+        return Some(false);
+    };
+    Some(reach.rev().find(|&i| inked(i)) == Some(first))
 }
 
 /// The selected range as markdown: one verbatim slice of the document
@@ -472,6 +563,14 @@ pub fn click_chain(prev: Option<(u8, f32, f32)>, within: bool, x: f32, y: f32) -
 /// span and text length. Separators bound it, so it is one table cell,
 /// one soft segment of prose, or one code line.
 fn piece_window(doc: &Document, block: usize, span: usize) -> Vec<(usize, String)> {
+    // A code line is a window alone: a line break bounds it on each side.
+    if let BlockKind::CodeBlock { lines, .. } = &doc.blocks[block].kind {
+        return if span < lines.len() {
+            vec![(span, lines.line(&doc.source, span).to_string())]
+        } else {
+            Vec::new()
+        };
+    }
     let pieces = block_pieces(doc, block);
     let mut window: Vec<(usize, String)> = Vec::new();
     let mut found = false;
@@ -621,14 +720,14 @@ pub fn pos_at(
     doc: &Document,
     fonts: &mut FontStore,
     x: f32,
-    y: f32,
+    y: DocY,
 ) -> Option<ModelPos> {
-    let mut best: Option<(f32, f32, usize)> = None;
+    let mut best: Option<(DocY, f32, usize)> = None;
     for (i, run) in lay.runs.iter().enumerate() {
         if run.span == MARKER_SPAN {
             continue;
         }
-        let bottom = run.y + metrics::LINE_HEIGHT * run.size;
+        let bottom = run.y + DocY::from(metrics::LINE_HEIGHT * run.size);
         let dy = if y < run.y {
             run.y - y
         } else if y > bottom {
@@ -684,7 +783,7 @@ pub fn rects(
     lay: &LayoutDoc,
     doc: &Document,
     fonts: &mut FontStore,
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<(f32, DocY, f32, f32)> {
     rects_cached(sel, lay, doc, fonts, &mut ShapeCache::default())
 }
 
@@ -714,7 +813,7 @@ pub fn rects_cached(
     doc: &Document,
     fonts: &mut FontStore,
     cache: &mut ShapeCache,
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<(f32, DocY, f32, f32)> {
     rects_for(sel, lay, doc, fonts, cache, 0..lay.runs.len())
 }
 
@@ -727,11 +826,70 @@ pub fn rects_window(
     doc: &Document,
     fonts: &mut FontStore,
     cache: &mut ShapeCache,
-    y0: f32,
-    y1: f32,
-) -> Vec<(f32, f32, f32, f32)> {
+    y0: DocY,
+    y1: DocY,
+) -> Vec<(f32, DocY, f32, f32)> {
     let (head, tail) = lay.runs_in(y0, y1);
     rects_for(sel, lay, doc, fonts, cache, head.chain(tail))
+}
+
+/// The selection's boxes on the lines between `top` and `bottom`, what
+/// a frame paints. The runs are read `margin` further on each side, so
+/// a line at an edge has all its runs and its boxes are whole: `margin`
+/// is at least the height of the tallest line (`metrics::tallest_line`),
+/// a small run being found by its own height and boxed at its line's. A
+/// layout can hold every row of a line of megabytes, and each run that
+/// ends in spaces is shaped for its box: over the whole layout that is
+/// seconds and gigabytes a frame. A selection of line breaks alone is
+/// boxed from the run before its first break, wherever that run is.
+pub fn rects_between(
+    sel: &Selection,
+    lay: &LayoutDoc,
+    doc: &Document,
+    fonts: &mut FontStore,
+    top: DocY,
+    bottom: DocY,
+    margin: f32,
+) -> Vec<(f32, DocY, f32, f32)> {
+    let mut cache = ShapeCache::default();
+    let near = rects_near(
+        sel,
+        lay,
+        doc,
+        fonts,
+        &mut cache,
+        top - DocY::from(margin),
+        bottom + DocY::from(margin),
+    );
+    #[cfg(debug_assertions)]
+    if lay.runs.len() <= 4096 {
+        let painted = |r: &&(f32, DocY, f32, f32)| r.1 + DocY::from(r.3) > top && r.1 < bottom;
+        let whole = rects(sel, lay, doc, fonts);
+        debug_assert_eq!(
+            near.iter().filter(painted).collect::<Vec<_>>(),
+            whole.iter().filter(painted).collect::<Vec<_>>(),
+            "the boxes near the view are the selection's"
+        );
+    }
+    near
+}
+
+/// The boxes of `rects_between`, from the runs between `lo` and `hi`,
+/// each run shaped through the cache.
+fn rects_near(
+    sel: &Selection,
+    lay: &LayoutDoc,
+    doc: &Document,
+    fonts: &mut FontStore,
+    cache: &mut ShapeCache,
+    lo: DocY,
+    hi: DocY,
+) -> Vec<(f32, DocY, f32, f32)> {
+    if breaks_only(doc, sel).is_some() {
+        rects_cached(sel, lay, doc, fonts, cache)
+    } else {
+        rects_window(sel, lay, doc, fonts, cache, lo, hi)
+    }
 }
 
 /// The rectangles of the matches that reach between `lo` and `hi`, each
@@ -745,9 +903,9 @@ pub fn window_rects(
     doc: &Document,
     fonts: &mut FontStore,
     matches: &[Selection],
-    lo: f32,
-    hi: f32,
-) -> Vec<(usize, (f32, f32, f32, f32))> {
+    lo: DocY,
+    hi: DocY,
+) -> Vec<(usize, (f32, DocY, f32, f32))> {
     let held = held_matches(lay, doc, matches);
     let near = &matches[held.clone()];
     let mut rects = Vec::new();
@@ -797,12 +955,68 @@ pub fn held_matches(
     from..to
 }
 
+/// The text of a one-block document that the layout's placed runs
+/// cover: each line with a run, in order, with the byte its first run
+/// starts at and the byte its last run ends at, the spaces after it
+/// included. A match can be given a rectangle only where it begins in
+/// such a part. A line of more than `LONG_LINE` bytes is held by its
+/// pieces around the view, which follow each other, so its part can
+/// start inside it. Empty when nothing is placed.
+pub fn held_parts(lay: &LayoutDoc, doc: &Document) -> Vec<(usize, usize, usize)> {
+    let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, run) in lay.runs.iter().enumerate() {
+        let Some((at, end)) = run_interval(run) else {
+            continue;
+        };
+        let end = end
+            .byte
+            .saturating_add(run_tail(lay, doc, index, run).len());
+        match parts.last_mut() {
+            Some((line, from, to)) if *line == at.span => {
+                *from = (*from).min(at.byte);
+                *to = (*to).max(end);
+            }
+            _ => parts.push((at.span, at.byte, end)),
+        }
+    }
+    // The runs follow the lines; a layout that held a line in two
+    // places would name it twice.
+    if !parts.is_sorted_by(|a, b| a.0 < b.0) {
+        parts.sort_unstable();
+        parts.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 = kept.1.min(next.1);
+                kept.2 = kept.2.max(next.2);
+            }
+            same
+        });
+    }
+    parts
+}
+
 /// The top of each match, the first value of `match_spans`.
-pub fn match_tops(lay: &LayoutDoc, doc: &Document, matches: &[Selection]) -> Vec<f32> {
+pub fn match_tops(lay: &LayoutDoc, doc: &Document, matches: &[Selection]) -> Vec<DocY> {
     match_spans(lay, doc, matches)
         .into_iter()
         .map(|(top, _)| top)
         .collect()
+}
+
+/// The first match whose top is at `y` or below it, by a binary search:
+/// for a document that is one code block, where the matches follow the
+/// lines and the lines follow each other down the page, so the tops
+/// never decrease. It answers what `match_tops` scanned for, with a
+/// handful of tops computed.
+pub fn first_match_from(
+    lay: &LayoutDoc,
+    doc: &Document,
+    matches: &[Selection],
+    y: DocY,
+) -> Option<usize> {
+    let index =
+        matches.partition_point(|m| match_spans(lay, doc, std::slice::from_ref(m))[0].0 < y);
+    (index < matches.len()).then_some(index)
 }
 
 /// The height each match covers: the y of the first and of the last
@@ -810,8 +1024,8 @@ pub fn match_tops(lay: &LayoutDoc, doc: &Document, matches: &[Selection]) -> Vec
 /// search into the sorted matches. A match with no placed run answers
 /// with its recorded block top for both, so a windowed layout still
 /// positions every match; `f32::MAX` only where nothing was ever placed.
-pub fn match_spans(lay: &LayoutDoc, doc: &Document, matches: &[Selection]) -> Vec<(f32, f32)> {
-    let mut spans = vec![(f32::MAX, f32::MIN); matches.len()];
+pub fn match_spans(lay: &LayoutDoc, doc: &Document, matches: &[Selection]) -> Vec<(DocY, DocY)> {
+    let mut spans = vec![(DocY::MAX, DocY::MIN); matches.len()];
     for (index, run) in lay.runs.iter().enumerate() {
         let Some((iv_start, mut iv_end)) = run_interval(run) else {
             continue;
@@ -831,9 +1045,11 @@ pub fn match_spans(lay: &LayoutDoc, doc: &Document, matches: &[Selection]) -> Ve
         }
     }
     for (span, m) in spans.iter_mut().zip(matches) {
-        if span.0 == f32::MAX {
+        if span.0 == DocY::MAX {
             let pos = m.ordered().0;
-            let y = lay.approx_top(pos.block, pos.span).unwrap_or(f32::MAX);
+            let y = lay
+                .approx_top_at(pos.block, pos.span, pos.byte)
+                .unwrap_or(DocY::MAX);
             *span = (y, y);
         }
     }
@@ -843,14 +1059,14 @@ pub fn match_spans(lay: &LayoutDoc, doc: &Document, matches: &[Selection]) -> Ve
 /// Where the current match sits: the topmost overlapping run's y and
 /// text size, for scrolling it into view. None while nothing placed
 /// covers it.
-pub fn match_anchor(lay: &LayoutDoc, doc: &Document, m: &Selection) -> Option<(f32, f32)> {
+pub fn match_anchor(lay: &LayoutDoc, doc: &Document, m: &Selection) -> Option<(DocY, f32)> {
     let (a, b) = m.ordered();
     if breaks_only(doc, m).is_some() {
         // No run overlaps a match made of line breaks; the run ending
         // the piece before the first break stands for it.
         return piece_end_run(lay, a, 0..lay.runs.len()).map(|i| (lay.runs[i].y, lay.runs[i].size));
     }
-    let mut best: Option<(f32, f32)> = None;
+    let mut best: Option<(DocY, f32)> = None;
     for (index, run) in lay.runs.iter().enumerate() {
         let Some((s, mut e)) = run_interval(run) else {
             continue;
@@ -1060,7 +1276,7 @@ fn break_boxes(
     cache: &mut ShapeCache,
     indices: impl Iterator<Item = usize>,
     breaks: usize,
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<(f32, DocY, f32, f32)> {
     let (a, _) = sel.ordered();
     let mut out = Vec::new();
     let (first_end, y, height, space, left) = match piece_end_run(lay, a, indices) {
@@ -1111,7 +1327,7 @@ fn break_boxes(
     for k in 1..breaks {
         let (x, y) = match lay.code_line_seat(a.block, a.span + k) {
             Some(seat) => (seat.x, seat.y),
-            None => (left, y + k as f32 * height),
+            None => (left, y + k as DocY * DocY::from(height)),
         };
         out.push((x, y, space, height));
     }
@@ -1125,16 +1341,16 @@ fn rects_for(
     fonts: &mut FontStore,
     cache: &mut ShapeCache,
     indices: impl Iterator<Item = usize>,
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<(f32, DocY, f32, f32)> {
     let (a, b) = sel.ordered();
     if let Some(breaks) = breaks_only(doc, sel) {
         return break_boxes(sel, lay, doc, fonts, cache, indices, breaks);
     }
-    let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut out: Vec<(f32, DocY, f32, f32)> = Vec::new();
     // The previous box's interval end and line top, kept while that box
     // reached its run's right edge, so a byte-contiguous neighbor on the
     // same line can bridge the gap justification stretched between them.
-    let mut prev: Option<(ModelPos, f32)> = None;
+    let mut prev: Option<(ModelPos, DocY)> = None;
     for index in indices {
         let run = &lay.runs[index];
         let Some((iv_start, mut iv_end)) = run_interval(run) else {
@@ -1475,6 +1691,187 @@ mod tests {
     use crate::layout::{layout, ViewConfig};
     use crate::style::theme::Theme;
     use std::path::PathBuf;
+
+    /// The window around a span as the whole list of pieces gives it,
+    /// the reference for `piece_window`.
+    fn window_by_list(doc: &Document, block: usize, span: usize) -> Vec<(usize, String)> {
+        let mut window: Vec<(usize, String)> = Vec::new();
+        let mut found = false;
+        for piece in &block_pieces(doc, block) {
+            match piece {
+                Piece::Addr { span: s, text } => {
+                    found |= *s == span;
+                    window.push((*s, text.to_string()));
+                }
+                _ if found => break,
+                _ => window.clear(),
+            }
+        }
+        if found {
+            window
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Each position of a document's text, and one past the last line
+    /// of a code block.
+    fn positions(doc: &Document) -> Vec<ModelPos> {
+        let mut out = Vec::new();
+        for block in 0..doc.blocks.len() {
+            let mut spans = 0;
+            for piece in block_pieces(doc, block) {
+                if let Piece::Addr { span, text } = piece {
+                    spans = span + 1;
+                    for byte in 0..=text.len() {
+                        if text.is_char_boundary(byte) {
+                            out.push(ModelPos { block, span, byte });
+                        }
+                    }
+                }
+            }
+            out.push(ModelPos {
+                block,
+                span: spans,
+                byte: 0,
+            });
+        }
+        out
+    }
+
+    const CODE: &str = "fn main() {\n\n   \n\tlet été = \"👩\u{200d}💻\";\n  x\n\n}\n\n";
+
+    /// In a code block the text of a selection is read from its own
+    /// lines; the whole list of the block's lines gives the same text,
+    /// whatever the two ends, in either order.
+    #[test]
+    fn the_text_of_a_selection_in_code_is_the_text_from_the_whole_list() {
+        let page = markdown::parse(
+            "intro *one*\n\n```rust\nlet a = 1;\n\n  b\n```\n\nafter[^n]\n\n[^n]: note\n",
+        );
+        for doc in [crate::doc::load::code_document(None, CODE), page] {
+            let all = positions(&doc);
+            for &start in &all {
+                for &end in &all {
+                    let sel = Selection { start, end };
+                    assert_eq!(
+                        plain_text(&sel, &doc),
+                        plain_text_from(&sel, &doc, |doc, index, _, _| block_pieces(doc, index)),
+                        "{sel:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A selection in a code block is on one line when its trimmed text
+    /// is not empty and holds no line break.
+    #[test]
+    fn a_selection_in_code_is_on_one_line_when_its_trimmed_text_is() {
+        let doc = crate::doc::load::code_document(None, CODE);
+        let all = positions(&doc);
+        for &start in &all {
+            for &end in &all {
+                let sel = Selection { start, end };
+                let text = plain_text(&sel, &doc);
+                let text = text.trim();
+                assert_eq!(
+                    code_text_on_one_line(&sel, &doc),
+                    Some(!text.is_empty() && !text.contains('\n')),
+                    "{sel:?} {text:?}"
+                );
+            }
+        }
+        let page = markdown::parse("one\n\ntwo\n");
+        let across = Selection {
+            start: ModelPos {
+                block: 0,
+                span: 0,
+                byte: 0,
+            },
+            end: ModelPos {
+                block: 1,
+                span: 0,
+                byte: 1,
+            },
+        };
+        assert_eq!(code_text_on_one_line(&across, &page), None);
+        assert_eq!(
+            code_text_on_one_line(
+                &Selection {
+                    start: across.start,
+                    end: ModelPos {
+                        block: 0,
+                        span: 0,
+                        byte: 2
+                    }
+                },
+                &page
+            ),
+            None,
+            "a paragraph is not a code block"
+        );
+    }
+
+    /// The window of a double click is the line clicked in a code block,
+    /// as the whole list of pieces bounds it, and the word is the same.
+    #[test]
+    fn the_window_of_a_code_line_is_the_one_the_whole_list_gives() {
+        let page =
+            markdown::parse("intro\n\n```rust\nlet a = 1;\n\n  b\n```\n\n|a|b|\n|-|-|\n|c|d|\n");
+        for doc in [crate::doc::load::code_document(None, CODE), page] {
+            for pos in positions(&doc) {
+                assert_eq!(
+                    piece_window(&doc, pos.block, pos.span),
+                    window_by_list(&doc, pos.block, pos.span),
+                    "{pos:?}"
+                );
+            }
+        }
+    }
+
+    /// `all` ends after the last piece of the last block that has text.
+    #[test]
+    fn the_whole_document_ends_where_the_walk_of_all_pieces_ends() {
+        let by_walk = |doc: &Document| {
+            let mut end = None;
+            for index in 0..doc.blocks.len() {
+                for piece in block_pieces(doc, index) {
+                    if let Piece::Addr { span, text } = piece {
+                        end = Some(ModelPos {
+                            block: index,
+                            span,
+                            byte: text.len(),
+                        });
+                    }
+                }
+            }
+            // A last block with no text, a picture or a rule, is taken
+            // whole: the end is its start.
+            let last = doc.blocks.len().checked_sub(1)?;
+            end.map(|end| {
+                if end.block == last {
+                    end
+                } else {
+                    ModelPos {
+                        block: last,
+                        span: 0,
+                        byte: 0,
+                    }
+                }
+            })
+        };
+        for doc in [
+            crate::doc::load::code_document(None, CODE),
+            crate::doc::load::code_document(None, ""),
+            crate::doc::load::code_document(None, "one"),
+            markdown::parse("text\n\n```\ncode\n```\n\n---\n"),
+            markdown::parse("![alt](missing.png)\n"),
+            markdown::parse(""),
+        ] {
+            assert_eq!(all(&doc).map(|sel| sel.end), by_walk(&doc));
+        }
+    }
 
     fn lay_doc_at(source: &str, width: f32) -> (Document, LayoutDoc, FontStore) {
         let doc = markdown::parse(source);
@@ -2030,13 +2427,13 @@ mod tests {
         l: &LayoutDoc,
         doc: &Document,
         fonts: &mut FontStore,
-    ) -> (f32, f32, f32, f32) {
+    ) -> (f32, DocY, f32, f32) {
         let boxes = rects(m, l, doc, fonts);
         assert_eq!(boxes.len(), 1, "one box for {m:?}: {boxes:?}");
         boxes[0]
     }
 
-    fn close(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    fn close(a: (f32, DocY, f32, f32), b: (f32, DocY, f32, f32)) -> bool {
         (a.0 - b.0).abs() < 0.6
             && (a.1 - b.1).abs() < 0.6
             && (a.2 - b.2).abs() < 0.6
@@ -2198,6 +2595,146 @@ mod tests {
         );
     }
 
+    /// A frame paints some lines of a selection: their boxes, read from
+    /// the runs near them, are the boxes the whole layout gives there.
+    #[test]
+    fn the_boxes_near_the_view_are_the_boxes_of_the_whole_selection() {
+        let words: String = (0..3000).map(|n| format!("\"key{n}\": {n}, ")).collect();
+        let code = format!("```\n{words}\n\n\n\nlast line\n```\n");
+        let page: String = (0..120)
+            .map(|n| format!("Paragraph {n} with *lorem* and `more` lorem, said twice.  \n\n"))
+            .collect();
+        for (source, width) in [(code.as_str(), 400.0), (page.as_str(), 300.0)] {
+            let (doc, mut l, mut fonts) = lay_doc_at(source, width);
+            l.index_more();
+            let sel = select_all(&doc);
+            let whole = rects(&sel, &l, &doc, &mut fonts);
+            assert!(whole.len() > 100, "a selection of many lines");
+            let view = 600.0_f32;
+            for top in [0.0, l.height / 3.0, l.height - DocY::from(view)] {
+                let (top, bottom) = (top, top + DocY::from(view));
+                let near = rects_between(&sel, &l, &doc, &mut fonts, top, bottom, view);
+                let painted =
+                    |r: &&(f32, DocY, f32, f32)| r.1 + DocY::from(r.3) > top && r.1 < bottom;
+                assert_eq!(
+                    near.iter().filter(painted).collect::<Vec<_>>(),
+                    whole.iter().filter(painted).collect::<Vec<_>>(),
+                    "at {top}"
+                );
+            }
+        }
+    }
+
+    /// A window a few pixels tall: a small run that opens a heading's
+    /// line is boxed at the line's height, so the runs are read a
+    /// tallest line further than the view, not a view further.
+    #[test]
+    fn a_view_of_a_few_pixels_boxes_a_small_run_on_a_tall_line() {
+        let page: String = (0..300)
+            .map(|n| {
+                format!(
+                    "# `code` heading {n}\n\n{}\n\n",
+                    "Some text. ".repeat(1 + n % 7)
+                )
+            })
+            .collect();
+        let doc = markdown::parse(page.as_str());
+        let cfg = ViewConfig {
+            zoom: 3.0,
+            ..ViewConfig::default()
+        };
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let mut l = layout(
+            &doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &cfg,
+            3000.0,
+        );
+        l.index_more();
+        let sel = select_all(&doc);
+        let whole = rects(&sel, &l, &doc, &mut fonts);
+        let view = 2.0;
+        let margin = metrics::tallest_line(cfg.body_size, cfg.code_size, cfg.zoom).max(view);
+        // The index keeps a run under the buckets, 512 pixels each,
+        // that its own height reaches. The frames are those whose runs
+        // are read from a bucket's edge that a small run ends above and
+        // its line crosses, by more than the view.
+        let mut frames = 0;
+        for run in &l.runs {
+            let own = run.y + DocY::from(metrics::LINE_HEIGHT * run.size);
+            let line = run.y + DocY::from(line_height_at(&l, run));
+            let edge = (own / 512.0).ceil() * 512.0;
+            if edge + DocY::from(view) >= line {
+                continue;
+            }
+            frames += 1;
+            let (top, bottom) = (edge + DocY::from(view), edge + DocY::from(10.0 * view));
+            let near = rects_between(&sel, &l, &doc, &mut fonts, top, bottom, margin);
+            let painted = |r: &&(f32, DocY, f32, f32)| r.1 + DocY::from(r.3) > top && r.1 < bottom;
+            assert_eq!(
+                near.iter().filter(painted).collect::<Vec<_>>(),
+                whole.iter().filter(painted).collect::<Vec<_>>(),
+                "at {top}"
+            );
+        }
+        assert!(frames > 0, "a heading's line crosses a bucket's edge");
+    }
+
+    /// A selection of line breaks alone is boxed from the line before
+    /// its first break, which can be far above the lines a frame paints.
+    #[test]
+    fn the_breaks_far_below_their_first_line_are_boxed_near_the_view() {
+        let blanks = "\n".repeat(400);
+        let (doc, l, mut fonts) = lay_doc(&format!("```\nfirst{blanks}last\n```\n"));
+        let sel = Selection {
+            start: ModelPos {
+                block: 0,
+                span: 0,
+                byte: 5,
+            },
+            end: ModelPos {
+                block: 0,
+                span: 400,
+                byte: 0,
+            },
+        };
+        let whole = rects(&sel, &l, &doc, &mut fonts);
+        assert_eq!(whole.len(), 400);
+        let (top, bottom) = (l.height - 600.0, l.height);
+        let near = rects_between(&sel, &l, &doc, &mut fonts, top, bottom, 600.0);
+        assert_eq!(near, whole);
+    }
+
+    /// A line of megabytes is held whole by the layout, thousands of
+    /// rows. The boxes of a frame shape the rows near the view, not
+    /// each row of the line.
+    #[test]
+    fn the_boxes_of_a_frame_shape_the_rows_near_the_view_alone() {
+        let words: String = (0..6000).map(|n| format!("\"key{n}\": {n}, ")).collect();
+        let (doc, mut l, mut fonts) = lay_doc_at(&format!("```\n{words}\n```\n"), 400.0);
+        l.index_more();
+        let sel = select_all(&doc);
+        let mut every = ShapeCache::default();
+        rects_cached(&sel, &l, &doc, &mut fonts, &mut every);
+        assert!(
+            every.len() > 1000,
+            "the rows end in a space: {}",
+            every.len()
+        );
+        let top = l.height / 2.0;
+        let mut cache = ShapeCache::default();
+        let near = rects_near(&sel, &l, &doc, &mut fonts, &mut cache, top, top + 600.0);
+        assert!(!near.is_empty());
+        assert!(
+            cache.len() < 100,
+            "{} rows shaped for a view of 600 pixels",
+            cache.len()
+        );
+    }
+
     /// On a page the layout holds one screen of, a rebuild of the boxes
     /// looks at the matches of the held paragraphs alone, a few of the
     /// page's, and finds the boxes it finds from every match.
@@ -2280,7 +2817,7 @@ mod tests {
         assert!(
             rects
                 .iter()
-                .any(|(_, (_, y, _, h))| *y < scroll + 600.0 && *y + *h > scroll),
+                .any(|(_, (_, y, _, h))| *y < scroll + 600.0 && *y + DocY::from(*h) > scroll),
             "a box on the screen at {scroll}: {} boxes",
             rects.len()
         );
@@ -2439,9 +2976,9 @@ mod tests {
             "the empty line's box at its left edge"
         );
         assert!(
-            (y1 - (y0 + h0)).abs() < 0.6,
+            (y1 - (y0 + DocY::from(h0))).abs() < 0.6,
             "on the row below: {y1} against {}",
-            y0 + h0
+            y0 + DocY::from(h0)
         );
         assert!((w1 - w0).abs() < 0.6);
     }

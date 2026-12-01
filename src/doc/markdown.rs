@@ -3408,6 +3408,42 @@ mod tests {
         );
     }
 
+    /// The reader slices the source at a definition's start, so the
+    /// parser must give a start on a character boundary (pulldown-cmark
+    /// issue 1142: a tab before the colon, after a definition that ends
+    /// with a character of several bytes).
+    #[test]
+    fn a_tabbed_definition_after_a_combining_accent_opens() {
+        for page in [
+            "%\n:\u{301}\n\t:",
+            "Term\n:é\n\t: x\n",
+            "Term\n:日本\n\t: x\n",
+        ] {
+            assert!(!parse(page).blocks.is_empty(), "{page:?}");
+        }
+    }
+
+    /// pulldown-cmark 0.13.4 panicked on this page (its issue 1084).
+    #[test]
+    fn a_link_definition_in_a_list_item_before_a_line_of_spaces_opens() {
+        let d = parse("- [a]: /url\n      \n- b\n");
+        assert!(!d.blocks.is_empty());
+    }
+
+    #[test]
+    fn a_line_of_spaces_after_a_link_definition_is_blank() {
+        let d = parse("[a]: /url\n    \ntext\n");
+        let texts: Vec<String> = d
+            .blocks
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Paragraph { spans } => spans.iter().map(|s| s.text(&d.source)).collect(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["text".to_string()]);
+    }
+
     #[test]
     fn a_definition_of_two_paragraphs_keeps_both_indented() {
         let d = parse("Term\n: definition\n\n    more indented\n\nAfter.\n");

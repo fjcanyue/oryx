@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use crate::doc::images::MediaCache;
 use crate::doc::model::{BlockKind, Document};
-use crate::layout::{DecoRect, LayoutDoc};
+use crate::layout::{DecoRect, DocY, LayoutDoc};
 use crate::style::fonts::FontStore;
 use crate::style::theme::Theme;
 
-pub fn clamp(y: f32, doc_height: f32, viewport_h: f32) -> f32 {
-    y.clamp(0.0, (doc_height - viewport_h).max(0.0))
+pub fn clamp(y: DocY, doc_height: DocY, viewport_h: f32) -> DocY {
+    y.clamp(0.0, (doc_height - DocY::from(viewport_h)).max(0.0))
 }
 
 /// How often the edge scroll of a selection drag advances the view: the
@@ -127,12 +127,13 @@ impl EdgeScroll {
 
 /// The source offset of what stands at the top of the view: the start
 /// of the block there, and inside a code block whose lines are the
-/// source's own, the start of the line there. A code or text file is
-/// one such block, so its place is a line, not the top of the file.
+/// source's own, the start of the line there, or of the piece there in
+/// a line longer than `LONG_LINE`. A code or text file is one such
+/// block, so its place is a line, not the top of the file.
 /// The block is looked up on the page, not in the order of the source:
 /// a footnote definition stands at the end of the page, and the blocks
 /// of a closed details group are not on it.
-pub fn top_offset(lay: &LayoutDoc, doc: &Document, scroll_y: f32) -> usize {
+pub fn top_offset(lay: &LayoutDoc, doc: &Document, scroll_y: DocY) -> usize {
     let at = lay
         .block_at(scroll_y + 1.0)
         .filter(|&index| index < doc.blocks.len());
@@ -141,22 +142,39 @@ pub fn top_offset(lay: &LayoutDoc, doc: &Document, scroll_y: f32) -> usize {
     };
     let block = &doc.blocks[index];
     if let BlockKind::CodeBlock { lines, .. } = &block.kind {
-        let line = lay
-            .code_line_at(index, lines.len(), scroll_y + 1.0)
-            .and_then(|line| lines.line_range(line));
-        if let Some(range) = line {
-            return range.start;
+        let place = lay
+            .code_place_at(index, lines.len(), scroll_y + 1.0)
+            .and_then(|(line, byte)| Some(lines.line_range(line)?.start + byte));
+        if let Some(offset) = place {
+            return offset;
         }
     }
     block.range.start
 }
 
+/// The line of a code block an offset stands on and the offset's byte
+/// in it, for a block whose lines are the source's own.
+fn line_place(doc: &Document, block: usize, offset: usize) -> Option<(usize, usize)> {
+    let BlockKind::CodeBlock { lines, .. } = &doc.blocks[block].kind else {
+        return None;
+    };
+    let line = lines
+        .row_at(&doc.source, offset)?
+        .min(lines.len().checked_sub(1)?);
+    let start = lines.line_range(line)?.start;
+    Some((line, offset.saturating_sub(start)))
+}
+
 /// Where a source offset stands on the page, the inverse of
 /// `top_offset`: the top of its block, or of its line inside a code
-/// block whose lines answer for a source offset. None before the pass
-/// places the block.
-pub fn offset_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<f32> {
+/// block whose lines answer for a source offset, or of its piece in a
+/// line longer than `LONG_LINE`. None before the pass places the
+/// block.
+pub fn offset_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<DocY> {
     let block = doc.block_at_offset(offset)?;
+    if let Some((line, byte)) = line_place(doc, block, offset) {
+        return lay.approx_top_at(block, line, byte);
+    }
     let line = match &doc.blocks[block].kind {
         BlockKind::CodeBlock { lines, .. } if !lines.is_empty() => lines
             .row_at(&doc.source, offset)
@@ -168,9 +186,13 @@ pub fn offset_top(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<f32>
 
 /// The top and the bottom of what `offset_top` answers for: the block
 /// of a source offset, or its line inside a code block whose lines
-/// answer for a source offset. None before the pass places the block.
-pub fn offset_span(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<Range<f32>> {
+/// answer for a source offset, or its piece in a line longer than
+/// `LONG_LINE`. None before the pass places the block.
+pub fn offset_span(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<Range<DocY>> {
     let block = doc.block_at_offset(offset)?;
+    if let Some((line, byte)) = line_place(doc, block, offset) {
+        return lay.code_span_at(block, line, byte);
+    }
     if let BlockKind::CodeBlock { lines, .. } = &doc.blocks[block].kind {
         if let Some(row) = lines.row_at(&doc.source, offset) {
             let line = row.min(lines.len().saturating_sub(1));
@@ -184,6 +206,78 @@ pub fn offset_span(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<Ran
     lay.block_span(block)
 }
 
+/// The source bytes of the piece holding `offset`, in a code line
+/// longer than `LONG_LINE`. None for any other place.
+pub fn offset_piece(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<(usize, usize)> {
+    let block = doc.block_at_offset(offset)?;
+    let (line, byte) = line_place(doc, block, offset)?;
+    let piece = lay.code_piece_at(block, line, byte)?;
+    let start = offset - byte;
+    Some((start + piece.start, start + piece.end))
+}
+
+/// The source bytes of the pieces around `offset` in a code line longer
+/// than `LONG_LINE`: the piece holding it, `before` pieces above and
+/// `after` below, within the line. None for any other place.
+pub fn pieces_around(
+    lay: &LayoutDoc,
+    doc: &Document,
+    offset: usize,
+    before: usize,
+    after: usize,
+) -> Option<Range<usize>> {
+    let block = doc.block_at_offset(offset)?;
+    let (line, byte) = line_place(doc, block, offset)?;
+    let start = offset - byte;
+    let mut piece = lay.code_piece_at(block, line, byte)?;
+    for _ in 0..before {
+        if piece.start == 0 {
+            break;
+        }
+        piece.start = lay.code_piece_at(block, line, piece.start - 1)?.start;
+    }
+    for _ in 0..after {
+        let next = lay.code_piece_at(block, line, piece.end)?;
+        if next.end <= piece.end {
+            break;
+        }
+        piece.end = next.end;
+    }
+    Some(start + piece.start..start + piece.end)
+}
+
+/// The source offset at `share` of a file of one block of lines, from 0
+/// at its start to 1 at its end: the start of the line there, or of
+/// the piece there in a line longer than `LONG_LINE`. While such a file
+/// is measured, the scrollbar's thumb stands for a share of its bytes,
+/// since the height of the page is not known yet. Zero for any other
+/// document.
+pub fn offset_at_share(lay: &LayoutDoc, doc: &Document, share: f32) -> usize {
+    let Some(BlockKind::CodeBlock { lines, .. }) = doc.blocks.first().map(|b| &b.kind) else {
+        return 0;
+    };
+    let len = doc.source.len();
+    let at = ((len as f64 * f64::from(share.clamp(0.0, 1.0))) as usize).min(len);
+    let Some(row) = lines.row_at(&doc.source, at) else {
+        return 0;
+    };
+    let row = row.min(lines.len().saturating_sub(1));
+    let Some(line) = lines.line_range(row) else {
+        return 0;
+    };
+    let byte = at.clamp(line.start, line.end) - line.start;
+    match lay.code_piece_at(0, row, byte) {
+        Some(piece) => line.start + piece.start,
+        None => line.start,
+    }
+}
+
+/// The share of the file's bytes that stand before `offset`.
+pub fn share_of_offset(doc: &Document, offset: usize) -> f32 {
+    let len = doc.source.len().max(1);
+    (offset.min(len) as f64 / len as f64) as f32
+}
+
 /// What stands at the top of a view, kept so that a new layout of the
 /// same text shows it there again: after a zoom step, a new width or a
 /// new font, the page above the view has another height, and the
@@ -195,13 +289,18 @@ pub struct TopPlace {
     pub offset: usize,
     /// How far under the top of that block or line the top edge of the
     /// view stood.
-    above: f32,
+    above: DocY,
     /// The height of that block or line in the layout the place was
     /// taken from.
-    height: f32,
+    height: DocY,
     /// The heights are those of the whole block, since its line did
     /// not hold the top edge.
     whole: bool,
+    /// The source bytes of the piece at `offset`, in a line longer than
+    /// `LONG_LINE`. An edit cuts again the pieces it touches, and a new
+    /// pass cuts the line from its start: the new layout can hold
+    /// other pieces of the same text.
+    piece: Option<(usize, usize)>,
 }
 
 impl TopPlace {
@@ -209,10 +308,10 @@ impl TopPlace {
     /// of the file and inside the margin above the first block, where
     /// the distance itself is the place, and before the pass has placed
     /// a block.
-    pub fn of(lay: &LayoutDoc, doc: &Document, scroll_y: f32) -> Option<TopPlace> {
+    pub fn of(lay: &LayoutDoc, doc: &Document, scroll_y: DocY) -> Option<TopPlace> {
         let offset = top_offset(lay, doc, scroll_y);
         let block = doc.block_at_offset(offset)?;
-        let holds = |span: &Range<f32>| span.start <= scroll_y + 1.0 && scroll_y <= span.end;
+        let holds = |span: &Range<DocY>| span.start <= scroll_y + 1.0 && scroll_y <= span.end;
         let (span, whole) = match offset_span(lay, doc, offset).filter(holds) {
             Some(span) => (span, false),
             None => (lay.block_span(block)?, true),
@@ -225,6 +324,7 @@ impl TopPlace {
             above: (scroll_y - span.start).max(0.0),
             height: span.end - span.start,
             whole,
+            piece: offset_piece(lay, doc, offset).filter(|_| !whole),
         })
     }
 
@@ -233,7 +333,24 @@ impl TopPlace {
     /// top edge. A layout that left the block as it was answers the
     /// scroll the place was taken at. None before the pass places the
     /// block.
-    pub fn scroll(&self, lay: &LayoutDoc, doc: &Document) -> Option<f32> {
+    ///
+    /// In a long line whose pieces are not those the place was taken
+    /// from, the byte that stood at the top edge is placed again: the
+    /// same share of the piece's bytes as of its height, in the old
+    /// piece and in the new one.
+    pub fn scroll(&self, lay: &LayoutDoc, doc: &Document) -> Option<DocY> {
+        if let Some((from, to)) = self.piece.filter(|_| self.height > 0.0) {
+            let share = (self.above / self.height).clamp(0.0, 1.0);
+            let byte = (from + ((to - from) as DocY * share) as usize).min(to.saturating_sub(1));
+            match offset_piece(lay, doc, byte) {
+                Some(piece) if piece != (from, to) => {
+                    let span = offset_span(lay, doc, byte)?;
+                    let share = (byte - piece.0) as DocY / (piece.1 - piece.0).max(1) as DocY;
+                    return Some(span.start + (span.end - span.start) * share);
+                }
+                _ => {}
+            }
+        }
         let span = if self.whole {
             lay.block_span(doc.block_at_offset(self.offset)?)?
         } else {
@@ -269,6 +386,17 @@ pub fn source_row(doc: &Document, block: usize, offset: usize) -> usize {
     doc.source[start..end].matches('\n').count()
 }
 
+/// The top of the row `source_row` answers for an offset, from the
+/// block table: its line's, or its piece's in a line longer than
+/// `LONG_LINE`.
+pub fn table_row_top(lay: &LayoutDoc, doc: &Document, block: usize, offset: usize) -> Option<DocY> {
+    let row = source_row(doc, block, offset);
+    match line_place(doc, block, offset) {
+        Some((line, byte)) if line == row => lay.approx_top_at(block, line, byte),
+        _ => lay.approx_top(block, row),
+    }
+}
+
 /// How far under the top of the view a landing stands its block, when
 /// `below` was asked for a line inside it that draws no row of its own,
 /// an image's or a rule's. A block that would run past the bottom edge
@@ -280,9 +408,9 @@ pub fn fitted_below(
     lay: &LayoutDoc,
     doc: &Document,
     offset: usize,
-    below: f32,
+    below: DocY,
     view_h: f32,
-) -> f32 {
+) -> DocY {
     let Some(block) = doc.block_at_offset(offset) else {
         return below;
     };
@@ -302,7 +430,13 @@ pub fn fitted_below(
 /// block drawn as rows of text, whose exact row the frame finds once
 /// the slide draws it (`caret::line_top`); None for a blank line, for
 /// the other blocks, and before the pass places the block.
-pub fn line_estimate(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<f32> {
+pub fn line_estimate(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<DocY> {
+    // A code block is none of the blocks estimated below. Said before
+    // the search for the line's ends, which would read a file of one
+    // line whole.
+    if doc.is_one_code_block() {
+        return None;
+    }
     let source = &doc.source;
     // A remembered offset may fall inside a character after an edit.
     let mut offset = offset.min(source.len());
@@ -331,16 +465,16 @@ pub fn line_estimate(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<f
         return None;
     }
     let span = lay.block_span(index)?;
-    let share = start.saturating_sub(block.range.start) as f32 / block.range.len().max(1) as f32;
+    let share = start.saturating_sub(block.range.start) as DocY / block.range.len().max(1) as DocY;
     Some(span.start + share.min(1.0) * (span.end - span.start))
 }
 
 /// A top the edge already cut keeps its height.
-fn fit(below: f32, block_h: f32, view_h: f32) -> f32 {
+fn fit(below: DocY, block_h: DocY, view_h: f32) -> DocY {
     if below <= 0.0 {
         return below;
     }
-    below.min((view_h - block_h).max(0.0))
+    below.min((DocY::from(view_h) - block_h).max(0.0))
 }
 
 /// The offset a frame paints the page at: the scroll position floored
@@ -349,7 +483,7 @@ fn fit(below: f32, block_h: f32, view_h: f32) -> f32 {
 /// scroll accumulates them; the frame reads this once and hands it to
 /// every path, the direct paint, the band, its slice and the overlays,
 /// so no two frames of one position land a pixel apart.
-pub fn frame_offset(scroll_y: f32) -> f32 {
+pub fn frame_offset(scroll_y: DocY) -> DocY {
     scroll_y.floor()
 }
 
@@ -359,7 +493,7 @@ pub const SETTLE: Duration = Duration::from_millis(150);
 /// A scroll position held while the pass streams is restorable once the
 /// placed document is tall enough to show it, which is exactly when
 /// clamping leaves it alone.
-pub fn reached(target: f32, doc_height: f32, viewport_h: f32) -> bool {
+pub fn reached(target: DocY, doc_height: DocY, viewport_h: f32) -> bool {
     clamp(target, doc_height, viewport_h) >= target
 }
 
@@ -376,13 +510,13 @@ pub struct BottomHold {
     held: bool,
     /// Where the jump left the view. Nothing moves it while the hold
     /// stands, so a different position means the reader took over.
-    seated: f32,
+    seated: DocY,
 }
 
 impl BottomHold {
     /// Records a jump that landed at `seated`. Against a complete pass
     /// the bottom is the document's own and nothing is held.
-    pub fn take(&mut self, seated: f32, pass_complete: bool) {
+    pub fn take(&mut self, seated: DocY, pass_complete: bool) {
         self.held = !pass_complete;
         self.seated = seated;
     }
@@ -391,11 +525,17 @@ impl BottomHold {
         self.held = false;
     }
 
+    /// Whether a jump to the bottom waits for the pass to end with the
+    /// view still where the jump left it: the hold `settle` would spend.
+    pub fn held_at(&self, scroll_y: DocY) -> bool {
+        self.held && scroll_y == self.seated
+    }
+
     /// Whether this slice must seat the view on the completed
     /// document's bottom, which spends the hold. A view that has moved
     /// since the jump belongs to the reader again and releases the
     /// hold unspent.
-    pub fn settle(&mut self, scroll_y: f32, pass_complete: bool) -> bool {
+    pub fn settle(&mut self, scroll_y: DocY, pass_complete: bool) -> bool {
         if !self.held {
             return false;
         }
@@ -418,14 +558,24 @@ pub fn defer_relayout(last_pass: Duration, slice: Duration) -> bool {
     last_pass > slice
 }
 
+/// Whether a resize that has held still lays the page out again, for
+/// a layout made at `laid_width` and a page that is now `avail` wide.
+/// A layout is made for a width, so a new height alone lays nothing
+/// out; a comic's page states carry the height and drop their own
+/// layout. `avail` is None for a window with no size, which no frame
+/// draws.
+pub fn relayout_after_resize(laid_width: f32, avail: Option<f32>) -> bool {
+    avail.is_some_and(|avail| avail != laid_width)
+}
+
 /// Painted pixels for `[y_top, y_top + height)` at full window width,
 /// covering the viewport plus two viewport heights above and below.
 pub struct BandCache {
     pub pixels: Vec<u32>,
-    pub y_top: f32,
+    pub y_top: DocY,
     pub width: u32,
     pub height: u32,
-    pub doc_height: f32,
+    pub doc_height: DocY,
     /// Painted while the layout could not slide its window: the pass
     /// was inside a code block, so lines of the band may be missing,
     /// and the line numbers under the top of the block are.
@@ -445,16 +595,13 @@ impl BandCache {
         media: &mut MediaCache,
         extra: &[DecoRect],
         numbers: Option<crate::style::theme::Rgba>,
-        scroll_y: f32,
+        scroll_y: DocY,
         width: u32,
         viewport_h: u32,
     ) -> BandCache {
         let height = viewport_h * 5;
         let doc_height = layout.height;
-        let max_top = (doc_height - height as f32).max(0.0);
-        let y_top = (scroll_y - (2 * viewport_h) as f32)
-            .clamp(0.0, max_top)
-            .floor();
+        let y_top = BandCache::top(scroll_y, viewport_h, doc_height);
         let pixels = super::band_numbered(
             layout, doc, theme, fonts, media, extra, numbers, y_top, width, height,
         );
@@ -468,14 +615,24 @@ impl BandCache {
         }
     }
 
+    /// The top of a band painted for a view at `scroll_y`: two views
+    /// above it, and never above the document's top nor less than five
+    /// views above its end.
+    pub fn top(scroll_y: DocY, viewport_h: u32, doc_height: DocY) -> DocY {
+        let max_top = (doc_height - (viewport_h * 5) as DocY).max(0.0);
+        (scroll_y - (2 * viewport_h) as DocY)
+            .clamp(0.0, max_top)
+            .floor()
+    }
+
     /// True when the viewport nears a band edge that is not a document edge.
-    pub fn needs_repaint(&self, scroll_y: f32, viewport_h: f32) -> bool {
-        let bottom = self.y_top + self.height as f32;
-        let view_bottom = scroll_y + viewport_h;
+    pub fn needs_repaint(&self, scroll_y: DocY, viewport_h: f32) -> bool {
+        let bottom = self.y_top + self.height as DocY;
+        let view_bottom = scroll_y + DocY::from(viewport_h);
         if scroll_y < self.y_top || view_bottom > bottom {
             return true;
         }
-        let margin = viewport_h * 0.5;
+        let margin = DocY::from(viewport_h) * 0.5;
         (scroll_y - self.y_top < margin && self.y_top > 0.0)
             || (bottom - view_bottom < margin && bottom < self.doc_height)
     }
@@ -489,7 +646,7 @@ impl BandCache {
     }
 
     /// The viewport slice at `scroll_y`, without repainting.
-    pub fn view(&self, scroll_y: f32, viewport_h: u32) -> &[u32] {
+    pub fn view(&self, scroll_y: DocY, viewport_h: u32) -> &[u32] {
         let offset_rows =
             (((scroll_y - self.y_top).max(0.0)) as u32).min(self.height.saturating_sub(viewport_h));
         let start = (offset_rows * self.width) as usize;
@@ -552,6 +709,63 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The share of a file and its offset: the start of the line at
+    /// that share of the bytes, the start of the piece in a very long
+    /// line, and back within a line's or a piece's worth.
+    #[test]
+    fn a_share_of_a_file_is_an_offset_and_back() {
+        use crate::doc::load;
+        let dir = std::env::temp_dir().join("oryx-share");
+        std::fs::create_dir_all(&dir).unwrap();
+        let long: String = (0..20_000).map(|i| format!("word{i} ")).collect();
+        let text = format!(
+            "{}{long}\n{}",
+            "a short line\n".repeat(2_000),
+            "the end\n".repeat(500)
+        );
+        let path = dir.join("share.txt");
+        std::fs::write(&path, &text).unwrap();
+        let doc = load::open(&path, None).unwrap().document;
+        let mut fonts = crate::style::fonts::FontStore::new();
+        let mut media = crate::doc::images::MediaCache::offline(std::path::PathBuf::from("."));
+        let lay = crate::layout::layout(
+            &doc,
+            &crate::style::theme::Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &crate::layout::ViewConfig::default(),
+            800.0,
+        );
+        assert_eq!(offset_at_share(&lay, &doc, 0.0), 0);
+        assert_eq!(offset_at_share(&lay, &doc, -1.0), 0);
+        // The end: the last line's start.
+        let last = offset_at_share(&lay, &doc, 1.0);
+        assert!(
+            text[last..].starts_with("the end") && text.len() - last <= 8,
+            "{last}"
+        );
+        // Among the short lines: a line's start.
+        let at = offset_at_share(&lay, &doc, 0.05);
+        assert!(at > 0 && text[at..].starts_with("a short line") && &text[at - 1..at] == "\n");
+        // Inside the long line: a piece's start, within 8 KB.
+        let line_start = "a short line\n".len() * 2_000;
+        for share in [0.3_f32, 0.5, 0.7] {
+            let at = offset_at_share(&lay, &doc, share);
+            let aimed = (text.len() as f32 * share) as usize;
+            assert!(
+                at > line_start && at <= aimed && aimed - at <= 8192,
+                "{share}: {at}"
+            );
+            assert_eq!(pieces_around(&lay, &doc, at, 0, 0).unwrap().start, at);
+            let back = share_of_offset(&doc, at);
+            assert!(
+                (back - share).abs() < 8192.0 / text.len() as f32 + 1e-4,
+                "{share} {back}"
+            );
+        }
+        assert_eq!(share_of_offset(&doc, text.len() + 5), 1.0);
     }
 
     #[test]
@@ -623,7 +837,7 @@ mod tests {
         let source = paragraphs(60);
         let doc = crate::doc::markdown::parse(source.as_str());
         let lay = lay_at(&doc, 1.0, 700.0);
-        for scroll in [120.0_f32, 1234.5, 3000.25, lay.height - 600.0] {
+        for scroll in [120.0, 1234.5, 3000.25, lay.height - 600.0] {
             let place = TopPlace::of(&lay, &doc, scroll).expect("a block stands at the top");
             assert_eq!(place.scroll(&lay, &doc), Some(scroll));
         }
@@ -927,6 +1141,92 @@ mod tests {
         );
     }
 
+    /// `line_estimate` as it read every document before a document of
+    /// one code block answered without the search: the reference of
+    /// the test below.
+    fn estimate_by_search(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<DocY> {
+        let source = &doc.source;
+        let mut offset = offset.min(source.len());
+        while !source.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let start = source[..offset].rfind('\n').map_or(0, |at| at + 1);
+        let end = source[offset..]
+            .find('\n')
+            .map_or(source.len(), |at| offset + at);
+        if source[start..end].trim().is_empty() {
+            return None;
+        }
+        let index = doc.block_at_offset(end)?;
+        let block = &doc.blocks[index];
+        let rows = matches!(
+            block.kind,
+            BlockKind::Heading { .. }
+                | BlockKind::Paragraph { .. }
+                | BlockKind::ListItem { .. }
+                | BlockKind::Table { .. }
+                | BlockKind::FootnoteDef { .. }
+                | BlockKind::Summary { .. }
+        );
+        if !rows {
+            return None;
+        }
+        let span = lay.block_span(index)?;
+        let share =
+            start.saturating_sub(block.range.start) as DocY / block.range.len().max(1) as DocY;
+        Some(span.start + share.min(1.0) * (span.end - span.start))
+    }
+
+    #[test]
+    fn the_estimate_of_a_line_is_the_one_the_search_gave() {
+        let code = "fn a() {}\n\n  \nlet é = 1;\nlast";
+        let docs = [
+            load::code_document(Some("rust"), code),
+            load::code_document(None, ""),
+            load::text_document(code),
+            load::text_document("one line and no break"),
+            load::text_document("a\n\n\n"),
+            crate::doc::markdown::parse("```rust\nlet a = 1;\n\nlet b = 2;\n```\n"),
+            crate::doc::markdown::parse(
+                "# Title\n\nA paragraph\nof two lines.\n\n```\ncode\n```\n\n- item\n\n| a |\n|---|\n| b |\n",
+            ),
+        ];
+        for doc in &docs {
+            let lay = lay_of(doc);
+            for offset in 0..=doc.source.len() + 1 {
+                assert_eq!(
+                    line_estimate(&lay, doc, offset),
+                    estimate_by_search(&lay, doc, offset),
+                    "offset {offset} of {:?}",
+                    &doc.source[..]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_estimate_in_a_file_of_one_line_does_not_read_the_line() {
+        let text = "word ".repeat(1 << 20);
+        let doc = load::text_document(&text);
+        let lay = LayoutDoc::default();
+        let at = text.len() / 2;
+        // The cost of reading the line once, the measure of the bound.
+        let clock = std::time::Instant::now();
+        for _ in 0..4 {
+            assert_eq!(std::hint::black_box(&text[..]).rfind('\n'), None);
+        }
+        let once = clock.elapsed() / 4;
+        let clock = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(line_estimate(&lay, &doc, std::hint::black_box(at)), None);
+        }
+        let asked = clock.elapsed();
+        assert!(
+            asked < once * 10,
+            "a hundred estimates cost {asked:?}, and reading the line once {once:?}"
+        );
+    }
+
     #[test]
     fn an_offset_inside_a_character_answers_the_estimate_of_its_line() {
         let source = "Before.\n\néé and words\n\nAfter.\n";
@@ -1063,7 +1363,14 @@ mod tests {
         assert!(defer_relayout(Duration::from_secs(5), slice));
     }
 
-    fn band(y_top: f32, height: u32, doc_height: f32) -> BandCache {
+    #[test]
+    fn a_settled_resize_lays_the_page_out_again_for_a_new_width_alone() {
+        assert!(relayout_after_resize(800.0, Some(640.0)));
+        assert!(!relayout_after_resize(800.0, Some(800.0)), "a new height");
+        assert!(!relayout_after_resize(800.0, None), "a window with no size");
+    }
+
+    fn band(y_top: DocY, height: u32, doc_height: DocY) -> BandCache {
         BandCache {
             pixels: Vec::new(),
             y_top,

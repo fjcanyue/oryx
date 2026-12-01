@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::doc::load::{self, FileKind};
+use crate::layout::DocY;
 use crate::paint::painter::Painter;
 use crate::style::fonts::BODY_FAMILY;
 use crate::style::theme::{Rgba, Theme, Ui};
@@ -1009,7 +1010,13 @@ impl Sidebar {
     /// top, or None when the list fits its viewport.
     pub fn thumb(&self, outline: &OutlineTree) -> Option<(f32, f32)> {
         let (scroll, content_h) = self.list_extent(outline);
-        scrollbar::thumb(content_h, self.list_h, scroll, self.list_h, 1.0)
+        scrollbar::thumb(
+            DocY::from(content_h),
+            self.list_h,
+            DocY::from(scroll),
+            self.list_h,
+            1.0,
+        )
     }
 
     /// Records what the mouse rests on at panel coordinates: a row of
@@ -1048,13 +1055,15 @@ impl Sidebar {
             return;
         };
         let (_, content_h) = self.list_extent(outline);
+        // A list's scroll is a screen value and stays f32. A long list
+        // can pass 2^24 px, which length_f32 refuses.
         let scroll = scrollbar::scroll_for_thumb(
             y - (PAD + CAPTION_H) - grab,
             th,
             self.list_h,
-            content_h,
+            DocY::from(content_h),
             self.list_h,
-        );
+        ) as f32;
         match self.tab {
             Tab::Files if self.search.active() => self.search.scroll = scroll,
             Tab::Files => self.scroll = scroll,

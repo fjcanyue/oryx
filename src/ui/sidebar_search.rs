@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::input::method::Shown;
 use crate::paint::painter::Painter;
 use crate::style::fonts::{BODY_FAMILY, CODE_FAMILY};
 use crate::style::theme::Theme;
@@ -88,6 +89,10 @@ pub struct SidebarSearchState {
     /// Where each query's text was last drawn, for the mouse.
     pub file_view: FieldView,
     pub content_view: FieldView,
+    /// What an input method is composing in the query field while the
+    /// field has the keys: its text and the input method's cursor, set
+    /// by each frame that draws one. None draws no composing box.
+    pub composing: Option<(String, Option<(usize, usize)>)>,
 }
 
 impl Default for SidebarSearchState {
@@ -112,6 +117,7 @@ impl SidebarSearchState {
             collapsed: HashSet::new(),
             file_view: FieldView::default(),
             content_view: FieldView::default(),
+            composing: None,
         }
     }
 
@@ -356,6 +362,10 @@ pub fn absolute(root: &Path, relative: &str) -> PathBuf {
 
 /// Draws the search chrome below the captions: the query field, and
 /// beside it in the content view the regex toggle.
+///
+/// With an input method composing in the field (`composing`), which
+/// comes only while the field has the keys, the field draws the text in
+/// a box at its caret, in either mode, and no caret of its own.
 pub fn draw_field_row(
     painter: &mut Painter,
     theme: &Theme,
@@ -374,6 +384,10 @@ pub fn draw_field_row(
         FilesView::ContentSearch => state.content_view.window.start,
         _ => state.file_view.window.start,
     };
+    let shown = state.composing.as_ref().map(|(text, cursor)| Shown {
+        text,
+        cursor: *cursor,
+    });
     let view = draw_field(
         painter,
         theme,
@@ -382,9 +396,10 @@ pub fn draw_field_row(
         fy + 5.0,
         fw - 6.0,
         placeholder,
-        owns_keys,
-        /* caret_lit */ true,
+        owns_keys || shown.is_some(),
+        shown.is_none(),
         previous_start,
+        shown,
     );
     match state.view {
         FilesView::ContentSearch => {

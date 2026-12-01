@@ -8,9 +8,11 @@ use std::time::Instant;
 use winit::keyboard::{Key, NamedKey};
 
 use crate::input::DOUBLE_CLICK;
+use crate::layout::DocY;
 use crate::paint::painter::Painter;
 use crate::style::fonts::BODY_FAMILY;
 use crate::style::theme::{self, Rgba, Theme};
+use crate::ui::compose;
 use crate::ui::overlay::{self, inside, Action, Overlay, OverlayResult, PanelDrag};
 use crate::ui::scrollbar;
 use crate::ui::textfield::TextField;
@@ -145,9 +147,9 @@ impl ThemeBrowser {
     fn thumb(&self) -> Option<(f32, f32)> {
         let list_h = self.geometry.list_h;
         scrollbar::thumb(
-            self.rows.len() as f32 * ROW_H,
+            DocY::from(self.rows.len() as f32 * ROW_H),
             list_h,
-            self.scroll,
+            DocY::from(self.scroll),
             list_h,
             1.0,
         )
@@ -159,13 +161,14 @@ impl ThemeBrowser {
             return;
         };
         let list_h = self.geometry.list_h;
+        // A list's scroll is a screen value and stays f32.
         self.scroll = scrollbar::scroll_for_thumb(
             y - self.geometry.list_top - grab,
             th,
             list_h,
-            self.rows.len() as f32 * ROW_H,
+            DocY::from(self.rows.len() as f32 * ROW_H),
             list_h,
-        );
+        ) as f32;
     }
 
     fn select(&mut self, index: usize) {
@@ -369,6 +372,47 @@ impl ThemeBrowser {
 impl Overlay for ThemeBrowser {
     fn field_has_keys(&self) -> bool {
         self.renaming.is_some()
+    }
+
+    fn field_takes_text(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    fn caret_area(&self) -> Option<[f32; 4]> {
+        let (_, field) = self.renaming.as_ref()?;
+        if self.rename_offsets.is_empty() {
+            return None;
+        }
+        // The bar `draw` fills, from the box and the offsets it kept.
+        let (x, y, _, _) = self.rename_rect;
+        let caret = field.caret_offset(&self.rename_offsets);
+        Some([x + 5.0 + caret + 1.5, y + 5.0, 1.5, 17.0])
+    }
+
+    fn compose_spot(&self, theme: &Theme) -> Option<compose::Spot<'static>> {
+        let [x, _, _, _] = self.caret_area()?;
+        // The rename field as `draw` fills it, and its text's top.
+        let (left, top, width, height) = self.rename_rect;
+        // A field cut by the list's edge is clipped there, and the box
+        // is drawn after the list, with no clip.
+        let list = self.geometry.list_top..=self.geometry.list_top + self.geometry.list_h;
+        if !list.contains(&top) || !list.contains(&(top + height)) {
+            return None;
+        }
+        Some(compose::Spot {
+            x,
+            top: top + 3.0,
+            height: 21.0,
+            text_top: top + 4.0,
+            room: (left + 2.0, left + width - 2.0),
+            family: BODY_FAMILY,
+            size: 15.0,
+            weight: 400,
+            // The field's own background, so the box has an edge.
+            bg: theme.ui.overlay_bg,
+            fg: theme.ui.overlay_fg,
+            edged: true,
+        })
     }
 
     fn draw(&mut self, painter: &mut Painter, theme: &Theme, caret_lit: bool) {
@@ -866,10 +910,82 @@ mod tests {
         let mut browser = ThemeBrowser::new(vec![dir.clone()], None, "mine");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!browser.field_has_keys(), "the list alone");
+        assert!(!browser.field_takes_text(), "the list alone");
         browser.start_rename(0, "mine".to_string());
         assert!(browser.field_has_keys(), "the rename field open");
+        assert!(browser.field_takes_text(), "a name is text");
         browser.key(&Key::Named(NamedKey::Escape), false, false);
         assert!(!browser.field_has_keys(), "the rename field closed");
+        assert!(!browser.field_takes_text(), "the rename field closed");
+    }
+
+    /// The box of an input method's composing text goes at the rename
+    /// field's caret, inside the field as it was last painted. The list
+    /// alone, and a field not painted yet, have no place for it.
+    #[test]
+    fn the_composing_box_of_the_rename_field_is_at_its_caret_inside_the_field() {
+        let dir = temp_dir("rename-compose");
+        std::fs::write(
+            dir.join("mine.toml"),
+            "[surface]\nbackground = \"#282a36\"\n",
+        )
+        .unwrap();
+        let mut browser = ThemeBrowser::new(vec![dir.clone()], None, "mine");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        drawn(&mut browser, &mut fonts, 600, 400);
+        assert!(browser.compose_spot(&theme).is_none(), "the list alone");
+        browser.start_rename(0, "mine".to_string());
+        assert!(browser.compose_spot(&theme).is_none(), "not painted yet");
+        drawn(&mut browser, &mut fonts, 600, 400);
+        let spot = browser.compose_spot(&theme).expect("the field is painted");
+        let caret = browser.caret_area().unwrap();
+        let (x, y, w, h) = browser.rename_rect;
+        assert_eq!(spot.x, caret[0], "at the caret");
+        assert!(
+            spot.top >= y && spot.top + spot.height <= y + h,
+            "inside the field"
+        );
+        assert!(spot.top <= caret[1] && spot.top + spot.height >= caret[1] + caret[3]);
+        assert!(
+            spot.room.0 >= x && spot.room.1 <= x + w,
+            "its room is the field"
+        );
+        assert_eq!(
+            (spot.family, spot.size),
+            (BODY_FAMILY, 15.0),
+            "the field's face"
+        );
+        assert!(spot.edged, "the field's own color, with an edge");
+    }
+
+    /// A rename field cut by the list's edge is clipped there, and a
+    /// box drawn after the list would stand over the header: such a
+    /// field has no place for the composing box.
+    #[test]
+    fn a_rename_field_cut_by_the_lists_edge_has_no_composing_box() {
+        let mut browser = long_browser("rename-cut", "theme-00");
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        drawn(&mut browser, &mut fonts, 600, 400);
+        browser.start_rename(0, "theme-00".to_string());
+        browser.scroll = 0.0;
+        drawn(&mut browser, &mut fonts, 600, 400);
+        assert!(
+            browser.compose_spot(&theme).is_some(),
+            "the row whole in the list"
+        );
+        browser.scroll = ROW_H / 2.0;
+        drawn(&mut browser, &mut fonts, 600, 400);
+        assert!(
+            browser.rename_rect.1 < browser.geometry.list_top,
+            "the field is cut"
+        );
+        assert!(
+            browser.compose_spot(&theme).is_none(),
+            "no box over the header"
+        );
     }
 
     /// Forty themes in a folder, the browser open on one of them.

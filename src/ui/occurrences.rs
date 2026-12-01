@@ -3,9 +3,15 @@
 //! or a text on one line selected by a drag, a Shift+click or the
 //! keyboard, wherever it appears. The set is found once per selection,
 //! when it has settled, and lives exactly as long as that selection.
+//! In a document that is one code block (a code file, a text file, the
+//! source view) the matches are those of the text the layout holds,
+//! searched again when the rectangles are built on other text: only
+//! that text is drawn, and a scan of a huge file at each selection is
+//! felt.
 
 use crate::doc::model::{BlockKind, Document};
-use crate::ui::search;
+use crate::layout::DocY;
+use crate::ui::search::{self, LinePart};
 use crate::ui::selection::{self, ModelPos, Selection};
 
 /// How a selection's occurrences are matched: a double-clicked word
@@ -25,12 +31,21 @@ pub struct Occurrences {
     /// How the matches were found, for a second search in the same
     /// text after a highlight fold.
     pub matched: Match,
-    /// Every other match, in document order.
+    /// The text looked for: the selection's, trimmed.
+    text: String,
+    /// In a one-block document, the line starts `matches` was searched
+    /// in (`selection::held_parts`). None in a page, where `matches`
+    /// is every other match.
+    searched: Option<Vec<LinePart>>,
+    /// The other matches, in document order: all of them in a page,
+    /// those of `searched` in a one-block document.
     pub matches: Vec<Selection>,
-    /// The rectangles of the matches around the view, and the scroll
-    /// they were computed at; the same windowing as the search's.
-    pub rects: Vec<(f32, f32, f32, f32)>,
-    pub rects_scroll: f32,
+    /// The rectangles of the matches around the view (`window`), and
+    /// the scroll they were computed at.
+    pub rects: Vec<(f32, DocY, f32, f32)>,
+    pub rects_scroll: DocY,
+    /// The height of the view they were computed for (`window`).
+    pub rects_view: f32,
     /// The rectangles no longer fit the layout.
     pub stale: bool,
     /// The rectangles were built while the layout held the view alone,
@@ -40,16 +55,86 @@ pub struct Occurrences {
 }
 
 impl Occurrences {
+    /// The heights the rectangles are built between, for a view at
+    /// `scroll` in a document `doc_height` tall. They stand until the
+    /// view is more than a view away (`rects_due`), and a band painted
+    /// meanwhile starts two views above its scroll and is five views
+    /// tall: three views above `scroll` to four below. A band is held
+    /// inside the document (`BandCache::top`), so near the top it
+    /// reaches the fifth view of the document, and near the end it
+    /// starts five views above the end. A pixel more above, for the
+    /// band's top, which is a whole pixel.
+    pub fn window(scroll: DocY, view: f32, doc_height: DocY) -> (DocY, DocY) {
+        let view = DocY::from(view);
+        let lo = (scroll - 3.0 * view).min(doc_height - 5.0 * view) - 1.0;
+        let hi = (scroll + 4.0 * view).max(5.0 * view);
+        (lo, hi)
+    }
+
     /// Whether the rectangles are to be built again, and whether the
     /// places they were built on changed: the layout moved, or it holds
     /// its full band again after rectangles built on the view alone
     /// (`partial_window` says what it holds now). A scroll past a view
     /// from where they were built asks for them again too, on the same
-    /// places.
-    pub fn rects_due(&self, scroll: f32, view: f32, partial_window: bool) -> (bool, bool) {
+    /// places, and so does a view taller than the one they were built
+    /// for: a new height of the window lays nothing out again, and the
+    /// band is five of the new views.
+    pub fn rects_due(&self, scroll: DocY, view: f32, partial_window: bool) -> (bool, bool) {
         let relaid = self.stale || (self.partial && !partial_window);
-        (relaid || (scroll - self.rects_scroll).abs() > view, relaid)
+        let away = (scroll - self.rects_scroll).abs() > DocY::from(view);
+        (relaid || away || view > self.rects_view, relaid)
     }
+
+    /// In a one-block document, keeps the matches of the line starts
+    /// `held`, those the layout holds now. The same starts as the last
+    /// time are not searched again: the set lives as long as its
+    /// selection and is found again when the text changes, and a line
+    /// of megabytes held whole is searched once. A page keeps the
+    /// matches `find` gave it.
+    pub fn search_held(&mut self, doc: &Document, held: Vec<LinePart>) {
+        match &self.searched {
+            None => return,
+            Some(searched) if *searched == held => return,
+            Some(_) => {}
+        }
+        let found = match self.matched {
+            Match::Word => search::word_matches_in(doc, &self.text, &held),
+            Match::Text => search::text_matches_in(doc, &self.text, &held),
+        };
+        self.matches = others(found, &self.word);
+        self.searched = Some(held);
+    }
+
+    /// Whether the set is a one-block document's with no rectangle to
+    /// draw: its coming and its going change nothing on screen.
+    pub fn draws_nothing(&self) -> bool {
+        self.searched.is_some() && self.rects.is_empty()
+    }
+
+    /// Every other match of the document, as one search of the whole
+    /// text finds them: what the matches of the held lines are checked
+    /// against.
+    pub fn all_matches(&self, doc: &Document) -> Vec<Selection> {
+        let found = match self.matched {
+            Match::Word => search::word_matches(doc, &self.text),
+            Match::Text => search::text_matches(doc, &self.text),
+        };
+        others(found, &self.word)
+    }
+}
+
+/// The matches outside the selection. A word styled in two spans is
+/// addressed differently by the click and by the search, so the
+/// selected one is told by overlap.
+fn others(found: Vec<Selection>, selection: &Selection) -> Vec<Selection> {
+    let (start, end) = selection.ordered();
+    found
+        .into_iter()
+        .filter(|m| {
+            let (a, b) = m.ordered();
+            b <= start || a >= end
+        })
+        .collect()
 }
 
 /// The length a selection may have and still light, in characters:
@@ -119,7 +204,9 @@ fn at_block_end(doc: &Document, pos: ModelPos) -> bool {
 
 /// The other occurrences of a selection: a double-clicked word, whole,
 /// or a selected text trimmed of whitespace at its ends, wherever it
-/// appears. None when the text does not light or stands nowhere else.
+/// appears. None when the text does not light, or stands nowhere else
+/// in a page. In a one-block document the set comes with no match yet:
+/// `search_held` finds those of the text the layout holds.
 /// The set keeps the selection as made, since it lives as long as that
 /// selection stands. A selection beyond reach on its positions is
 /// refused before its text is built, which costs the blocks it spans.
@@ -127,34 +214,33 @@ pub fn find(doc: &Document, selection: Selection, matched: Match) -> Option<Occu
     if !within_reach(doc, &selection) {
         return None;
     }
+    // In a code block a selection over lines is refused on its lines,
+    // before its text is built: half a file can be selected.
+    if selection::code_text_on_one_line(&selection, doc) == Some(false) {
+        return None;
+    }
     let text = selection::plain_text(&selection, doc);
     let text = text.trim();
     if !lights(text) {
         return None;
     }
-    let (start, end) = selection.ordered();
-    let found = match matched {
-        Match::Word => search::word_matches(doc, text),
-        Match::Text => search::text_matches(doc, text),
-    };
-    // A word styled in two spans is addressed differently by the click
-    // and by the search, so the selected one is told by overlap.
-    let matches: Vec<Selection> = found
-        .into_iter()
-        .filter(|m| {
-            let (a, b) = m.ordered();
-            b <= start || a >= end
-        })
-        .collect();
-    (!matches.is_empty()).then_some(Occurrences {
+    let mut set = Occurrences {
         word: selection,
         matched,
-        matches,
+        text: text.to_string(),
+        searched: search::sole_code_block(doc).then(Vec::new),
+        matches: Vec::new(),
         rects: Vec::new(),
         rects_scroll: 0.0,
+        rects_view: 0.0,
         partial: false,
         stale: true,
-    })
+    };
+    if set.searched.is_some() {
+        return Some(set);
+    }
+    set.matches = set.all_matches(doc);
+    (!set.matches.is_empty()).then_some(set)
 }
 
 #[cfg(test)]
@@ -362,7 +448,9 @@ mod tests {
             selection::plain_text(&line, &doc).trim(),
             "/// Aggregates samples into buckets."
         );
-        let found = find(&doc, line, Match::Text).expect("the identical line");
+        let mut found = find(&doc, line, Match::Text).expect("the identical line");
+        assert!(found.matches.is_empty(), "no line searched yet");
+        found.search_held(&doc, (0..5).map(|line| (line, 0, usize::MAX)).collect());
         assert_eq!(found.matches.len(), 1);
         assert!(!found.matches.contains(&line));
     }
@@ -410,8 +498,25 @@ mod tests {
         );
         let clicked = word(&doc, 0, 0, 5);
         assert_eq!(selection::plain_text(&clicked, &doc), "count");
-        let found = find(&doc, clicked, Match::Word).expect("two others");
+        let mut found = find(&doc, clicked, Match::Word).expect("two others");
+        let whole = |lines: std::ops::Range<usize>| -> Vec<LinePart> {
+            lines.map(|line| (line, 0, usize::MAX)).collect()
+        };
+        found.search_held(&doc, whole(0..3));
         assert_eq!(found.matches.len(), 2, "not recount, not count_all");
+        assert_eq!(found.matches, found.all_matches(&doc));
+        found.search_held(&doc, whole(0..2));
+        assert_eq!(found.matches.len(), 1, "the lines searched alone");
+        found.search_held(&doc, whole(2..9));
+        assert_eq!(found.matches.len(), 1, "lines past the last one");
+        // The second line's start: `count` begins at byte 14, and
+        // `count_all` is no whole word however little of it is held.
+        found.search_held(&doc, vec![(1, 0, 14)]);
+        assert!(found.matches.is_empty(), "the word begins after the start");
+        found.search_held(&doc, vec![(1, 0, 15)]);
+        assert_eq!(found.matches.len(), 1, "it begins in the start");
+        found.search_held(&doc, vec![(1, 0, 25)]);
+        assert_eq!(found.matches.len(), 1);
     }
 
     #[test]
@@ -430,9 +535,12 @@ mod tests {
                 },
             },
             matched: Match::Text,
+            text: String::new(),
+            searched: None,
             matches: Vec::new(),
             rects: Vec::new(),
             rects_scroll: 1000.0,
+            rects_view: 600.0,
             stale: false,
             partial: true,
         };
@@ -447,5 +555,73 @@ mod tests {
         assert_eq!(found.rects_due(1700.0, 600.0, false), (true, false));
         found.stale = true;
         assert_eq!(found.rects_due(1000.0, 600.0, false), (true, true));
+    }
+
+    #[test]
+    fn rectangles_built_for_a_view_are_built_again_for_a_taller_one() {
+        let mut found = Occurrences {
+            word: Selection {
+                start: ModelPos {
+                    block: 0,
+                    span: 0,
+                    byte: 0,
+                },
+                end: ModelPos {
+                    block: 0,
+                    span: 0,
+                    byte: 3,
+                },
+            },
+            matched: Match::Text,
+            text: String::new(),
+            searched: None,
+            matches: Vec::new(),
+            rects: Vec::new(),
+            rects_scroll: 1000.0,
+            rects_view: 300.0,
+            stale: false,
+            partial: false,
+        };
+        // The window made taller, with no new layout: the band is five
+        // of the new views, and the rectangles cover the old ones. The
+        // places are the same.
+        assert_eq!(found.rects_due(1000.0, 600.0, false), (true, false));
+        found.rects_view = 600.0;
+        assert_eq!(found.rects_due(1000.0, 600.0, false), (false, false));
+        // A shorter view is inside what they cover.
+        assert_eq!(found.rects_due(1000.0, 300.0, false), (false, false));
+    }
+
+    #[test]
+    fn the_rectangles_cover_a_band_painted_within_a_view_of_their_scroll() {
+        use crate::paint::scroll::BandCache;
+        // The rectangles are built at one scroll and stand until the
+        // view is more than a view away (`rects_due`). A band painted
+        // meanwhile is five views tall, held inside the document.
+        let view = 600_u32;
+        let tall = DocY::from(view);
+        for doc_height in [300.0, 2_000.0, 3_000.0, 4_500.0, 10_000.0, 100_000.0] {
+            let last = (doc_height - tall).max(0.0);
+            let mut built: DocY = 0.0;
+            while built <= last {
+                let (lo, hi) = Occurrences::window(built, view as f32, doc_height);
+                for quarter in -4..=4 {
+                    let painted = (built + DocY::from(quarter) * tall / 4.0).clamp(0.0, last);
+                    let top = BandCache::top(painted, view, doc_height);
+                    let bottom = (top + 5.0 * tall).min(doc_height);
+                    assert!(
+                        lo <= top && bottom <= hi,
+                        "a page of {doc_height}: rectangles built at {built} cover {lo} to {hi}, \
+                         and the band painted at {painted} is {top} to {bottom}"
+                    );
+                }
+                built += 150.0;
+            }
+        }
+        // Far from both ends the bands of a view around the scroll are
+        // seven views together, and the rectangles are built for no
+        // more.
+        let (lo, hi) = Occurrences::window(50_000.0, view as f32, 100_000.0);
+        assert_eq!(hi - lo, 7.0 * tall + 1.0);
     }
 }

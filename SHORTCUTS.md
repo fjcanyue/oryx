@@ -102,7 +102,7 @@ With text selected, typing a bracket, a quote, `*`, `_` or a backtick wraps the 
 | Key | What it does |
 |---|---|
 | `Ctrl+T` | Choose a theme: arrows to preview, `Enter` to keep, `Escape` to go back |
-| `Ctrl+,` | Settings: fonts, sizes, interface scale, line numbers, word count and autosave |
+| `Ctrl+,` | Settings: fonts, sizes, interface scale, line numbers, word count, autosave and input method |
 | `Ctrl+Plus` / `Ctrl+Minus` | Zoom in / out; in a comic, switch between page width, whole page and two pages |
 | `Ctrl+0` | Reset the zoom; in a comic, show the whole page |
 | `Ctrl+J` | Justify the text on or off (markdown and books) |
@@ -171,3 +171,5 @@ oryx --clear-cache      # remove the downloaded remote images
 oryx --version          # print the version
 oryx --help             # list these options
 ```
+
+On Windows, you can make a shortcut to `oryx.exe` and add a folder after it in the shortcut's Target, for example `"C:\Program Files\Oryx\oryx.exe" D:\work`. Oryx then opens with the sidebar on that folder, whatever file you opened last.

@@ -131,6 +131,21 @@ impl Document {
         }
     }
 
+    /// Whether the document is one code block: a code file, a text
+    /// file, a preview of some of their rows, or a page that is one
+    /// fence. Such a document can hold one line of hundreds of megabytes,
+    /// so what the page asks at each frame must not read a line of it
+    /// to its ends.
+    pub fn is_one_code_block(&self) -> bool {
+        matches!(
+            &self.blocks[..],
+            [Block {
+                kind: BlockKind::CodeBlock { .. },
+                ..
+            }]
+        )
+    }
+
     /// Whether justification applies: prose documents, markdown and
     /// books. Code and text files are line-oriented and ignore the
     /// setting everywhere it is read.
@@ -250,6 +265,18 @@ impl Block {
             None
         }
     }
+}
+
+/// Whether a character is a space a text writes on purpose: one of
+/// Unicode's space separators other than the plain space. They are the
+/// no-break spaces, the spaces of a fixed width from the en quad to the
+/// hair space, and the ideographic space. HTML does not fold them into
+/// its blanks, and the search of a page takes each for a space.
+pub fn space_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
 }
 
 /// The alignment of a table column, from the marks of the separator
@@ -435,6 +462,14 @@ impl CodeBody {
         }
     }
 
+    /// A body of one line, the source bytes `bytes`: some pieces of a
+    /// very long line, for a preview of them. The body reads its lines
+    /// in the source.
+    pub fn part(&self, bytes: Range<usize>) -> CodeBody {
+        debug_assert!(self.is_verbatim());
+        CodeBody::verbatim(std::iter::once(bytes.start as u32..bytes.end as u32).collect())
+    }
+
     pub fn len(&self) -> usize {
         self.lines.len()
     }
@@ -450,6 +485,11 @@ impl CodeBody {
     pub fn line<'a>(&'a self, source: &'a str, index: usize) -> &'a str {
         let base = self.owned_text().unwrap_or(source);
         slice(base, &self.lines[index])
+    }
+
+    /// The length of a line in bytes.
+    pub fn line_len(&self, index: usize) -> usize {
+        self.lines[index].len()
     }
 
     /// The line an offset falls on: the last line starting at or before

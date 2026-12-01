@@ -23,28 +23,38 @@ const FOOTER_H: f32 = 30.0;
 const _: () = assert!(HEADER_H + PAD / 2.0 >= LIST_ROW_H && FOOTER_H + PAD / 2.0 >= LIST_ROW_H);
 const PANEL_W: f32 = 420.0;
 /// Where the values start, as a share of the panel's width: past the
-/// longest label in bold, "save on focus loss", with air between.
+/// longest label in bold, "Save on focus loss", with air between.
 const VALUE_COLUMN: f32 = 0.46;
 const RADIUS: f32 = 8.0;
 
-const ROWS: [&str; 9] = [
-    "body font",
-    "code font",
-    "body size",
-    "code size",
-    "interface scale",
-    "line numbers",
-    "word count",
-    "save on focus loss",
-    "save after a pause",
+const ROWS: [&str; 10] = [
+    "Body font",
+    "Code font",
+    "Body size",
+    "Code size",
+    "Interface scale",
+    "Line numbers",
+    "Word count",
+    "Input method",
+    "Save on focus loss",
+    "Save after a pause",
 ];
 
 /// The on/off rows' places in `ROWS`.
 const LINE_NUMBERS_ROW: usize = 5;
 const WORD_COUNT_ROW: usize = 6;
-const SAVE_FOCUS_ROW: usize = 7;
+const INPUT_METHOD_ROW: usize = 7;
+const SAVE_FOCUS_ROW: usize = 8;
 /// The pause row steps through `autosave::PAUSES`.
-const SAVE_PAUSE_ROW: usize = 8;
+const SAVE_PAUSE_ROW: usize = 9;
+
+/// The line under the rows: the keys, or what the selected row is for.
+fn hint(row: usize) -> &'static str {
+    match row {
+        INPUT_METHOD_ROW => "to type Chinese, Japanese or Korean",
+        _ => "enter: change font \u{00B7} \u{2190}/\u{2192}: adjust \u{00B7} esc: close",
+    }
+}
 
 /// Font size bounds for both families.
 pub const SIZE_MIN: f32 = 8.0;
@@ -110,6 +120,7 @@ pub struct Settings {
     ui_scale: f32,
     line_numbers: bool,
     word_count: bool,
+    input_method: bool,
     save_on_focus_loss: bool,
     save_after_pause: u32,
     row: usize,
@@ -127,6 +138,7 @@ pub struct Values {
     pub ui_scale: f32,
     pub line_numbers: bool,
     pub word_count: bool,
+    pub input_method: bool,
     pub save_on_focus_loss: bool,
     pub save_after_pause: u32,
 }
@@ -141,6 +153,7 @@ impl Settings {
             ui_scale,
             line_numbers,
             word_count,
+            input_method,
             save_on_focus_loss,
             save_after_pause,
         } = values;
@@ -153,6 +166,7 @@ impl Settings {
             ui_scale,
             line_numbers,
             word_count,
+            input_method,
             save_on_focus_loss,
             save_after_pause,
             row: 0,
@@ -215,6 +229,12 @@ impl Settings {
             WORD_COUNT_ROW => {
                 self.word_count = !self.word_count;
                 Some(OverlayResult::Apply(Action::SetWordCount(self.word_count)))
+            }
+            INPUT_METHOD_ROW => {
+                self.input_method = !self.input_method;
+                Some(OverlayResult::Apply(Action::SetInputMethod(
+                    self.input_method,
+                )))
             }
             SAVE_FOCUS_ROW => {
                 self.save_on_focus_loss = !self.save_on_focus_loss;
@@ -431,10 +451,12 @@ impl Overlay for Settings {
                             let value = match index {
                                 2 => format!("{}", self.body_size as i32),
                                 3 => format!("{}", self.code_size as i32),
-                                LINE_NUMBERS_ROW | WORD_COUNT_ROW | SAVE_FOCUS_ROW => {
+                                LINE_NUMBERS_ROW | WORD_COUNT_ROW | INPUT_METHOD_ROW
+                                | SAVE_FOCUS_ROW => {
                                     let on = match index {
                                         LINE_NUMBERS_ROW => self.line_numbers,
                                         WORD_COUNT_ROW => self.word_count,
+                                        INPUT_METHOD_ROW => self.input_method,
                                         _ => self.save_on_focus_loss,
                                     };
                                     if on { "on" } else { "off" }.to_string()
@@ -458,7 +480,7 @@ impl Overlay for Settings {
                 painter.text(
                     px + PAD,
                     py + panel_h - FOOTER_H + 6.0,
-                    "enter: change font \u{00B7} \u{2190}/\u{2192}: adjust \u{00B7} esc: close",
+                    hint(self.row),
                     BODY_FAMILY,
                     12.0,
                     400,
@@ -608,6 +630,7 @@ mod tests {
                 ui_scale: 1.0,
                 line_numbers: false,
                 word_count: false,
+                input_method: false,
                 save_on_focus_loss: false,
                 save_after_pause: 0,
             },
@@ -631,6 +654,7 @@ mod tests {
                 ui_scale: 1.0,
                 line_numbers: false,
                 word_count: false,
+                input_method: false,
                 save_on_focus_loss: false,
                 save_after_pause: 0,
             },
@@ -765,6 +789,44 @@ mod tests {
     }
 
     #[test]
+    fn the_input_method_row_flips_with_the_arrows_space_and_enter() {
+        let mut s = settings();
+        for _ in 0..INPUT_METHOD_ROW {
+            press(&mut s, NamedKey::ArrowDown);
+        }
+        assert_eq!(ROWS[s.row], "Input method");
+        let mut seen = Vec::new();
+        for key in [
+            NamedKey::ArrowRight,
+            NamedKey::ArrowLeft,
+            NamedKey::Space,
+            NamedKey::Enter,
+        ] {
+            let OverlayResult::Apply(Action::SetInputMethod(on)) = press(&mut s, key) else {
+                panic!("{key:?} flips the row");
+            };
+            seen.push(on);
+        }
+        assert_eq!(seen, [true, false, true, false]);
+    }
+
+    #[test]
+    fn the_hint_under_the_rows_says_what_the_input_method_row_is_for() {
+        let keys = hint(0);
+        for (row, label) in ROWS.iter().enumerate() {
+            if row == INPUT_METHOD_ROW {
+                assert_eq!(hint(row), "to type Chinese, Japanese or Korean");
+                assert!(
+                    hint(row).chars().count() <= keys.chars().count(),
+                    "no longer than the keys' line, which fits a narrow dialog"
+                );
+            } else {
+                assert_eq!(hint(row), keys, "{label}");
+            }
+        }
+    }
+
+    #[test]
     fn the_pause_row_steps_through_its_choices_from_off() {
         let mut s = settings();
         for _ in 0..20 {
@@ -792,10 +854,19 @@ mod tests {
     }
 
     #[test]
+    fn each_row_starts_with_a_capital_letter_and_has_no_other() {
+        for label in ROWS {
+            let mut letters = label.chars();
+            assert!(letters.next().is_some_and(char::is_uppercase), "{label}");
+            assert!(letters.all(|c| !c.is_uppercase()), "{label}");
+        }
+    }
+
+    #[test]
     fn the_autosave_rows_stand_last() {
         assert_eq!(ROWS.len(), SAVE_PAUSE_ROW + 1);
-        assert_eq!(ROWS.get(SAVE_FOCUS_ROW), Some(&"save on focus loss"));
-        assert_eq!(ROWS.get(SAVE_PAUSE_ROW), Some(&"save after a pause"));
+        assert_eq!(ROWS.get(SAVE_FOCUS_ROW), Some(&"Save on focus loss"));
+        assert_eq!(ROWS.get(SAVE_PAUSE_ROW), Some(&"Save after a pause"));
     }
 
     #[test]

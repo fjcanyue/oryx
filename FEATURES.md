@@ -154,11 +154,15 @@ Line numbers show in the margin of code and text files, and of a markdown file w
 
 Word count shows the words, characters, lines and reading time in the bottom right corner, for the whole file or for the selection. It counts the text as the page shows it, without the markdown marks. For a code file, it shows the lines and characters.
 
+### Busy dot
+
+While Oryx is busy with the open file, a small dot shows in the bottom right corner, at the right of the word count when it is on. Oryx is busy while it reads, measures or colors a big file, counts its words or exports it to PDF. You can read and type meanwhile. The dot goes out when the work is done.
+
 ### Zoom, display scale and touch
 
 `Ctrl+Plus` and `Ctrl+Minus` zoom in and out, and so does the mouse wheel with `Ctrl` held.
 
-Oryx follows the scale of your display, so text and controls have the intended size on a scaled screen, like a laptop at 200%. The `interface scale` setting adjusts this size from -50% to +100%, and Oryx remembers it.
+Oryx follows the scale of your display, so text and controls have the intended size on a scaled screen, like a laptop at 200%. The `Interface scale` setting adjusts this size from -50% to +100%, and Oryx remembers it.
 
 On a touch screen, a swipe scrolls the document, the sidebar and the dialogs, and keeps scrolling for a moment when released while moving. A tap clicks, and pinching with two fingers zooms the document.
 
@@ -188,7 +192,7 @@ An empty file opens directly in the editor. Books cannot be edited, and neither 
 
 ### Writing
 
-The usual keys work: typing, selecting, `Ctrl+X` and `Ctrl+V`, `Ctrl+Z` to undo, `Ctrl+Shift+Z` or `Ctrl+Y` to redo. Typing stays instant in very large files.
+The usual keys work: typing, selecting, `Ctrl+X` and `Ctrl+V`, `Ctrl+Z` to undo, `Ctrl+Shift+Z` or `Ctrl+Y` to redo. Typing stays instant in a file of several megabytes.
 
 `Ctrl+Left` and `Ctrl+Right` move by word, `Ctrl+Home` and `Ctrl+End` go to the start and the end of the file, and `Ctrl+Backspace` and `Ctrl+Delete` delete a word. `Up` on the first line goes to its start, and `Down` on the last line goes to its end.
 
@@ -201,6 +205,16 @@ With text selected, typing a bracket or a quote wraps the selection instead of r
 `Alt+Up` and `Alt+Down` move the line or the selected lines, `Ctrl+Shift+D` duplicates them, `Ctrl+Shift+K` deletes them, and `Ctrl+/` comments them out in the style of the language. Each of these is undone with one `Ctrl+Z`.
 
 `Alt+Left` and `Alt+Right` go back and forward between the places you jumped from, in the editor too.
+
+### Input methods
+
+To type Chinese, Japanese or Korean, turn on `Input method` in the settings (`Ctrl+,`). It is off by default.
+
+With the setting on, the input method of the system works in the editor and in the text fields, such as the search bar. The letters you type show at the caret, underlined, and the candidates open beside them. `Escape` cancels them, and the editor stays open.
+
+The input method is on only where you type text. While you read, `Space` and the arrows still move the page.
+
+It was tested on Linux and on Windows, not on the Mac (for the moment).
 
 ### Markdown helpers
 
@@ -228,7 +242,7 @@ The replace field only exists in the editor. Search works everywhere.
 
 `Ctrl+S` saves. Lines you did not touch are written back unchanged, and each line keeps its own line ending, so a Windows file or an old Mac file stays as it was. A dot next to the file name in the title means there are unsaved changes. `Ctrl+Shift+S` saves under a new name, also while reading.
 
-Autosave is off by default and has two settings (`Ctrl+,`). `save on focus loss` saves the file when you switch to another window, and `save after a pause` saves it once you stop typing for the time you choose, from 5 seconds to 15 minutes. Autosave does not write over a change another program made to the file. Oryx tells you and waits for your `Ctrl+S`.
+Autosave is off by default and has two settings (`Ctrl+,`). `Save on focus loss` saves the file when you switch to another window, and `Save after a pause` saves it once you stop typing for the time you choose, from 5 seconds to 15 minutes. Autosave does not write over a change another program made to the file. Oryx tells you and waits for your `Ctrl+S`.
 
 Closing, quitting or reloading with unsaved changes asks first: `S` saves, `D` discards, `Escape` goes back to editing. If another program changes the file while you have unsaved edits, Oryx shows a notice and leaves your edits alone. If the file is deleted or moved, `Ctrl+S` writes it back.
 
@@ -250,7 +264,7 @@ Oryx comes with 34 themes, 12 of them made for Oryx. A theme is a TOML file that
 
 In the list, each theme has small icons at its right: one opens the theme in the theme editor, and one duplicates it. A custom theme also has a cross that deletes it, and a double click on its name renames it.
 
-The theme editor changes any of the 51 colors with a color picker, and the document updates as you change them. Editing a theme that ships with Oryx creates a copy, so the original stays unchanged. Your themes are saved in `~/.local/share/oryx/themes` on Linux, in `%APPDATA%\oryx\themes` on Windows (with the MSI or the zip) and in `~/Library/Application Support/oryx/themes` on a Mac. Oryx also reads the themes installed by a package, in folders like `/usr/share/oryx/themes`.
+The theme editor changes any of the 51 colors with a color picker, and the document updates as you change them. Editing a theme that ships with Oryx creates a copy, so the original stays unchanged. Your themes are saved in `~/.local/share/oryx/themes` on Linux, in `%APPDATA%\oryx\themes` on Windows (with the MSI or `install.ps1`; `data\themes` in a portable copy) and in `~/Library/Application Support/oryx/themes` on a Mac. Oryx also reads the themes installed by a package, in folders like `/usr/share/oryx/themes`.
 
 <p align="center"><img src="images/features-theme-editor.png" alt="The theme editor in Oryx" width="800"></p>
 

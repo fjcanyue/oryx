@@ -392,17 +392,25 @@ impl ExportPass {
             }
             loop {
                 let pass = self.pass.as_mut().expect("emission has a pass");
-                let chunk = Instant::now() + LAYOUT_CHUNK;
-                let complete = layout_more(
-                    doc,
-                    &self.theme,
-                    fonts,
-                    media,
-                    &self.cfg,
-                    &mut self.layout,
-                    pass,
-                    Some(chunk.min(deadline)),
-                );
+                // Pages a deadline left in the queue are written first:
+                // the workers go on shaping meanwhile, and a layout
+                // that took what they have ready at each step would
+                // run ahead of the writer with no bound.
+                let complete = if self.queue.is_empty() {
+                    let chunk = Instant::now() + LAYOUT_CHUNK;
+                    layout_more(
+                        doc,
+                        &self.theme,
+                        fonts,
+                        media,
+                        &self.cfg,
+                        &mut self.layout,
+                        pass,
+                        Some(chunk.min(deadline)),
+                    )
+                } else {
+                    pass.is_complete()
+                };
                 // Close what the grown layout decides, keep a bounded
                 // window of their shaping seeded, and write what the
                 // workers already got to; the deadline can interrupt
@@ -517,6 +525,12 @@ impl ExportPass {
 
     pub fn is_done(&self) -> bool {
         self.phase == Phase::Done
+    }
+
+    /// The runs the pass holds now: those placed and not yet on a
+    /// written page. For the tests of the drain.
+    pub fn runs_held(&self) -> usize {
+        self.layout.runs.len()
     }
 
     /// Closes the `.part` file and renames it onto the target, so a

@@ -13,9 +13,11 @@ use super::metrics;
 use crate::doc::images::{MediaCache, MermaidState};
 use crate::doc::mermaid;
 use crate::doc::model::{
-    AlertKind, Block, BlockKind, ColumnAlign, Document, Marker, Span, SpanImage, SpanScript,
+    space_separator, AlertKind, Block, BlockKind, CodeBody, ColumnAlign, Document, Marker, Span,
+    SpanImage, SpanScript,
 };
 use crate::layout::pool::{Job, ShapeCtx, StepKey, Work};
+use crate::layout::DocY;
 use crate::style::fonts::{FontStore, BODY_FAMILY, CODE_FAMILY};
 use crate::style::highlight::{SyntaxRole, LONG_LINE};
 use crate::style::theme::{Rgba, Theme};
@@ -119,12 +121,20 @@ pub enum TextRef {
 pub struct TextRun {
     pub text: TextRef,
     pub x: f32,
-    /// Top of the line box.
-    pub y: f32,
+    /// Top of the run's box: its line box's top, less the run's rise.
+    pub y: DocY,
     /// Baseline y, used by glyph rasterization at paint.
-    pub baseline: f32,
+    pub baseline: DocY,
     pub width: f32,
     pub size: f32,
+    /// How far the run sits above its line: positive for a superscript
+    /// or a footnote mark, negative for a subscript. Its line box starts
+    /// at `y + rise`.
+    pub rise: f32,
+    /// The height of the run's line box, by which an aligned block tells
+    /// one visual line from the next. A marker's and a code line's is
+    /// 1.5 times the run's size.
+    pub line_height: f32,
     /// Id into `LayoutDoc::families`.
     pub family: u16,
     pub weight: u16,
@@ -172,9 +182,9 @@ fn model_text(doc: &Document, block: usize, span: usize) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecoRect {
     pub x: f32,
-    pub y: f32,
+    pub y: DocY,
     pub width: f32,
-    pub height: f32,
+    pub height: DocY,
     pub color: Rgba,
     /// Radius of the two top corners.
     pub radius_top: f32,
@@ -188,7 +198,7 @@ pub struct DecoRect {
 }
 
 impl DecoRect {
-    pub fn fill(x: f32, y: f32, width: f32, height: f32, color: Rgba) -> DecoRect {
+    pub fn fill(x: f32, y: DocY, width: f32, height: DocY, color: Rgba) -> DecoRect {
         DecoRect {
             x,
             y,
@@ -224,7 +234,7 @@ impl DecoRect {
 
 #[derive(Debug, Default)]
 pub struct LayoutDoc {
-    pub height: f32,
+    pub height: DocY,
     pub runs: Vec<TextRun>,
     pub rects: Vec<DecoRect>,
     /// Placed images, blitted by paint from the media cache.
@@ -236,7 +246,7 @@ pub struct LayoutDoc {
     /// painter and hit testing search instead of scanning.
     index: YIndex,
     /// Heading anchor slugs and their y positions.
-    pub anchors: Vec<(String, f32)>,
+    pub anchors: Vec<(String, DocY)>,
     /// The link each footnote definition's number carries, back to the
     /// first reference: the block index and the `fnref:` target. The
     /// number is a marker run, so it answers here and not in the model.
@@ -276,7 +286,7 @@ pub struct LayoutDoc {
 #[derive(Debug, Clone, Copy)]
 pub struct TaskBox {
     pub x: f32,
-    pub y: f32,
+    pub y: DocY,
     pub side: f32,
     pub block: u32,
 }
@@ -289,14 +299,14 @@ struct BlockEntry {
     /// Model block index.
     block: u32,
     /// Region top: where the block's output begins, alert title included.
-    y: f32,
+    y: DocY,
     /// Where the block's own emission splices, past any alert title; a
     /// code block's panel top.
-    content_y: f32,
+    content_y: DocY,
     /// Emission height: the shaped kind's, or the code panel's.
-    height: f32,
+    height: DocY,
     /// Quote decoration top; NaN when the block paints no quote panel.
-    deco_top: f32,
+    deco_top: DocY,
     /// Code blocks: the line height every unwrapped line advances by,
     /// and the panel padding above the first line.
     line_height: f32,
@@ -315,7 +325,7 @@ const ENTRY_ALERT_TITLE: u8 = 4;
 
 impl BlockEntry {
     /// The bottom of the block's own emission, decorations included.
-    fn bottom(&self) -> f32 {
+    fn bottom(&self) -> DocY {
         self.content_y + self.height
     }
 }
@@ -333,14 +343,413 @@ pub(crate) struct BlockTable {
     /// line height, in placement order: the exceptions that keep every
     /// line's y exact.
     tall: Vec<(u32, u32, f32)>,
+    /// Beside each entry of `tall`, the extra height of its position's
+    /// wrapped lines up to and including it: the sum a walk from the
+    /// position's first entry would reach, added in the same order, so
+    /// a line's top is one lookup and equal to the walk bit for bit.
+    tall_extra: Vec<DocY>,
     /// The footnote rule's order position and y, once placed.
-    notes_rule: Option<(usize, f32)>,
+    notes_rule: Option<(usize, DocY)>,
     /// The pass geometry blocks were placed against, for re-shaping.
     margin: f32,
     content_width: f32,
+    /// The long lines of each code position read so far, by position:
+    /// what turns a unit of the position into a line or a piece of one.
+    /// A position with no long line has an entry with none.
+    long: Vec<LongLines>,
+}
+
+/// The lines of one code position longer than `LONG_LINE`, in order.
+#[derive(Debug, Default, Clone)]
+struct LongLines {
+    position: u32,
+    lines: Vec<Pieced>,
+}
+
+/// A line longer than `LONG_LINE`, placed as one unit per piece.
+#[derive(Debug, Clone, PartialEq)]
+struct Pieced {
+    line: u32,
+    /// The units the long lines above this one add to their position,
+    /// beyond one a line: the line's first unit is `line + before`.
+    before: u32,
+    /// Where each piece ends, in bytes from the line's start.
+    ends: Vec<u32>,
+}
+
+impl Pieced {
+    fn first_unit(&self) -> usize {
+        (self.line + self.before) as usize
+    }
+
+    /// The units this line and those above add beyond one a line.
+    fn after(&self) -> usize {
+        self.before as usize + self.ends.len() - 1
+    }
+}
+
+/// A unit of a code block: a line, or one piece of a line longer than
+/// `LONG_LINE`. The table, the window, the pool and the count place
+/// units; a block with no long line has its lines as units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnitPlace {
+    line: usize,
+    /// The piece's bytes in its line; None for a whole line.
+    piece: Option<(usize, usize)>,
+}
+
+/// Where the pieces of a long line end.
+fn piece_ends(line: &str) -> Vec<u32> {
+    long_line_chunks(line)
+        .into_iter()
+        .map(|chunk| chunk.end as u32)
+        .collect()
+}
+
+/// The long lines of a code body, each with its pieces.
+fn long_lines_of(lines: &CodeBody, source: &str) -> Vec<Pieced> {
+    let mut found = Vec::new();
+    let mut before = 0_u32;
+    for line in 0..lines.len() {
+        if lines.line_len(line) <= LONG_LINE {
+            continue;
+        }
+        let ends = piece_ends(lines.line(source, line));
+        let added = ends.len() as u32 - 1;
+        found.push(Pieced {
+            line: line as u32,
+            before,
+            ends,
+        });
+        before += added;
+    }
+    found
+}
+
+/// Whether `long` is a map of the long lines of `lines`: each line
+/// over `LONG_LINE`, in order, with pieces of 1 byte to `LONG_LINE`
+/// that end on character boundaries and at the line's length. An edit
+/// cuts again the pieces it touches alone, so the map of an edited
+/// line is not the one `long_lines_of` reads: this is what holds.
+fn long_lines_hold(lines: &CodeBody, source: &str, long: &[Pieced]) -> bool {
+    let mut found = long.iter();
+    let mut before = 0_u32;
+    for line in 0..lines.len() {
+        if lines.line_len(line) <= LONG_LINE {
+            continue;
+        }
+        let Some(p) = found.next() else {
+            return false;
+        };
+        let text = lines.line(source, line);
+        let mut start = 0;
+        let pieces = p.ends.iter().all(|&end| {
+            let end = end as usize;
+            let holds = end > start && end - start <= LONG_LINE && text.is_char_boundary(end);
+            start = end;
+            holds
+        });
+        if p.line as usize != line || p.before != before || !pieces || start != text.len() {
+            return false;
+        }
+        before += p.ends.len() as u32 - 1;
+    }
+    found.next().is_none()
+}
+
+/// The text of one unit and its styled ranges, counted from the unit's
+/// first byte.
+struct UnitText<'a> {
+    line: usize,
+    /// The first byte of a piece in its line; None for a whole line.
+    piece: Option<usize>,
+    text: &'a str,
+    segments: std::borrow::Cow<'a, [(Range<usize>, SyntaxRole)]>,
+}
+
+fn unit_text<'a>(
+    table: &BlockTable,
+    position: usize,
+    unit: usize,
+    lines: &'a CodeBody,
+    highlights: &'a [Vec<(Range<usize>, SyntaxRole)>],
+    source: &'a str,
+) -> UnitText<'a> {
+    let place = table.unit_place(position, unit);
+    let line = lines.line(source, place.line);
+    let colors: &[(Range<usize>, SyntaxRole)] = highlights.get(place.line).map_or(&[], |s| s);
+    match place.piece {
+        None => UnitText {
+            line: place.line,
+            piece: None,
+            text: line,
+            segments: std::borrow::Cow::Borrowed(colors),
+        },
+        Some((start, end)) => UnitText {
+            line: place.line,
+            piece: Some(start),
+            text: &line[start..end],
+            segments: std::borrow::Cow::Owned(segments_within(colors, &(start..end))),
+        },
+    }
 }
 
 impl BlockTable {
+    /// Reads the long lines of a code position, once. The pool asks
+    /// ahead of the pass, the pass when it opens the block.
+    fn read_long(&mut self, doc: &Document, position: usize, block: usize) {
+        let at = self
+            .long
+            .partition_point(|l| (l.position as usize) < position);
+        if self
+            .long
+            .get(at)
+            .is_some_and(|l| l.position as usize == position)
+        {
+            return;
+        }
+        let lines = match &doc.blocks[block].kind {
+            BlockKind::CodeBlock { lines, .. } => long_lines_of(lines, &doc.source),
+            _ => Vec::new(),
+        };
+        self.long.insert(
+            at,
+            LongLines {
+                position: position as u32,
+                lines,
+            },
+        );
+    }
+
+    /// Follows an edit that put the lines `new` where the lines `old`
+    /// were: the long lines below move with the lines, and the pieces
+    /// the edit touches are cut again, they alone. `edit` is the new
+    /// text's bytes in the source. Answers how many units at the start
+    /// of the touched lines and how many at their end the edit left as
+    /// they were: the pieces of a long line that end at or before the
+    /// edit, and those that start at or after it.
+    ///
+    /// The text of the touched pieces is one stretch (`cut_stretch`).
+    /// A stretch shorter than `SHORT_STRETCH` is cut with the kept
+    /// piece before it, else with the one after, so a deletion leaves
+    /// no row of a few characters. A line with no kept piece is cut
+    /// from its start, as a pass cuts it.
+    fn edit_long(
+        &mut self,
+        lines: &CodeBody,
+        source: &str,
+        position: usize,
+        old: &Range<usize>,
+        new: &Range<usize>,
+        edit: &Range<usize>,
+    ) -> (usize, usize) {
+        let at = self
+            .long
+            .partition_point(|l| (l.position as usize) < position);
+        let Some(long) = self
+            .long
+            .get_mut(at)
+            .filter(|l| l.position as usize == position)
+        else {
+            return (0, 0);
+        };
+        let list = &mut long.lines;
+        let lo = list.partition_point(|p| (p.line as usize) < old.start);
+        let hi = list.partition_point(|p| (p.line as usize) < old.end);
+        let delta = new.len() as i64 - old.len() as i64;
+        for p in &mut list[hi..] {
+            p.line = (p.line as i64 + delta) as u32;
+        }
+
+        // The pieces the edit left as they were, as their ends in the
+        // new lines. The first touched line starts where it did, so a
+        // piece of it that ends at or before the edit has its bytes.
+        // The last touched line ends with the same bytes after the
+        // edit, so a piece of it that starts in them has its bytes
+        // too, as far from the line's end as before.
+        let touched = (!old.is_empty() && !new.is_empty() && new.end <= lines.len())
+            .then(|| Some((lines.line_range(new.start)?, lines.line_range(new.end - 1)?)))
+            .flatten()
+            .filter(|(first, last)| {
+                first.start <= edit.start
+                    && edit.start <= first.end
+                    && last.start <= edit.end
+                    && edit.start <= edit.end
+            });
+        let mut head: Vec<u32> = Vec::new();
+        let mut tail: Vec<u32> = Vec::new();
+        // Where the first piece of `tail` starts.
+        let mut tail_start = None;
+        if let Some((first, last)) = &touched {
+            let before_edit = edit.start - first.start;
+            // A line break written at the very end of the text is past
+            // the last line: the line table has no row after it. No
+            // byte of the line follows the edit then.
+            let after_edit = last.end.saturating_sub(edit.end);
+            let was = &list[lo..hi];
+            let old_first = was.first().filter(|p| p.line as usize == old.start);
+            let old_last = was.last().filter(|p| p.line as usize + 1 == old.end);
+            if let Some(p) = old_first {
+                head.extend(
+                    p.ends
+                        .iter()
+                        .take_while(|&&end| end as usize <= before_edit),
+                );
+            }
+            let old_len = old_last.map_or(0, |p| p.ends[p.ends.len() - 1] as usize);
+            // What the edit removed of a line that is both the first
+            // and the last lies between the two kept parts.
+            let apart = old.len() > 1 || before_edit + after_edit <= old_len;
+            if let (Some(p), true) = (old_last, after_edit <= old_len && apart) {
+                let kept_from = old_len - after_edit;
+                let from = match kept_from {
+                    0 => 0,
+                    _ => p.ends.partition_point(|&end| (end as usize) < kept_from) + 1,
+                };
+                let moved = last.len() as i64 - old_len as i64;
+                if from < p.ends.len() {
+                    let start = match from {
+                        0 => 0,
+                        _ => p.ends[from - 1],
+                    };
+                    tail_start = Some((start as i64 + moved) as usize);
+                    tail.extend(
+                        p.ends[from..]
+                            .iter()
+                            .map(|&end| (end as i64 + moved) as u32),
+                    );
+                }
+            }
+        }
+
+        let mut same = (0, 0);
+        let mut fresh: Vec<Pieced> = Vec::new();
+        for line in new.clone() {
+            if line >= lines.len() || lines.line_len(line) <= LONG_LINE {
+                continue;
+            }
+            let text = lines.line(source, line);
+            let (is_first, is_last) = (line == new.start, line + 1 == new.end);
+            let mut before = if is_first {
+                std::mem::take(&mut head)
+            } else {
+                Vec::new()
+            };
+            let mut after = if is_last {
+                std::mem::take(&mut tail)
+            } else {
+                Vec::new()
+            };
+            let mut from = before.last().map_or(0, |&end| end as usize);
+            let mut to = match tail_start {
+                Some(start) if is_last => start,
+                _ => text.len(),
+            };
+            // A line with no kept piece is cut as a pass cuts it; one
+            // whose only kept piece goes to a short stretch is not.
+            let fresh_line = before.is_empty() && after.is_empty();
+            if (1..SHORT_STRETCH).contains(&(to - from)) {
+                if before.pop().is_some() {
+                    from = before.last().map_or(0, |&end| end as usize);
+                } else if !after.is_empty() {
+                    to = after.remove(0) as usize;
+                }
+            }
+            let ends = if fresh_line {
+                piece_ends(text)
+            } else {
+                if is_first {
+                    same.0 = before.len();
+                }
+                if is_last {
+                    same.1 = after.len();
+                }
+                before.extend(cut_stretch(text, from..to));
+                before.append(&mut after);
+                before
+            };
+            fresh.push(Pieced {
+                line: line as u32,
+                before: 0,
+                ends,
+            });
+        }
+
+        list.splice(lo..hi, fresh);
+        let mut before = match lo.checked_sub(1) {
+            Some(above) => list[above].after() as u32,
+            None => 0,
+        };
+        for p in &mut list[lo..] {
+            p.before = before;
+            before += p.ends.len() as u32 - 1;
+        }
+        same
+    }
+
+    /// The long lines of a position, none before `read_long`.
+    fn long_of(&self, position: usize) -> &[Pieced] {
+        let at = self
+            .long
+            .partition_point(|l| (l.position as usize) < position);
+        match self.long.get(at) {
+            Some(l) if l.position as usize == position => &l.lines,
+            _ => &[],
+        }
+    }
+
+    /// The first unit of line `line` of a position. A line past the
+    /// last answers the position's unit count.
+    fn unit_of(&self, position: usize, line: usize) -> usize {
+        let long = self.long_of(position);
+        let above = long.partition_point(|p| (p.line as usize) < line);
+        match above {
+            0 => line,
+            n => line + long[n - 1].after(),
+        }
+    }
+
+    /// The unit holding byte `byte` of a line; a byte at a piece's end
+    /// belongs to the next piece, and past the last to the last.
+    fn unit_of_byte(&self, position: usize, line: usize, byte: usize) -> usize {
+        let long = self.long_of(position);
+        let at = long.partition_point(|p| (p.line as usize) < line);
+        match long.get(at) {
+            Some(p) if p.line as usize == line => {
+                let piece = p.ends.partition_point(|&end| end as usize <= byte);
+                p.first_unit() + piece.min(p.ends.len() - 1)
+            }
+            _ => self.unit_of(position, line),
+        }
+    }
+
+    /// The line a unit belongs to and, in a long line, its bytes.
+    fn unit_place(&self, position: usize, unit: usize) -> UnitPlace {
+        let long = self.long_of(position);
+        let upto = long.partition_point(|p| p.first_unit() <= unit);
+        let Some(p) = upto.checked_sub(1).map(|i| &long[i]) else {
+            return UnitPlace {
+                line: unit,
+                piece: None,
+            };
+        };
+        let piece = unit - p.first_unit();
+        if piece < p.ends.len() {
+            let start = match piece {
+                0 => 0,
+                k => p.ends[k - 1] as usize,
+            };
+            return UnitPlace {
+                line: p.line as usize,
+                piece: Some((start, p.ends[piece] as usize)),
+            };
+        }
+        UnitPlace {
+            line: unit - p.after(),
+            piece: None,
+        }
+    }
+
     fn push(&mut self, block: usize, entry: BlockEntry) {
         if self.position_of_block.len() <= block {
             self.position_of_block.resize(block + 1, u32::MAX);
@@ -351,10 +760,83 @@ impl BlockTable {
 
     /// Backfills what only the block's tail knows: its shaped height
     /// and, when quoted, its decoration top.
-    fn finish(&mut self, height: f32, deco_top: f32) {
+    fn finish(&mut self, height: DocY, deco_top: DocY) {
         let entry = self.entries.last_mut().expect("a block was placed");
         entry.height = height;
         entry.deco_top = deco_top;
+    }
+
+    /// Records a code line taller than its block's line height. The
+    /// lines of a position arrive in order.
+    fn push_tall(&mut self, position: usize, line: u32, height: f32) {
+        let before = match self.tall.last() {
+            Some(&(p, _, _)) if p as usize == position => {
+                self.tall_extra.last().copied().unwrap_or(0.0)
+            }
+            _ => 0.0,
+        };
+        let extra = before + (DocY::from(height) - DocY::from(self.entries[position].line_height));
+        self.tall.push((position as u32, line, height));
+        self.tall_extra.push(extra);
+    }
+
+    /// The sums of `tall_extra` again from entry `from` of the list to
+    /// the end of that entry's position, after the entries moved.
+    fn resum_tall(&mut self, from: usize) {
+        let Some(&(position, _, _)) = self.tall.get(from) else {
+            return;
+        };
+        let line_height = self.entries[position as usize].line_height;
+        let mut extra = match from.checked_sub(1) {
+            Some(prev) if self.tall[prev].0 == position => self.tall_extra[prev],
+            _ => 0.0,
+        };
+        for k in from..self.tall.len() {
+            if self.tall[k].0 != position {
+                break;
+            }
+            extra += DocY::from(self.tall[k].2) - DocY::from(line_height);
+            self.tall_extra[k] = extra;
+        }
+    }
+
+    /// Whether each stored sum equals the walk from its position's
+    /// first entry, bit for bit, and the lines of a position rise.
+    fn tall_sums_hold(&self) -> bool {
+        if self.tall.len() != self.tall_extra.len() {
+            return false;
+        }
+        let mut extra: DocY = 0.0;
+        let mut prev: Option<(u32, u32)> = None;
+        for (k, &(position, line, height)) in self.tall.iter().enumerate() {
+            match prev {
+                Some((p, l)) if p == position => {
+                    if l >= line {
+                        return false;
+                    }
+                }
+                _ => extra = 0.0,
+            }
+            extra += DocY::from(height) - DocY::from(self.entries[position as usize].line_height);
+            if extra.to_bits() != self.tall_extra[k].to_bits() {
+                return false;
+            }
+            prev = Some((position, line));
+        }
+        true
+    }
+
+    /// The extra height of the wrapped lines of `position` above
+    /// `line`, and how many of the position's entries they are.
+    fn extra_above(&self, position: usize, line: usize) -> (DocY, usize) {
+        let p = position as u32;
+        let lo = self.tall.partition_point(|&(tp, _, _)| tp < p);
+        let above = self.tall[lo..].partition_point(|&(tp, l, _)| tp == p && (l as usize) < line);
+        let extra = match above {
+            0 => 0.0,
+            n => self.tall_extra[lo + n - 1],
+        };
+        (extra, above)
     }
 
     /// This position's slice of the tall-line exceptions.
@@ -365,26 +847,30 @@ impl BlockTable {
         &self.tall[lo..hi]
     }
 
-    /// The recorded top of line `line`, reproducing the placement
+    /// The recorded top of unit `unit`, reproducing the placement
     /// arithmetic bit for bit: the shared advance in closed form, plus
-    /// the wrapped lines' extra heights accumulated in order.
-    fn code_line_top(&self, position: usize, line: usize) -> f32 {
+    /// the wrapped units' extra heights as the pass accumulated them.
+    fn unit_top(&self, position: usize, unit: usize) -> DocY {
         let entry = &self.entries[position];
-        let mut extra = 0.0_f32;
-        for &(_, l, height) in self.tall_of(position) {
-            if l as usize >= line {
-                break;
-            }
-            extra += height - entry.line_height;
-        }
-        code_line_y(entry.content_y + entry.pad, line, entry.line_height, extra)
+        let (extra, _) = self.extra_above(position, unit);
+        code_line_y(
+            entry.content_y + DocY::from(entry.pad),
+            unit,
+            entry.line_height,
+            extra,
+        )
+    }
+
+    /// The recorded top of line `line`: its first unit's.
+    fn code_line_top(&self, position: usize, line: usize) -> DocY {
+        self.unit_top(position, self.unit_of(position, line))
     }
 }
 
 /// A code line's top from the panel's first-line base: one shared
 /// expression, so placement, the table and re-entry agree bit for bit.
-fn code_line_y(base: f32, line: usize, line_height: f32, extra: f32) -> f32 {
-    base + line as f32 * line_height + extra
+fn code_line_y(base: DocY, line: usize, line_height: f32, extra: DocY) -> DocY {
+    base + line as DocY * DocY::from(line_height) + extra
 }
 
 /// Materialized positions while retention is bounded: a contiguous
@@ -479,7 +965,7 @@ impl LayoutDoc {
 
     /// The expansion of the abbreviation under (`x`, `y`), if a run
     /// standing for one sits there.
-    pub fn abbr_at<'a>(&'a self, doc: &'a Document, x: f32, y: f32) -> Option<&'a str> {
+    pub fn abbr_at<'a>(&'a self, doc: &'a Document, x: f32, y: DocY) -> Option<&'a str> {
         let (head, tail) = self.runs_in(y, y);
         self.runs[head]
             .iter()
@@ -488,7 +974,7 @@ impl LayoutDoc {
                 let inside = x >= r.x
                     && x <= r.x + r.width
                     && y >= r.y
-                    && y <= r.y + metrics::LINE_HEIGHT * r.size;
+                    && y <= r.y + DocY::from(metrics::LINE_HEIGHT * r.size);
                 if !inside {
                     return None;
                 }
@@ -545,7 +1031,7 @@ impl LayoutDoc {
         (side_base, family_map)
     }
 
-    pub fn splice(&mut self, scratch: &mut LayoutDoc, top: f32) {
+    pub fn splice(&mut self, scratch: &mut LayoutDoc, top: DocY) {
         let base_runs = self.runs.len();
         let (side_base, family_map) = self.merge_refs(scratch);
         self.runs.extend(scratch.runs.drain(..).map(|mut run| {
@@ -613,15 +1099,15 @@ impl LayoutDoc {
 
     /// The task block whose checkbox square holds the point, a small
     /// halo included so the square is easy to hit.
-    pub fn checkbox_at(&self, x: f32, y: f32) -> Option<usize> {
+    pub fn checkbox_at(&self, x: f32, y: DocY) -> Option<usize> {
         let pad = 2.0;
         self.checkboxes
             .iter()
             .find(|c| {
                 x >= c.x - pad
                     && x <= c.x + c.side + pad
-                    && y >= c.y - pad
-                    && y <= c.y + c.side + pad
+                    && y >= c.y - DocY::from(pad)
+                    && y <= c.y + DocY::from(c.side) + DocY::from(pad)
             })
             .map(|c| c.block as usize)
     }
@@ -652,11 +1138,11 @@ impl LayoutDoc {
 pub struct MathGlyph {
     pub glyph: u16,
     pub x: f32,
-    pub y: f32,
+    pub y: DocY,
     pub size: f32,
     pub ch: Option<char>,
-    pub top: f32,
-    pub bottom: f32,
+    pub top: DocY,
+    pub bottom: DocY,
     /// The left and right edges of the formula's box, as `top` and
     /// `bottom` are its vertical edges: a table's measuring pass and the
     /// alignment of a line read them, a space or a phantom that opens or
@@ -672,10 +1158,10 @@ impl MathGlyph {
     /// the paint of a strip: its formula's box, which holds a sized
     /// delimiter and a display operator whole, and a margin around the
     /// baseline for a glyph whose ink passes the box.
-    pub fn ink(&self) -> (f32, f32) {
+    pub fn ink(&self) -> (DocY, DocY) {
         (
-            self.top.min(self.y - 1.2 * self.size),
-            self.bottom.max(self.y + 0.6 * self.size),
+            self.top.min(self.y - DocY::from(1.2 * self.size)),
+            self.bottom.max(self.y + DocY::from(0.6 * self.size)),
         )
     }
 }
@@ -684,8 +1170,8 @@ impl MathGlyph {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TableRow {
     pub block: usize,
-    pub top: f32,
-    pub bottom: f32,
+    pub top: DocY,
+    pub bottom: DocY,
 }
 
 /// One laid-out code line: the runs it produced and the inputs to
@@ -696,16 +1182,23 @@ pub struct TableRow {
 pub struct CodeLine {
     pub block: usize,
     pub line: usize,
+    /// The record's bytes in its line: the whole line, or one piece of
+    /// a line longer than `LONG_LINE`.
+    pub bytes: Range<usize>,
+    /// The record's unit in its block's position.
+    unit: usize,
+    /// Whether the record is a piece of a line longer than `LONG_LINE`.
+    piece: bool,
     runs: Range<usize>,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     size: f32,
     line_height: f32,
     wrap_width: f32,
 }
 
 /// Height of one index bucket in layout units.
-const BUCKET_H: f32 = 512.0;
+const BUCKET_H: DocY = 512.0;
 
 /// Coarse y buckets over the layout's element vectors. Filled in append
 /// order behind a watermark; queries answer with a conservative indexed
@@ -728,7 +1221,7 @@ struct Buckets {
 }
 
 impl Buckets {
-    fn note(&mut self, index: usize, y0: f32, y1: f32) {
+    fn note(&mut self, index: usize, y0: DocY, y1: DocY) {
         let b0 = (y0.max(0.0) / BUCKET_H) as usize;
         let b1 = (y1.max(y0).max(0.0) / BUCKET_H) as usize;
         if self.spans.len() <= b1 {
@@ -743,7 +1236,7 @@ impl Buckets {
         }
     }
 
-    fn query(&self, y0: f32, y1: f32, len: usize) -> (Range<usize>, Range<usize>) {
+    fn query(&self, y0: DocY, y1: DocY, len: usize) -> (Range<usize>, Range<usize>) {
         let tail = self.indexed.min(len)..len;
         if self.spans.is_empty() {
             return (0..0, tail);
@@ -775,9 +1268,11 @@ impl LayoutDoc {
     pub fn index_more(&mut self) {
         let index = &mut self.index;
         for (i, run) in self.runs.iter().enumerate().skip(index.runs.indexed) {
-            index
-                .runs
-                .note(i, run.y, run.y + metrics::LINE_HEIGHT * run.size);
+            index.runs.note(
+                i,
+                run.y,
+                run.y + DocY::from(metrics::LINE_HEIGHT * run.size),
+            );
         }
         index.runs.indexed = self.runs.len();
         for (i, rect) in self.rects.iter().enumerate().skip(index.rects.indexed) {
@@ -785,7 +1280,9 @@ impl LayoutDoc {
         }
         index.rects.indexed = self.rects.len();
         for (i, image) in self.images.iter().enumerate().skip(index.images.indexed) {
-            index.images.note(i, image.y, image.y + image.height);
+            index
+                .images
+                .note(i, image.y, image.y + DocY::from(image.height));
         }
         index.images.indexed = self.images.len();
         for (i, g) in self.math_glyphs.iter().enumerate().skip(index.math.indexed) {
@@ -797,29 +1294,29 @@ impl LayoutDoc {
 
     /// Index ranges whose union holds every run touching `[y0, y1]`:
     /// the indexed head range and the unindexed tail.
-    pub fn runs_in(&self, y0: f32, y1: f32) -> (Range<usize>, Range<usize>) {
+    pub fn runs_in(&self, y0: DocY, y1: DocY) -> (Range<usize>, Range<usize>) {
         self.index.runs.query(y0, y1, self.runs.len())
     }
 
     /// As `runs_in`, over the decoration rectangles.
-    pub fn rects_in(&self, y0: f32, y1: f32) -> (Range<usize>, Range<usize>) {
+    pub fn rects_in(&self, y0: DocY, y1: DocY) -> (Range<usize>, Range<usize>) {
         self.index.rects.query(y0, y1, self.rects.len())
     }
 
     /// As `runs_in`, over the placed images.
-    pub fn images_in(&self, y0: f32, y1: f32) -> (Range<usize>, Range<usize>) {
+    pub fn images_in(&self, y0: DocY, y1: DocY) -> (Range<usize>, Range<usize>) {
         self.index.images.query(y0, y1, self.images.len())
     }
 
     /// As `runs_in`, over the typeset math glyphs.
-    pub fn math_in(&self, y0: f32, y1: f32) -> (Range<usize>, Range<usize>) {
+    pub fn math_in(&self, y0: DocY, y1: DocY) -> (Range<usize>, Range<usize>) {
         self.index.math.query(y0, y1, self.math_glyphs.len())
     }
 
     /// Link target under a point in document coordinates, if any.
     /// The hit box of a run spans its full line height. The index keeps
     /// this a search; it runs on every mouse move.
-    pub fn link_at<'a>(&'a self, doc: &'a Document, x: f32, y: f32) -> Option<&'a str> {
+    pub fn link_at<'a>(&'a self, doc: &'a Document, x: f32, y: DocY) -> Option<&'a str> {
         let (head, tail) = self.runs_in(y, y);
         let run_hit = self.runs[head]
             .iter()
@@ -829,7 +1326,7 @@ impl LayoutDoc {
                 let inside = x >= r.x
                     && x <= r.x + r.width
                     && y >= r.y
-                    && y <= r.y + metrics::LINE_HEIGHT * r.size;
+                    && y <= r.y + DocY::from(metrics::LINE_HEIGHT * r.size);
                 inside.then_some(target)
             });
         run_hit.or_else(|| {
@@ -839,7 +1336,10 @@ impl LayoutDoc {
                 .chain(&self.images[tail])
                 .find_map(|i| {
                     let target = i.link.as_deref()?;
-                    let inside = x >= i.x && x <= i.x + i.width && y >= i.y && y <= i.y + i.height;
+                    let inside = x >= i.x
+                        && x <= i.x + i.width
+                        && y >= i.y
+                        && y <= i.y + DocY::from(i.height);
                     inside.then_some(target)
                 })
         })
@@ -848,18 +1348,18 @@ impl LayoutDoc {
     /// The image under a point in document coordinates, if any: the
     /// media a click can open in the viewer. Linked images answer here
     /// too, but `link_at` finds them first, so a click follows the link.
-    pub fn image_at(&self, x: f32, y: f32) -> Option<&ImagePlace> {
+    pub fn image_at(&self, x: f32, y: DocY) -> Option<&ImagePlace> {
         let (head, tail) = self.images_in(y, y);
         self.images[head]
             .iter()
             .chain(&self.images[tail])
-            .find(|i| x >= i.x && x <= i.x + i.width && y >= i.y && y <= i.y + i.height)
+            .find(|i| x >= i.x && x <= i.x + i.width && y >= i.y && y <= i.y + DocY::from(i.height))
     }
 
     /// The details group of the summary row under `y`, when `x` sits at
     /// or right of the content column's start. The whole row toggles,
     /// the disclosure convention, so only the vertical band is tested.
-    pub fn summary_at(&self, doc: &Document, x: f32, y: f32) -> Option<u16> {
+    pub fn summary_at(&self, doc: &Document, x: f32, y: DocY) -> Option<u16> {
         if x < 0.0 {
             return None;
         }
@@ -871,13 +1371,13 @@ impl LayoutDoc {
                 let BlockKind::Summary { group, .. } = &doc.blocks[r.block].kind else {
                     return None;
                 };
-                let inside = y >= r.y && y <= r.y + metrics::LINE_HEIGHT * r.size;
+                let inside = y >= r.y && y <= r.y + DocY::from(metrics::LINE_HEIGHT * r.size);
                 inside.then_some(*group)
             })
     }
 
     /// Y position of a `#anchor` link target or a `footnote:` reference.
-    pub fn anchor_y(&self, target: &str) -> Option<f32> {
+    pub fn anchor_y(&self, target: &str) -> Option<DocY> {
         let slug = target.strip_prefix('#').unwrap_or(target);
         self.anchors
             .iter()
@@ -886,7 +1386,7 @@ impl LayoutDoc {
     }
 
     /// The y span of materialized geometry, None under full retention.
-    pub fn window_span(&self) -> Option<Range<f32>> {
+    pub fn window_span(&self) -> Option<Range<DocY>> {
         let window = self.window.as_ref()?;
         if window.marks.is_empty() {
             return Some(0.0..0.0);
@@ -911,7 +1411,7 @@ impl LayoutDoc {
     /// The recorded top of a block, and of a line inside a code block,
     /// from the block table: the position of a cold region without its
     /// geometry. None before the pass places the block.
-    pub fn approx_top(&self, block: usize, span: usize) -> Option<f32> {
+    pub fn approx_top(&self, block: usize, span: usize) -> Option<DocY> {
         let position = *self.table.position_of_block.get(block)?;
         if position == u32::MAX {
             return None;
@@ -931,11 +1431,11 @@ impl LayoutDoc {
     /// and a block folded inside a closed details group has no
     /// position. None above the first block, and before the pass
     /// places one.
-    pub fn block_at(&self, y: f32) -> Option<usize> {
+    pub fn block_at(&self, y: DocY) -> Option<usize> {
         let top = |position: usize| {
             let entry = &self.table.entries[position];
             if entry.flags & ENTRY_CODE != 0 {
-                self.table.code_line_top(position, 0)
+                self.table.unit_top(position, 0)
             } else {
                 entry.y
             }
@@ -949,7 +1449,7 @@ impl LayoutDoc {
     /// block table: the last of its `lines` whose top is at or above
     /// `y`, the inverse of `approx_top`. None before the pass places
     /// the block, and for a block that is not code.
-    pub fn code_line_at(&self, block: usize, lines: usize, y: f32) -> Option<usize> {
+    pub fn code_line_at(&self, block: usize, lines: usize, y: DocY) -> Option<usize> {
         let position = *self.table.position_of_block.get(block)?;
         if position == u32::MAX {
             return None;
@@ -958,21 +1458,22 @@ impl LayoutDoc {
         if self.table.entries[position].flags & ENTRY_CODE == 0 {
             return None;
         }
-        let (mut at, mut past) = (0, lines.max(1));
+        let units = self.table.unit_of(position, lines);
+        let (mut at, mut past) = (0, units.max(1));
         while at + 1 < past {
             let mid = at + (past - at) / 2;
-            if self.table.code_line_top(position, mid) <= y {
+            if self.table.unit_top(position, mid) <= y {
                 at = mid;
             } else {
                 past = mid;
             }
         }
-        Some(at)
+        Some(self.table.unit_place(position, at).line)
     }
 
     /// The recorded top and bottom of a block, from the block table.
     /// None before the pass places the block.
-    pub fn block_span(&self, block: usize) -> Option<Range<f32>> {
+    pub fn block_span(&self, block: usize) -> Option<Range<DocY>> {
         let position = *self.table.position_of_block.get(block)?;
         if position == u32::MAX {
             return None;
@@ -986,19 +1487,100 @@ impl LayoutDoc {
     /// the layout holds no glyphs for. None before the pass places the
     /// block, and for a block that is not code.
     pub fn code_line_seat(&self, block: usize, line: usize) -> Option<LineSeat> {
+        self.code_seat_at(block, line, 0)
+    }
+
+    /// `code_line_seat` for a place inside a line: in a line longer
+    /// than `LONG_LINE`, the first row of the piece holding byte `byte`
+    /// of the line, the nearest row the table knows.
+    pub fn code_seat_at(&self, block: usize, line: usize, byte: usize) -> Option<LineSeat> {
         let position = *self.table.position_of_block.get(block)?;
         if position == u32::MAX {
             return None;
         }
-        let entry = &self.table.entries[position as usize];
+        let position = position as usize;
+        let entry = &self.table.entries[position];
         if entry.flags & ENTRY_CODE == 0 {
             return None;
         }
+        let unit = self.table.unit_of_byte(position, line, byte);
         Some(LineSeat {
             x: entry.x0,
-            y: self.table.code_line_top(position as usize, line),
+            y: self.table.unit_top(position, unit),
             height: entry.line_height,
         })
+    }
+
+    /// `approx_top` for a place inside a line: in a code line longer
+    /// than `LONG_LINE`, the top of the piece holding byte `byte` of
+    /// the line. The line's top for any other line, the block's for a
+    /// block that is not code.
+    pub fn approx_top_at(&self, block: usize, span: usize, byte: usize) -> Option<DocY> {
+        let position = *self.table.position_of_block.get(block)?;
+        if position == u32::MAX {
+            return None;
+        }
+        let position = position as usize;
+        let entry = &self.table.entries[position];
+        if entry.flags & ENTRY_CODE == 0 {
+            return Some(entry.y);
+        }
+        let unit = self.table.unit_of_byte(position, span, byte);
+        Some(self.table.unit_top(position, unit))
+    }
+
+    /// The top and the bottom of what `approx_top_at` answers for in a
+    /// code block: a line, or the piece of a long line holding `byte`.
+    /// None for a block that is not code.
+    pub fn code_span_at(&self, block: usize, line: usize, byte: usize) -> Option<Range<DocY>> {
+        let position = *self.table.position_of_block.get(block)?;
+        if position == u32::MAX {
+            return None;
+        }
+        let position = position as usize;
+        if self.table.entries[position].flags & ENTRY_CODE == 0 {
+            return None;
+        }
+        // The units tile the block, so one ends where the next starts.
+        let unit = self.table.unit_of_byte(position, line, byte);
+        let top = self.table.unit_top(position, unit);
+        Some(top..self.table.unit_top(position, unit + 1).max(top))
+    }
+
+    /// The bytes, in its line, of the piece holding byte `byte` of a
+    /// code line longer than `LONG_LINE`. None for any other line.
+    pub fn code_piece_at(&self, block: usize, line: usize, byte: usize) -> Option<Range<usize>> {
+        let position = *self.table.position_of_block.get(block)?;
+        if position == u32::MAX {
+            return None;
+        }
+        let position = position as usize;
+        if self.table.entries[position].flags & ENTRY_CODE == 0 {
+            return None;
+        }
+        let unit = self.table.unit_of_byte(position, line, byte);
+        let (start, end) = self.table.unit_place(position, unit).piece?;
+        Some(start..end)
+    }
+
+    /// `code_line_at` with the place inside the line: the line standing
+    /// at height `y` and, in a line longer than `LONG_LINE`, the first
+    /// byte of the piece there; zero for any other line.
+    pub fn code_place_at(&self, block: usize, lines: usize, y: DocY) -> Option<(usize, usize)> {
+        let position = *self.table.position_of_block.get(block)?;
+        if position == u32::MAX {
+            return None;
+        }
+        let position = position as usize;
+        if self.table.entries[position].flags & ENTRY_CODE == 0 {
+            return None;
+        }
+        let units = self.table.unit_of(position, lines);
+        let at = partition(units.max(1), |unit| {
+            self.table.unit_top(position, unit) <= y
+        });
+        let place = self.table.unit_place(position, at.saturating_sub(1));
+        Some((place.line, place.piece.map_or(0, |(start, _)| start)))
     }
 }
 
@@ -1006,7 +1588,7 @@ impl LayoutDoc {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LineSeat {
     pub x: f32,
-    pub y: f32,
+    pub y: DocY,
     pub height: f32,
 }
 
@@ -1015,7 +1597,7 @@ pub struct LineSeat {
 pub struct ImagePlace {
     pub src: String,
     pub x: f32,
-    pub y: f32,
+    pub y: DocY,
     pub width: f32,
     pub height: f32,
     /// Click target when the image is wrapped in a link.
@@ -1040,7 +1622,7 @@ pub struct LayoutPass {
     covered: usize,
     notes_start: usize,
     has_notes: bool,
-    cursor: f32,
+    cursor: DocY,
     first: bool,
     prev_quote_depth: u8,
     prev_alert: Option<AlertKind>,
@@ -1066,18 +1648,60 @@ pub struct LayoutPass {
     pool_generation: u64,
     ctx: Option<std::sync::Arc<crate::layout::pool::ShapeCtx>>,
     /// Where seeding reached: the order position and, inside a code
-    /// block, the next line to claim.
+    /// block, the next unit to claim.
     seed_position: usize,
     seed_line: usize,
     /// Retention bound: scroll position and viewport height. None keeps
     /// every placed block, the export's and the tests' full layout.
-    retain: Option<(f32, f32)>,
+    retain: Option<(DocY, f32)>,
+    /// The character widths of the code face, once a long code block's
+    /// lines are measured past the kept ones: such a line of plain
+    /// ASCII is counted, not shaped (`rows`). None in a face that
+    /// cannot be counted and before a block asks.
+    counter: Option<super::rows::Widths>,
+    /// The order position whose lines are counted from here on, so the
+    /// pool is not fed the lines the count answers.
+    counting: Option<usize>,
+}
+
+/// A code block is counted once this many of its units are left when
+/// the pass moves past the kept ones. A shorter block is shaped whole,
+/// as before: reading a face's table costs more than it saves there.
+const COUNT_FROM: usize = 2048;
+
+/// How far ahead of the assembler the seed may run in a block that is
+/// counted. The seed starts again at half this distance, and the
+/// assembler places about four million counted units a second: a worker
+/// has 8 ms or more for a unit the count does not answer, and the
+/// longest unit, 8 KB, takes it about 6 ms. A quarter of this bound left
+/// the window's thread to shape such lines itself. A short line the
+/// seed passes costs about 0.1 µs, under 7 ms for a seed a wave of
+/// coloring puts back; a piece of a long line costs the read of its 8 KB.
+const SEED_AHEAD: usize = 65_536;
+
+/// Whether a code line's styled ranges all draw in the regular face.
+/// A markdown source asks for bold and italic, which the count's table
+/// does not hold.
+fn regular_face(segments: &[(Range<usize>, SyntaxRole)]) -> bool {
+    segments
+        .iter()
+        .all(|(_, role)| crate::style::highlight::role_face(*role) == (false, false))
 }
 
 impl LayoutPass {
     /// True once every block is placed.
     pub fn is_complete(&self) -> bool {
         self.done
+    }
+
+    /// Whether the layout holds the rows of byte `byte` of line `line`
+    /// of the open code block: the line is in the stretch the pass
+    /// kept, and in a line longer than `LONG_LINE`, the piece holding
+    /// the byte is. None when no code block is open.
+    pub fn keeps(&self, lay: &LayoutDoc, line: usize, byte: usize) -> Option<bool> {
+        let open = self.open.as_ref()?;
+        let unit = lay.table.unit_of_byte(open.position, line, byte);
+        Some(open.kept.as_ref().is_some_and(|kept| kept.contains(&unit)))
     }
 
     /// Attaches the shaping pool; the next slice claims it and seeds
@@ -1129,7 +1753,7 @@ impl LayoutPass {
 
     /// Bounds retention around a scroll position: blocks outside the
     /// band and its margin are measured into the table and dropped.
-    pub fn retain_around(&mut self, scroll: f32, viewport_h: f32) {
+    pub fn retain_around(&mut self, scroll: DocY, viewport_h: f32) {
         self.retain = Some((scroll, viewport_h));
     }
 
@@ -1178,7 +1802,8 @@ impl LayoutPass {
 /// The y range retention keeps materialized around a scroll position:
 /// wide enough to cover the paint band wherever its clamping puts it,
 /// with a viewport of margin so a small scroll re-shapes nothing.
-pub fn retain_range(scroll: f32, viewport_h: f32) -> Range<f32> {
+pub fn retain_range(scroll: DocY, viewport_h: f32) -> Range<DocY> {
+    let viewport_h = DocY::from(viewport_h);
     scroll - 5.0 * viewport_h..scroll + 6.0 * viewport_h
 }
 
@@ -1306,7 +1931,7 @@ fn settle_retention(
 pub fn code_lines_in(
     lay: &LayoutDoc,
     doc: &Document,
-    range: Range<f32>,
+    range: Range<DocY>,
 ) -> Vec<(usize, Range<usize>)> {
     let mut out = Vec::new();
     for position in positions_over(&lay.table, &range) {
@@ -1315,17 +1940,19 @@ pub fn code_lines_in(
             continue;
         }
         let block = entry.block as usize;
-        let total = code_line_count(doc, block);
-        let lines = lay.table.lines_over(position, total, &range);
-        if !lines.is_empty() {
-            out.push((block, lines));
+        let total = code_unit_count(doc, &lay.table, position);
+        let units = lay.table.lines_over(position, total, &range);
+        if !units.is_empty() {
+            let first = lay.table.unit_place(position, units.start).line;
+            let last = lay.table.unit_place(position, units.end - 1).line;
+            out.push((block, first..last + 1));
         }
     }
     out
 }
 
 /// The placed positions whose emission overlaps `range`.
-fn positions_over(table: &BlockTable, range: &Range<f32>) -> Range<usize> {
+fn positions_over(table: &BlockTable, range: &Range<DocY>) -> Range<usize> {
     let start = table.entries.partition_point(|e| e.bottom() < range.start);
     let end = table.entries.partition_point(|e| e.y <= range.end);
     start..end.max(start)
@@ -1346,12 +1973,12 @@ fn partition(n: usize, pred: impl Fn(usize) -> bool) -> usize {
 }
 
 impl BlockTable {
-    /// Lines of code position `position` overlapping `range`, out of
-    /// `total` lines. A line's bottom is the next line's top, since the
-    /// lines tile the panel.
-    fn lines_over(&self, position: usize, total: usize, range: &Range<f32>) -> Range<usize> {
-        let start = partition(total, |l| self.code_line_top(position, l + 1) < range.start);
-        let end = partition(total, |l| self.code_line_top(position, l) <= range.end);
+    /// Units of code position `position` overlapping `range`, out of
+    /// `total` units. A unit's bottom is the next unit's top, since the
+    /// units tile the panel.
+    fn lines_over(&self, position: usize, total: usize, range: &Range<DocY>) -> Range<usize> {
+        let start = partition(total, |u| self.unit_top(position, u + 1) < range.start);
+        let end = partition(total, |u| self.unit_top(position, u) <= range.end);
         start..end.max(start)
     }
 }
@@ -1364,6 +1991,12 @@ fn code_line_count(doc: &Document, block: usize) -> usize {
     }
 }
 
+/// The unit count of a placed code position; zero for anything else.
+fn code_unit_count(doc: &Document, table: &BlockTable, position: usize) -> usize {
+    let lines = code_line_count(doc, table.entries[position].block as usize);
+    table.unit_of(position, lines)
+}
+
 /// One side of a window fill: whole positions to replay and, at the
 /// seam with the surviving window, the line extension of a code block
 /// already materialized, shaped without its panel. `fill` is the y
@@ -1372,7 +2005,7 @@ fn code_line_count(doc: &Document, block: usize) -> usize {
 struct FillPlan {
     positions: Range<usize>,
     extend: Option<(usize, Range<usize>)>,
-    fill: Range<f32>,
+    fill: Range<DocY>,
 }
 
 impl FillPlan {
@@ -1428,7 +2061,7 @@ pub fn window_to(
     cfg: &ViewConfig,
     lay: &mut LayoutDoc,
     pool: Option<&std::sync::Arc<crate::layout::pool::ShapePool>>,
-    scroll: f32,
+    scroll: DocY,
     viewport_h: f32,
     fill_band: bool,
 ) -> bool {
@@ -1439,7 +2072,7 @@ pub fn window_to(
     let fill = if fill_band {
         range.clone()
     } else {
-        scroll..scroll + viewport_h
+        scroll..scroll + DocY::from(viewport_h)
     };
     let keep = positions_over(&lay.table, &range);
     let target = positions_over(&lay.table, &fill);
@@ -1524,8 +2157,8 @@ fn line_jump(
     lay: &LayoutDoc,
     kept: &Range<usize>,
     target: &Range<usize>,
-    range: &Range<f32>,
-    fill: &Range<f32>,
+    range: &Range<DocY>,
+    fill: &Range<DocY>,
 ) -> bool {
     let window = lay.window.as_ref().expect("windowed layout");
     let jump = |position: usize| {
@@ -1533,7 +2166,7 @@ fn line_jump(
         if entry.flags & ENTRY_CODE == 0 || !target.contains(&position) {
             return false;
         }
-        let total = code_line_count(doc, entry.block as usize);
+        let total = code_unit_count(doc, &lay.table, position);
         let allowed = lay.table.lines_over(position, total, range);
         let lines = &window.marks[position - window.start].lines;
         // The segment line eviction will leave, including its collapse
@@ -1553,7 +2186,7 @@ fn plan_line_evictions(
     doc: &Document,
     lay: &LayoutDoc,
     kept: &Range<usize>,
-    range: &Range<f32>,
+    range: &Range<DocY>,
 ) -> (Option<usize>, Option<usize>) {
     let window = lay.window.as_ref().expect("windowed layout");
     let mark_of = |position: usize| &window.marks[position - window.start];
@@ -1561,7 +2194,7 @@ fn plan_line_evictions(
     let mut back = None;
     let first = &lay.table.entries[kept.start];
     if first.flags & ENTRY_CODE != 0 {
-        let total = code_line_count(doc, first.block as usize);
+        let total = code_unit_count(doc, &lay.table, kept.start);
         let allowed = lay.table.lines_over(kept.start, total, range);
         let lines = &mark_of(kept.start).lines;
         if lines.start < allowed.start {
@@ -1571,7 +2204,7 @@ fn plan_line_evictions(
     let last_pos = kept.end - 1;
     let last = &lay.table.entries[last_pos];
     if last.flags & ENTRY_CODE != 0 {
-        let total = code_line_count(doc, last.block as usize);
+        let total = code_unit_count(doc, &lay.table, last_pos);
         let allowed = lay.table.lines_over(last_pos, total, range);
         let lines = &mark_of(last_pos).lines;
         if lines.end > allowed.end {
@@ -1588,7 +2221,7 @@ fn plan_fill_front(
     lay: &LayoutDoc,
     kept: &Range<usize>,
     target: &Range<usize>,
-    fill: &Range<f32>,
+    fill: &Range<DocY>,
 ) -> FillPlan {
     let positions = target.start..kept.start.min(target.end).max(target.start);
     let mut extend = None;
@@ -1596,7 +2229,7 @@ fn plan_fill_front(
     if first.flags & ENTRY_CODE != 0 && target.contains(&kept.start) {
         let window = lay.window.as_ref().expect("windowed layout");
         let lines = &window.marks[kept.start - window.start].lines;
-        let total = code_line_count(doc, first.block as usize);
+        let total = code_unit_count(doc, &lay.table, kept.start);
         let need = lay.table.lines_over(kept.start, total, fill);
         if need.start < lines.start {
             extend = Some((kept.start, need.start..lines.start));
@@ -1616,7 +2249,7 @@ fn plan_fill_back(
     lay: &LayoutDoc,
     kept: &Range<usize>,
     target: &Range<usize>,
-    fill: &Range<f32>,
+    fill: &Range<DocY>,
 ) -> FillPlan {
     let positions = kept.end.max(target.start)..target.end.max(kept.end);
     let mut extend = None;
@@ -1625,7 +2258,7 @@ fn plan_fill_back(
     if last.flags & ENTRY_CODE != 0 && target.contains(&last_pos) {
         let window = lay.window.as_ref().expect("windowed layout");
         let lines = &window.marks[last_pos - window.start].lines;
-        let total = code_line_count(doc, last.block as usize);
+        let total = code_unit_count(doc, &lay.table, last_pos);
         let need = lay.table.lines_over(last_pos, total, fill);
         if need.end > lines.end {
             extend = Some((last_pos, lines.end..need.end));
@@ -1658,7 +2291,7 @@ struct Frame {
     x_base: f32,
     avail: f32,
     gap: f32,
-    region_top: f32,
+    region_top: DocY,
     base_size: f32,
     is_list: bool,
 }
@@ -1678,24 +2311,30 @@ struct OpenCode {
     /// Whether the block draws its panel; a whole-file code document
     /// does not.
     framed: bool,
-    y0: f32,
+    y0: DocY,
     pad: f32,
     size: f32,
     line_height: f32,
     wrap_width: f32,
-    line: usize,
-    /// Height beyond the shared line height accumulated by wrapped lines.
-    extra: f32,
-    /// Lines inside the retention bound so far.
+    /// The next unit to place.
+    unit: usize,
+    /// Height beyond the shared line height accumulated by wrapped units.
+    extra: DocY,
+    /// Units inside the retention bound so far.
     kept: Option<Range<usize>>,
     /// Element state at the block's start, for dropping it whole.
     counts: ElementCounts,
 }
 
 impl OpenCode {
-    /// The top of the next line to place: the bottom of what is placed.
-    fn line_top(&self) -> f32 {
-        code_line_y(self.y0 + self.pad, self.line, self.line_height, self.extra)
+    /// The top of the next unit to place: the bottom of what is placed.
+    fn line_top(&self) -> DocY {
+        code_line_y(
+            self.y0 + DocY::from(self.pad),
+            self.unit,
+            self.line_height,
+            self.extra,
+        )
     }
 }
 
@@ -1767,6 +2406,8 @@ pub fn layout_begin(
         seed_position: 0,
         seed_line: 0,
         retain: None,
+        counter: None,
+        counting: None,
     };
     let mut out = LayoutDoc::default();
     out.table.margin = margin;
@@ -1829,12 +2470,12 @@ pub fn layout_more(
     pool_sync(doc, theme, cfg, pass);
     // Seed before the first deadline check, so even an expired slice
     // leaves the workers fed for the next one.
-    pool_top_up(doc, pass);
+    pool_top_up(doc, out, pass);
     while !pass.done {
         if deadline.is_some_and(|at| Instant::now() >= at) {
             return false;
         }
-        pool_top_up(doc, pass);
+        pool_top_up(doc, out, pass);
         layout_step(doc, theme, fonts, media, cfg, out, pass);
     }
     // A bounded pass dropped most blocks but their side text stayed
@@ -1860,7 +2501,7 @@ fn layout_comic(
     pass: &mut LayoutPass,
 ) {
     let viewport = pass.content_width + 2.0 * pass.margin;
-    let mut cursor = 0.0f32;
+    let mut cursor: DocY = 0.0;
     // A pair row stays open while its left page waits for the right.
     let mut open_row = false;
     let mut page = 0usize;
@@ -1873,7 +2514,7 @@ fn layout_comic(
                     y: cursor,
                     content_y: cursor,
                     height: 0.0,
-                    deco_top: f32::NAN,
+                    deco_top: DocY::NAN,
                     line_height: 0.0,
                     pad: 0.0,
                     x0: 0.0,
@@ -1899,7 +2540,7 @@ fn layout_comic(
                 let scale = (viewport / iw).min(slot / ih);
                 let (w, h) = (iw * scale, ih * scale);
                 let x = (viewport - w) / 2.0;
-                (x, cursor + (slot - h) / 2.0, w, h, cursor, slot)
+                (x, cursor + DocY::from((slot - h) / 2.0), w, h, cursor, slot)
             }
             ComicFit::Two { height } => {
                 let slot = height.max(50.0);
@@ -1907,7 +2548,7 @@ fn layout_comic(
                     let scale = (viewport / iw).min(slot / ih);
                     let (w, h) = (iw * scale, ih * scale);
                     let x = (viewport - w) / 2.0;
-                    (x, cursor + (slot - h) / 2.0, w, h, cursor, slot)
+                    (x, cursor + DocY::from((slot - h) / 2.0), w, h, cursor, slot)
                 } else {
                     let half = viewport / 2.0;
                     let scale = (half / iw).min(slot / ih);
@@ -1915,7 +2556,7 @@ fn layout_comic(
                     let first = page % 2 == 1;
                     let left = first != (cfg.direction == DirectionMode::Rtl);
                     let x = if left { half - w } else { half };
-                    let y = cursor + (slot - h) / 2.0;
+                    let y = cursor + DocY::from((slot - h) / 2.0);
                     // The first page of a spread holds its row open at
                     // the cursor; its pair closes it and the cursor
                     // moves on. Forced RTL seats the first page right.
@@ -1940,23 +2581,25 @@ fn layout_comic(
                 y: slot_top,
                 content_y: slot_top,
                 height: match cfg.comic {
-                    ComicFit::Width => h,
-                    ComicFit::Page { height } | ComicFit::Two { height } => height.max(50.0),
+                    ComicFit::Width => DocY::from(h),
+                    ComicFit::Page { height } | ComicFit::Two { height } => {
+                        DocY::from(height.max(50.0))
+                    }
                 },
-                deco_top: f32::NAN,
+                deco_top: DocY::NAN,
                 line_height: 0.0,
                 pad: 0.0,
                 x0: 0.0,
                 flags: 0,
             },
         );
-        cursor += advance;
+        cursor += DocY::from(advance);
         page += 1;
     }
     if open_row {
         // A last odd page left its row open; the row still spans a slot.
         if let ComicFit::Two { height } = cfg.comic {
-            cursor += height.max(50.0);
+            cursor += DocY::from(height.max(50.0));
         }
     }
     out.height = cursor;
@@ -1985,7 +2628,7 @@ fn pool_sync(doc: &Document, theme: &Theme, cfg: &ViewConfig, pass: &mut LayoutP
     match &pass.open {
         Some(open) => {
             pass.seed_position = open.position;
-            pass.seed_line = open.line;
+            pass.seed_line = open.unit;
         }
         None => {
             pass.seed_position = pass.position;
@@ -1995,7 +2638,18 @@ fn pool_sync(doc: &Document, theme: &Theme, cfg: &ViewConfig, pass: &mut LayoutP
 }
 
 /// Keeps the claim queue ahead of the assembler by a bounded window.
-fn pool_top_up(doc: &Document, pass: &mut LayoutPass) {
+fn pool_top_up(doc: &Document, out: &mut LayoutDoc, pass: &mut LayoutPass) {
+    // This runs before each step, and under the count a step costs less
+    // than a read of the backlog behind its locks. A seed still half its
+    // bound ahead of the assembler waits.
+    if let (Some(counted), Some(open)) = (pass.counting, pass.open.as_ref()) {
+        if open.position == counted
+            && pass.seed_position == counted
+            && pass.seed_line >= open.unit + SEED_AHEAD / 2
+        {
+            return;
+        }
+    }
     let Some(pool) = pass.pool.clone() else {
         return;
     };
@@ -2003,22 +2657,64 @@ fn pool_top_up(doc: &Document, pass: &mut LayoutPass) {
         return;
     };
     let window = 4 * pool.width();
-    while pool.backlog() < window && pass.seed_position < pass.order.len() {
+    // Under the count the assembler passes a unit without taking its
+    // result, so the pool stays full and the seed stops while the
+    // assembler goes on. A job for a unit already placed serves nothing:
+    // the seed starts at the assembler's place, as `pool_sync` puts it.
+    let assembler = pass.counting.map(|_| match &pass.open {
+        Some(open) => (open.position, open.unit),
+        None => (pass.position, 0),
+    });
+    if let Some(at) = assembler {
+        if (pass.seed_position, pass.seed_line) < at {
+            (pass.seed_position, pass.seed_line) = at;
+        }
+    }
+    // The backlog is read behind two locks: once here and once after
+    // each job, not at each line the loop passes without a job.
+    let mut backlog = pool.backlog();
+    while backlog < window && pass.seed_position < pass.order.len() {
         let index = pass.order[pass.seed_position];
         let block = &doc.blocks[index];
         if let BlockKind::CodeBlock {
             lines, highlights, ..
         } = &block.kind
         {
-            if pass.seed_line >= lines.len() {
+            out.table.read_long(doc, pass.seed_position, index);
+            if pass.seed_line >= out.table.unit_of(pass.seed_position, lines.len()) {
                 pass.seed_position += 1;
                 pass.seed_line = 0;
                 continue;
             }
-            let line_index = pass.seed_line;
+            // In the block being counted no unit left may need a job,
+            // and only a job fills the backlog: the distance to the
+            // assembler bounds the seed there, not the end of the block.
+            if pass.counting == Some(pass.seed_position)
+                && assembler.is_some_and(|(position, unit)| {
+                    position == pass.seed_position && pass.seed_line >= unit + SEED_AHEAD
+                })
+            {
+                break;
+            }
+            let unit_index = pass.seed_line;
             pass.seed_line += 1;
-            let line = lines.line(&doc.source, line_index);
-            if line.is_empty() {
+            let unit = unit_text(
+                &out.table,
+                pass.seed_position,
+                unit_index,
+                lines,
+                highlights,
+                &doc.source,
+            );
+            if unit.text.is_empty() {
+                continue;
+            }
+            // A unit the assembler counts needs no shaping.
+            if pass.counting == Some(pass.seed_position)
+                && pass.counter.is_some()
+                && super::rows::countable(unit.text)
+                && highlights.get(unit.line).is_none_or(|s| regular_face(s))
+            {
                 continue;
             }
             // Mirrors open_code: the pad and wrap width the assembler
@@ -2038,13 +2734,15 @@ fn pool_top_up(doc: &Document, pass: &mut LayoutPass) {
             };
             pool.submit(Job {
                 generation: pass.pool_generation,
-                key: StepKey::step(pass.seed_position, line_index),
+                key: StepKey::step(pass.seed_position, unit_index),
                 ctx: std::sync::Arc::clone(&ctx),
                 work: Work::CodeLine {
-                    line: line.to_string(),
-                    segments: highlights.get(line_index).cloned().unwrap_or_default(),
+                    line: unit.text.to_string(),
+                    segments: unit.segments.into_owned(),
                     block_index: index,
-                    line_index,
+                    line_index: unit.line,
+                    unit: unit_index,
+                    piece: unit.piece,
                     x0: x_base + pad,
                     size,
                     line_height: metrics::LINE_HEIGHT * size,
@@ -2052,6 +2750,7 @@ fn pool_top_up(doc: &Document, pass: &mut LayoutPass) {
                     prose: doc.plain_file,
                 },
             });
+            backlog = pool.backlog();
         } else {
             let position = pass.seed_position;
             pass.seed_position += 1;
@@ -2083,6 +2782,7 @@ fn pool_top_up(doc: &Document, pass: &mut LayoutPass) {
                     avail,
                 },
             });
+            backlog = pool.backlog();
         }
     }
 }
@@ -2213,13 +2913,13 @@ pub fn layout_step(
 
 /// Height of what is placed: the running cursor, or the open code block's
 /// panel bottom while it fills.
-fn placed_height(pass: &LayoutPass) -> f32 {
+fn placed_height(pass: &LayoutPass) -> DocY {
     if pass.first {
         return 0.0;
     }
     match &pass.open {
-        Some(open) => open.line_top() + open.pad + pass.vertical_margin,
-        None => pass.cursor + pass.vertical_margin,
+        Some(open) => open.line_top() + DocY::from(open.pad) + DocY::from(pass.vertical_margin),
+        None => pass.cursor + DocY::from(pass.vertical_margin),
     }
 }
 
@@ -2240,16 +2940,16 @@ fn place_block(
 
     if pass.has_notes && position == pass.notes_start && !pass.first {
         let size = cfg.body_size * cfg.zoom;
-        pass.cursor += metrics::space_above(None, size);
+        pass.cursor += DocY::from(metrics::space_above(None, size));
         out.rects.push(DecoRect::fill(
             pass.margin,
             pass.cursor,
             pass.content_width,
-            (1.0 * cfg.zoom).max(1.0),
+            DocY::from((1.0 * cfg.zoom).max(1.0)),
             theme.blocks.rule,
         ));
         out.table.notes_rule = Some((position, pass.cursor));
-        pass.cursor += (1.0 * cfg.zoom).max(1.0);
+        pass.cursor += DocY::from((1.0 * cfg.zoom).max(1.0));
     }
     let Some((heading, is_list, base_size)) = block_metrics(block, cfg, doc.plain_file) else {
         out.table.push(
@@ -2259,7 +2959,7 @@ fn place_block(
                 y: pass.cursor,
                 content_y: pass.cursor,
                 height: 0.0,
-                deco_top: f32::NAN,
+                deco_top: DocY::NAN,
                 line_height: 0.0,
                 pad: 0.0,
                 x0: 0.0,
@@ -2271,17 +2971,17 @@ fn place_block(
     };
     let mut gap = 0.0;
     if pass.first {
-        pass.cursor = pass.vertical_margin;
+        pass.cursor = DocY::from(pass.vertical_margin);
         pass.first = false;
     } else if doc.plain_file {
         // A plain file's rows are uniform: blank lines are real rows
         // inside the blocks, so blocks meet with no added gap.
     } else if is_list && pass.prev_is_list {
         gap = 0.25 * base_size;
-        pass.cursor += gap;
+        pass.cursor += DocY::from(gap);
     } else {
         gap = metrics::space_above(heading, base_size);
-        pass.cursor += gap;
+        pass.cursor += DocY::from(gap);
     }
     if let BlockKind::Heading { anchor, .. } = &block.kind {
         out.anchors.push((anchor.clone(), pass.cursor));
@@ -2315,7 +3015,7 @@ fn place_block(
             &mut scratch,
         );
         out.splice(&mut scratch, pass.cursor);
-        pass.cursor += title_h + 0.25 * base_size;
+        pass.cursor += title_h + DocY::from(0.25 * base_size);
     }
     let lines = Marks {
         rects: out.rects.len(),
@@ -2349,7 +3049,7 @@ fn place_block(
             y: region_top,
             content_y: pass.cursor,
             height: 0.0,
-            deco_top: f32::NAN,
+            deco_top: DocY::NAN,
             line_height: if is_code {
                 metrics::LINE_HEIGHT * size
             } else {
@@ -2366,6 +3066,7 @@ fn place_block(
     // over as many steps as the slice budget allows.
     if is_code {
         pass.scratch = scratch;
+        out.table.read_long(doc, pass.position - 1, block_index);
         let open = open_code(
             theme,
             cfg,
@@ -2453,7 +3154,7 @@ pub(crate) fn shape_kind(
     avail: f32,
     summary_open: bool,
     scratch: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     match &block.kind {
         BlockKind::Summary { spans, .. } => layout_summary(
             fonts,
@@ -2477,7 +3178,10 @@ pub(crate) fn shape_kind(
                 },
                 bold: heading.is_some(),
                 block_index,
-                justify: heading.is_none() && cfg.justify,
+                // A paragraph the document places at the center or at
+                // the right has one alignment, as in CSS: each line
+                // keeps its own width and `align_lines` places it.
+                justify: heading.is_none() && cfg.justify && !(block.centered || block.right),
                 align: None,
             };
             flow_or_shape(
@@ -2521,7 +3225,7 @@ pub(crate) fn shape_kind(
         }
         // The chapter seam: one blank body line, nothing drawn; the
         // block spacing on both sides completes the larger gap.
-        BlockKind::ChapterBreak { .. } => metrics::LINE_HEIGHT * base_size,
+        BlockKind::ChapterBreak { .. } => DocY::from(metrics::LINE_HEIGHT * base_size),
         // A page break takes the seam's blank line. On screen a dashed
         // hairline in the rule color shows where the page ends; the
         // export draws nothing, the break itself is the paginator's.
@@ -2536,13 +3240,17 @@ pub(crate) fn shape_kind(
                 let mut x = x_base;
                 while x < end {
                     let width = dash.min(end - x);
-                    scratch
-                        .rects
-                        .push(DecoRect::fill(x, y, width, thickness, theme.blocks.rule));
+                    scratch.rects.push(DecoRect::fill(
+                        x,
+                        DocY::from(y),
+                        width,
+                        DocY::from(thickness),
+                        theme.blocks.rule,
+                    ));
                     x += dash + gap;
                 }
             }
-            height
+            DocY::from(height)
         }
         BlockKind::Rule => {
             let thickness = (1.0 * cfg.zoom).max(1.0);
@@ -2550,10 +3258,10 @@ pub(crate) fn shape_kind(
                 x_base,
                 0.0,
                 avail,
-                thickness,
+                DocY::from(thickness),
                 theme.blocks.rule,
             ));
-            thickness
+            DocY::from(thickness)
         }
         BlockKind::Table {
             header,
@@ -2680,6 +3388,15 @@ impl LayoutDoc {
         self.index = YIndex::default();
     }
 
+    /// Takes the pieces of the long lines of `other`, before a pass
+    /// places them. An edit cuts again the pieces it touches alone, so
+    /// a test compares an edited layout with a fresh pass over the
+    /// same pieces.
+    #[doc(hidden)]
+    pub fn adopt_pieces(&mut self, other: &LayoutDoc) {
+        self.table.long.clone_from(&other.table.long);
+    }
+
     /// Whether the code line records, the run vector and the window's
     /// marks agree: every record's runs lie inside the vector and rise
     /// with the records, the marks rise and stay inside both, and each
@@ -2759,7 +3476,7 @@ impl LayoutDoc {
         let window = self.window.as_mut().expect("windowed layout");
         let mark0 = window.marks.front().expect("a first position").clone();
         let upto = upto.clamp(mark0.lines.start, mark0.lines.end);
-        let cut = self.code_lines[..mark0.code].partition_point(|c| c.line < upto);
+        let cut = self.code_lines[..mark0.code].partition_point(|c| c.unit < upto);
         if cut > 0 {
             let lo = self.code_lines[0].runs.start;
             let hi = self.code_lines[cut - 1].runs.end;
@@ -2796,7 +3513,7 @@ impl LayoutDoc {
             0
         };
         let records = &self.code_lines[prev_code..last.code];
-        let cut = prev_code + records.partition_point(|c| c.line < from);
+        let cut = prev_code + records.partition_point(|c| c.unit < from);
         if cut < last.code {
             let lo = self.code_lines[cut].runs.start;
             self.runs.truncate(lo);
@@ -2929,8 +3646,10 @@ impl LayoutDoc {
         self.images.drain(..images);
         self.math_glyphs.drain(..math);
         self.code_lines.drain(..code);
+        // The frontier can fall between the rows of one wrapped line:
+        // its record stays, with the runs that remain.
         for record in &mut self.code_lines {
-            record.runs = record.runs.start - runs..record.runs.end - runs;
+            record.runs = record.runs.start.saturating_sub(runs)..record.runs.end - runs;
         }
         self.index = YIndex::default();
         code
@@ -3021,20 +3740,29 @@ fn seed_plan(
             &ctx.cfg,
             &doc.source,
         );
-        for line in lines {
-            let text = source_lines.line(&doc.source, line);
-            if text.is_empty() {
+        for unit_index in lines {
+            let unit = unit_text(
+                table,
+                position,
+                unit_index,
+                source_lines,
+                highlights,
+                &doc.source,
+            );
+            if unit.text.is_empty() {
                 continue;
             }
             pool.submit(Job {
                 generation,
-                key: StepKey::step(position, line),
+                key: StepKey::step(position, unit_index),
                 ctx: std::sync::Arc::clone(ctx),
                 work: Work::CodeLine {
-                    line: text.to_string(),
-                    segments: highlights.get(line).cloned().unwrap_or_default(),
+                    line: unit.text.to_string(),
+                    segments: unit.segments.into_owned(),
                     block_index: entry.block as usize,
-                    line_index: line,
+                    line_index: unit.line,
+                    unit: unit_index,
+                    piece: unit.piece,
                     x0: x_base + entry.pad,
                     size: code_face(doc.plain_file, &ctx.cfg).1 * ctx.cfg.zoom,
                     line_height: entry.line_height,
@@ -3060,7 +3788,7 @@ fn seed_plan(
         }
         let block = &doc.blocks[entry.block as usize];
         if entry.flags & ENTRY_CODE != 0 {
-            let total = code_line_count(doc, entry.block as usize);
+            let total = code_unit_count(doc, table, position);
             seed_lines(position, table.lines_over(position, total, &plan.fill));
             continue;
         }
@@ -3178,7 +3906,7 @@ fn replay_position(
     cfg: &ViewConfig,
     table: &BlockTable,
     position: usize,
-    fill: &Range<f32>,
+    fill: &Range<DocY>,
     take: &impl Fn(StepKey) -> Option<crate::layout::pool::Shaped>,
     out: &mut LayoutDoc,
 ) -> Range<usize> {
@@ -3189,7 +3917,7 @@ fn replay_position(
                 table.margin,
                 y,
                 table.content_width,
-                (1.0 * cfg.zoom).max(1.0),
+                DocY::from((1.0 * cfg.zoom).max(1.0)),
                 theme.blocks.rule,
             ));
         }
@@ -3234,7 +3962,7 @@ fn replay_position(
                 out.rects.push(rect);
             }
         }
-        let total = code_line_count(doc, entry.block as usize);
+        let total = code_unit_count(doc, table, position);
         lines = table.lines_over(position, total, fill);
         replay_code_lines(
             doc,
@@ -3305,7 +4033,8 @@ fn replay_position(
     lines
 }
 
-/// Re-shapes a recorded code block's lines at their recorded tops.
+/// Re-shapes a recorded code block's units `lines` at their recorded
+/// tops.
 #[allow(clippy::too_many_arguments)]
 fn replay_code_lines(
     doc: &Document,
@@ -3336,35 +4065,30 @@ fn replay_code_lines(
     let x0 = x_base + entry.pad;
     let wrap_width = (avail - 2.0 * entry.pad).max(40.0);
     let size = code_face(doc.plain_file, cfg).1 * cfg.zoom;
-    let base = entry.content_y + entry.pad;
+    let base = entry.content_y + DocY::from(entry.pad);
     let tall = table.tall_of(position);
-    let mut next_tall = 0;
-    let mut extra = 0.0_f32;
-    while next_tall < tall.len() && (tall[next_tall].1 as usize) < lines.start {
-        extra += tall[next_tall].2 - entry.line_height;
-        next_tall += 1;
-    }
-    let empty: Vec<(Range<usize>, SyntaxRole)> = Vec::new();
+    let (mut extra, mut next_tall) = table.extra_above(position, lines.start);
     let mut scratch = LayoutDoc::default();
     for line in lines {
         let top = code_line_y(base, line, entry.line_height, extra);
-        let text = source_lines.line(&doc.source, line);
-        if !text.is_empty() {
+        let unit = unit_text(table, position, line, source_lines, highlights, &doc.source);
+        if !unit.text.is_empty() {
             match take(StepKey::step(position, line)) {
                 Some(shaped) => {
                     let mut ready = shaped.scratch;
                     out.splice(&mut ready, top);
                 }
                 None => {
-                    let segments = highlights.get(line).unwrap_or(&empty);
                     shape_code_line_step(
                         fonts,
                         theme,
                         cfg,
-                        text,
-                        segments,
+                        unit.text,
+                        &unit.segments,
                         entry.block as usize,
+                        unit.line,
                         line,
+                        unit.piece,
                         x0,
                         size,
                         entry.line_height,
@@ -3377,7 +4101,7 @@ fn replay_code_lines(
             }
         }
         if next_tall < tall.len() && tall[next_tall].1 as usize == line {
-            extra += tall[next_tall].2 - entry.line_height;
+            extra += DocY::from(tall[next_tall].2) - DocY::from(entry.line_height);
             next_tall += 1;
         }
     }
@@ -3391,7 +4115,7 @@ fn finish_block(
     cfg: &ViewConfig,
     block: &Block,
     frame: Frame,
-    height: f32,
+    height: DocY,
     out: &mut LayoutDoc,
     pass: &mut LayoutPass,
     source: &str,
@@ -3413,7 +4137,7 @@ fn finish_block(
     // previous block continues the same region (quote or alert), so
     // consecutive quoted blocks read as one. Inserted at the block's rect
     // mark to paint under the block's own rects (pills, strikes, panels).
-    let mut deco_top = f32::NAN;
+    let mut deco_top = DocY::NAN;
     if block.quote_depth > 0 {
         let continues = pass.prev_quote_depth > 0 && pass.prev_alert == block.alert;
         // The previous block's trailing space belongs to the region
@@ -3421,7 +4145,7 @@ fn finish_block(
         // rounds abutting edges independently and a shared fractional
         // edge can otherwise leave an uncovered row.
         let top = if continues {
-            pass.cursor - frame.gap - pass.prev_space_below - 1.0
+            pass.cursor - DocY::from(frame.gap) - DocY::from(pass.prev_space_below) - 1.0
         } else {
             frame.region_top
         };
@@ -3446,7 +4170,7 @@ fn finish_block(
     } else {
         metrics::space_below(frame.base_size)
     };
-    pass.cursor += height + below;
+    pass.cursor += height + DocY::from(below);
     pass.prev_quote_depth = block.quote_depth;
     pass.prev_alert = block.alert;
     pass.prev_is_list = frame.is_list;
@@ -3467,7 +4191,7 @@ fn shape_alert_title(
     x_base: f32,
     avail: f32,
     scratch: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let title = [Span::plain(alert_title(kind))];
     let base = BlockStyle {
         size: cfg.body_size * cfg.zoom,
@@ -3498,8 +4222,8 @@ fn quote_decoration(
     block: &Block,
     margin: f32,
     content_width: f32,
-    top: f32,
-    bottom: f32,
+    top: DocY,
+    bottom: DocY,
     source: &str,
 ) -> Vec<DecoRect> {
     let panel_h = bottom - top;
@@ -3581,7 +4305,7 @@ fn open_code(
     let wrap_width = (frame.avail - 2.0 * pad).max(40.0);
     let y0 = pass.cursor;
     let panel = out.rects.len();
-    let height = 2.0 * pad;
+    let height = DocY::from(2.0 * pad);
     if framed {
         for rect in code_panel_rects(theme, cfg, frame.x_base, frame.avail, y0, height) {
             out.rects.push(rect);
@@ -3599,7 +4323,7 @@ fn open_code(
         size,
         line_height,
         wrap_width,
-        line: 0,
+        unit: 0,
         extra: 0.0,
         kept: None,
         counts,
@@ -3613,8 +4337,8 @@ fn code_panel_rects(
     cfg: &ViewConfig,
     x_base: f32,
     avail: f32,
-    y0: f32,
-    height: f32,
+    y0: DocY,
+    height: DocY,
 ) -> [DecoRect; 2] {
     let radius = metrics::CORNER_RADIUS * cfg.zoom;
     let blocks = &theme.blocks;
@@ -3626,8 +4350,8 @@ fn code_panel_rects(
     ]
 }
 
-/// Places one line of the open code block and grows its panel, or closes
-/// the block once its last line is placed.
+/// Places one unit of the open code block and grows its panel, or closes
+/// the block once its last unit is placed.
 fn place_code_line(
     doc: &Document,
     theme: &Theme,
@@ -3644,8 +4368,9 @@ fn place_code_line(
     else {
         return;
     };
-    if open.line >= lines.len() {
-        let height = open.line_top() - open.y0 + open.pad;
+    let units = out.table.unit_of(open.position, lines.len());
+    if open.unit >= units {
+        let height = open.line_top() - open.y0 + DocY::from(open.pad);
         finish_block(
             theme,
             cfg,
@@ -3662,31 +4387,93 @@ fn place_code_line(
     }
 
     let top = open.line_top();
-    let line = lines.line(&doc.source, open.line);
-    let runs_mark = out.runs.len();
-    let code_mark = out.code_lines.len();
+    let unit = unit_text(
+        &out.table,
+        open.position,
+        open.unit,
+        lines,
+        highlights,
+        &doc.source,
+    );
+    let (runs_mark, code_mark) = (out.runs.len(), out.code_lines.len());
+    let x0 = open.frame.x_base + open.pad;
     let mut advance = open.line_height;
-    if !line.is_empty() {
-        let key = StepKey::step(open.position, open.line);
+    // A unit of plain ASCII past the kept units of a long block: its
+    // height by the count, with no shaping.
+    let counted = match (&pass.counter, pass.retain) {
+        (Some(widths), Some((scroll, viewport_h)))
+            if pass.counting == Some(open.position)
+                && !unit.text.is_empty()
+                && widths.is_for(open.size)
+                && super::rows::countable(unit.text)
+                && highlights.get(unit.line).is_none_or(|s| regular_face(s)) =>
+        {
+            let height = widths.height(unit.text, open.wrap_width, open.line_height);
+            let range = retain_range(scroll, viewport_h);
+            let inside = top <= range.end && top + DocY::from(height) >= range.start;
+            let contiguous = open.kept.as_ref().is_none_or(|kept| kept.end == open.unit);
+            (!(inside && contiguous)).then_some(height)
+        }
+        _ => None,
+    };
+    if let Some(height) = counted {
+        #[cfg(debug_assertions)]
+        {
+            let mut scratch = LayoutDoc::default();
+            let shaped = shape_code_line_step(
+                fonts,
+                theme,
+                cfg,
+                unit.text,
+                &unit.segments,
+                open.block,
+                unit.line,
+                open.unit,
+                unit.piece,
+                x0,
+                open.size,
+                open.line_height,
+                open.wrap_width,
+                doc.plain_file,
+                &mut scratch,
+            );
+            debug_assert_eq!(
+                height.to_bits(),
+                shaped.to_bits(),
+                "unit {} counted {height}, shaped {shaped}",
+                open.unit
+            );
+        }
+        advance = height;
+        if advance != open.line_height {
+            out.table
+                .push_tall(open.position, open.unit as u32, advance);
+        }
+    } else if !unit.text.is_empty() {
+        let key = StepKey::step(open.position, open.unit);
         let pooled = pass
             .pool
             .as_ref()
             .and_then(|pool| pool.take(pass.pool_generation, key));
-        let (shaped, mut scratch) = match pooled {
-            Some(shaped) => (shaped.height, shaped.scratch),
+        let shaped = match pooled {
+            Some(shaped) => {
+                let mut scratch = shaped.scratch;
+                out.splice(&mut scratch, top);
+                pass.scratch = scratch;
+                super::length_f32(shaped.height)
+            }
             None => {
-                let empty: Vec<(Range<usize>, SyntaxRole)> = Vec::new();
-                let segments = highlights.get(open.line).unwrap_or(&empty);
-                let x0 = open.frame.x_base + open.pad;
                 let mut scratch = std::mem::take(&mut pass.scratch);
                 let advance = shape_code_line_step(
                     fonts,
                     theme,
                     cfg,
-                    line,
-                    segments,
+                    unit.text,
+                    &unit.segments,
                     open.block,
-                    open.line,
+                    unit.line,
+                    open.unit,
+                    unit.piece,
                     x0,
                     open.size,
                     open.line_height,
@@ -3694,29 +4481,28 @@ fn place_code_line(
                     doc.plain_file,
                     &mut scratch,
                 );
-                (advance, scratch)
+                out.splice(&mut scratch, top);
+                pass.scratch = scratch;
+                advance
             }
         };
-        out.splice(&mut scratch, top);
-        pass.scratch = scratch;
         advance = shaped;
         if advance != open.line_height {
             out.table
-                .tall
-                .push((open.position as u32, open.line as u32, advance));
+                .push_tall(open.position, open.unit as u32, advance);
         }
     }
-    // A line outside the retention bound was measured and drops; one
+    // A unit outside the retention bound was measured and drops; one
     // that would leave a gap in the kept segment drops too, and the
     // slide materializes it later.
     if let Some((scroll, viewport_h)) = pass.retain {
         let range = retain_range(scroll, viewport_h);
-        let inside = top <= range.end && top + advance >= range.start;
-        let contiguous = open.kept.as_ref().is_none_or(|kept| kept.end == open.line);
+        let inside = top <= range.end && top + DocY::from(advance) >= range.start;
+        let contiguous = open.kept.as_ref().is_none_or(|kept| kept.end == open.unit);
         if inside && contiguous {
             match &mut open.kept {
-                Some(kept) => kept.end = open.line + 1,
-                None => open.kept = Some(open.line..open.line + 1),
+                Some(kept) => kept.end = open.unit + 1,
+                None => open.kept = Some(open.unit..open.unit + 1),
             }
         } else {
             out.runs.truncate(runs_mark);
@@ -3724,15 +4510,30 @@ fn place_code_line(
             if out.index.runs.indexed > runs_mark {
                 out.index.runs.clear();
             }
+            // A unit of a long block was measured and dropped: from
+            // here the block's units in the code face are counted where
+            // a unit allows it.
+            if pass.counting != Some(open.position)
+                && !doc.plain_file
+                && units - open.unit >= COUNT_FROM
+            {
+                if !pass.counter.as_ref().is_some_and(|w| w.is_for(open.size)) {
+                    let face = code_face(doc.plain_file, cfg).0;
+                    pass.counter = super::rows::Widths::of(fonts, face, open.size);
+                }
+                if pass.counter.is_some() {
+                    pass.counting = Some(open.position);
+                }
+            }
         }
     }
     if advance != open.line_height {
-        open.extra += advance - open.line_height;
+        open.extra += DocY::from(advance) - DocY::from(open.line_height);
     }
-    open.line += 1;
+    open.unit += 1;
 
     if open.framed {
-        let height = open.line_top() - open.y0 + open.pad;
+        let height = open.line_top() - open.y0 + DocY::from(open.pad);
         out.rects[open.panel].height = height;
         out.rects[open.panel + 1].height = height;
     }
@@ -3883,10 +4684,10 @@ fn shape_block(
     model_spans: bool,
     base: &BlockStyle,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     content_width: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     shape_block_lines(
         fonts,
         theme,
@@ -3916,11 +4717,11 @@ fn shape_block_lines(
     model_spans: bool,
     base: &BlockStyle,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     content_width: f32,
     first_line_only: bool,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let line_height = metrics::LINE_HEIGHT * base.size;
     // Spans expand into pieces at this point only. Math literals expand
     // into sup/sub script segments with synthesized text (the model
@@ -3987,7 +4788,7 @@ fn shape_block_lines(
         }
     }
 
-    let mut height = 0.0_f32;
+    let mut height: DocY = 0.0;
     let mut segment: Vec<usize> = Vec::new();
     let mut i = 0;
     while i <= shaped.len() {
@@ -4016,7 +4817,7 @@ fn shape_block_lines(
                     break;
                 }
             } else if i < shaped.len() {
-                height += line_height;
+                height += DocY::from(line_height);
             }
         } else if !shaped[i].text(source).is_empty() {
             // A piece with no text (a span the flow masked out) joins no
@@ -4029,14 +4830,25 @@ fn shape_block_lines(
 }
 
 /// A prose segment with more pieces than this, or more bytes, shapes
-/// in chunks cut at piece boundaries, each chunk its own buffer
-/// stacked under the previous one. cosmic-text's span list grows
-/// quadratic in the piece count: a paragraph of 32,000 inline spans
-/// took 6.5s. Bytes alone shape in linear time, so the byte cap sits
-/// far above the code line's, since a cut inside a book paragraph
-/// shows as a ragged line.
+/// in chunks, each chunk its own buffer stacked under the previous one.
+/// cosmic-text's span list grows quadratic in the piece count: a
+/// paragraph of 32,000 inline spans took 6.5s. A buffer also holds
+/// about 340 bytes per byte of its text while it is shaped, so a plain
+/// paragraph of 3 MB, one piece, took a gigabyte (Task 428).
 const LONG_SEGMENT_PIECES: usize = 1000;
 const LONG_SEGMENT_BYTES: usize = 8 * LONG_LINE;
+
+/// Where a chunk of a long segment starts and ends inside its pieces:
+/// the bytes of its first piece before it, and the bytes of its last
+/// piece inside it. A chunk that is not the segment's last leaves its
+/// last visual line for the next chunk, which starts at that line's
+/// first byte, so the lines are those of the whole segment
+/// (`resume_line` has the rule).
+struct ChunkCut {
+    head: usize,
+    tail: usize,
+    leave_last: bool,
+}
 
 /// Shapes one hard-break segment of a block: the pieces `segment`
 /// indexes, as one buffer or as stacked chunks. Returns the height.
@@ -4052,12 +4864,12 @@ fn shape_segment(
     segment: &[usize],
     base: &BlockStyle,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     content_width: f32,
     line_height: f32,
     first_line_only: bool,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     // Almost every segment is small and shapes whole; it pays one
     // length pass here and builds its own piece table inside the chunk
     // shaper, nothing more.
@@ -4074,6 +4886,7 @@ fn shape_segment(
             segment,
             0,
             None,
+            None,
             base,
             x0,
             y0,
@@ -4081,7 +4894,8 @@ fn shape_segment(
             line_height,
             first_line_only,
             out,
-        );
+        )
+        .0;
     }
     // Byte offset of each piece inside the whole segment, and of the
     // first piece of each origin span: the pieces of a split span
@@ -4097,18 +4911,32 @@ fn shape_segment(
         origin_starts.entry(origins[si]).or_insert(acc);
         acc += spans[si].text(source).len() as u32;
     }
-    let mut height = 0.0_f32;
-    let mut start = 0usize;
-    while start < segment.len() {
-        let mut end = start + 1;
-        while end < segment.len()
-            && end - start < LONG_SEGMENT_PIECES
-            && (offsets[end] - offsets[start]) as usize + spans[segment[end]].text(source).len()
-                <= LONG_SEGMENT_BYTES
-        {
-            end += 1;
+    let mut height: DocY = 0.0;
+    let mut from = 0u32;
+    while from < acc {
+        let first = offsets.partition_point(|&at| at <= from) - 1;
+        let mut to = (from as usize + LONG_SEGMENT_BYTES).min(acc as usize) as u32;
+        if let Some(&cap) = offsets.get(first + LONG_SEGMENT_PIECES) {
+            to = to.min(cap);
         }
-        height += shape_segment_chunk(
+        // The cut falls on a character boundary of the piece it is in.
+        let holder = offsets.partition_point(|&at| at <= to) - 1;
+        let text = spans[segment[holder]].text(source);
+        let mut inside = (to - offsets[holder]) as usize;
+        if inside < text.len() {
+            while !text.is_char_boundary(inside) {
+                inside -= 1;
+            }
+            to = offsets[holder] + inside as u32;
+        }
+        debug_assert!(to > from, "a chunk holds at least a character");
+        let last = offsets.partition_point(|&at| at < to) - 1;
+        let cut = ChunkCut {
+            head: (from - offsets[first]) as usize,
+            tail: (to - offsets[last]) as usize,
+            leave_last: to < acc && !first_line_only,
+        };
+        let (chunk_height, next) = shape_segment_chunk(
             fonts,
             cfg,
             source,
@@ -4116,9 +4944,10 @@ fn shape_segment(
             model,
             styles,
             origins,
-            &segment[start..end],
-            offsets[start],
+            &segment[first..=last],
+            from,
             Some(&origin_starts),
+            Some(cut),
             base,
             x0,
             y0 + height,
@@ -4127,10 +4956,13 @@ fn shape_segment(
             first_line_only,
             out,
         );
-        start = end;
+        height += chunk_height;
         if first_line_only && height > 0.0 {
             break;
         }
+        let at = next.unwrap_or(to);
+        debug_assert!(at > from, "a chunk of a long segment moves on");
+        from = at;
     }
     height
 }
@@ -4141,6 +4973,9 @@ fn shape_segment(
 /// whole segment, so a model reference lands on the span's own bytes
 /// whichever chunk shaped it. An unchunked segment passes None and the
 /// piece table is built here, over the whole segment it was handed.
+/// `cut` trims the first and the last piece to the chunk's bytes.
+/// Returns the height, and the segment offset the next chunk starts
+/// at when the cut leaves the chunk's last lines to it.
 #[allow(clippy::too_many_arguments)]
 fn shape_segment_chunk(
     fonts: &mut FontStore,
@@ -4153,19 +4988,33 @@ fn shape_segment_chunk(
     segment: &[usize],
     chunk_base: u32,
     origin_starts: Option<&HashMap<usize, u32>>,
+    cut: Option<ChunkCut>,
     base: &BlockStyle,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     content_width: f32,
     line_height: f32,
     first_line_only: bool,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> (DocY, Option<u32>) {
     let mut buffer = Buffer::new(&mut fonts.font_system, Metrics::new(base.size, line_height));
     buffer.set_size(&mut fonts.font_system, Some(content_width), None);
+    let last_piece = segment.len() - 1;
     let texts: Vec<std::borrow::Cow<str>> = segment
         .iter()
-        .map(|&si| crate::style::fonts::shapable(spans[si].text(source)))
+        .enumerate()
+        .map(|(k, &si)| {
+            let text = spans[si].text(source);
+            let end = match &cut {
+                Some(cut) if k == last_piece => cut.tail,
+                _ => text.len(),
+            };
+            let start = match &cut {
+                Some(cut) if k == 0 => cut.head,
+                _ => 0,
+            };
+            crate::style::fonts::shapable(&text[start..end])
+        })
         .collect();
     let rich: Vec<(&str, Attrs)> = segment
         .iter()
@@ -4269,11 +5118,19 @@ fn shape_segment_chunk(
     // in one of its words would span the bytes of the others.
     let as_written: Vec<bool> = spans
         .iter()
-        .map(|s| s.code && (!base.justify || !s.text(source).contains([' ', '\u{a0}'])))
+        .map(|s| s.code && (!base.justify || !s.text(source).contains(is_space)))
         .collect();
+    let resume = if cut.as_ref().is_some_and(|cut| cut.leave_last) {
+        resume_line(&buffer, &line_offsets, chunk_base)
+    } else {
+        None
+    };
     let mut height = 0.0_f32;
     for (visual_line, run) in buffer.layout_runs().enumerate() {
         if first_line_only && visual_line > 0 {
+            break;
+        }
+        if resume.is_some_and(|(line, _)| line == visual_line) {
             break;
         }
         height = height.max(run.line_top + line_height);
@@ -4290,8 +5147,8 @@ fn shape_segment_chunk(
             let st = &styles[span_index];
             let x = x0 + group.x;
             let width = group.width;
-            let y = y0 + run.line_top - st.rise;
-            let baseline = y0 + run.line_y - st.rise;
+            let y = y0 + DocY::from(run.line_top) - DocY::from(st.rise);
+            let baseline = y0 + DocY::from(run.line_y) - DocY::from(st.rise);
             match (st.pill, open_pill) {
                 (Some(pill), Some((at, color))) if color == pill => {
                     // The groups of a right-to-left line come from the
@@ -4308,9 +5165,9 @@ fn shape_segment_chunk(
                     out.rects.push(
                         DecoRect::fill(
                             x - 3.0,
-                            y + 0.1 * line_height,
+                            y + DocY::from(0.1 * line_height),
                             width + 6.0,
-                            0.8 * line_height,
+                            DocY::from(0.8 * line_height),
                             pill,
                         )
                         .rounded(radius, radius),
@@ -4338,6 +5195,11 @@ fn shape_segment_chunk(
                 out.side_ref(&line_text[start_byte..end_byte])
             };
             let family = out.family_id(&st.family);
+            debug_assert!(
+                line_height > 0.0 && st.rise.abs() < line_height,
+                "a run sits inside one line: rise {}, line height {line_height}",
+                st.rise
+            );
             out.runs.push(TextRun {
                 text,
                 x,
@@ -4345,6 +5207,8 @@ fn shape_segment_chunk(
                 baseline,
                 width,
                 size: st.size,
+                rise: st.rise,
+                line_height,
                 family,
                 weight: st.weight.0,
                 italic: st.italic,
@@ -4355,18 +5219,18 @@ fn shape_segment_chunk(
             if st.strike {
                 out.rects.push(DecoRect::fill(
                     x,
-                    baseline - 0.3 * st.size,
+                    baseline - DocY::from(0.3 * st.size),
                     width,
-                    (0.06 * st.size).max(1.0),
+                    DocY::from((0.06 * st.size).max(1.0)),
                     st.color,
                 ));
             }
             if st.underline {
                 out.rects.push(DecoRect::fill(
                     x,
-                    baseline + 0.1 * st.size,
+                    baseline + DocY::from(0.1 * st.size),
                     width,
-                    (0.06 * st.size).max(1.0),
+                    DocY::from((0.06 * st.size).max(1.0)),
                     st.color,
                 ));
             }
@@ -4377,9 +5241,9 @@ fn shape_segment_chunk(
                 while dx + dot <= x + width {
                     out.rects.push(DecoRect::fill(
                         dx,
-                        baseline + 0.1 * st.size,
+                        baseline + DocY::from(0.1 * st.size),
                         dot,
-                        dot,
+                        DocY::from(dot),
                         st.color,
                     ));
                     dx += 2.0 * dot;
@@ -4387,7 +5251,37 @@ fn shape_segment_chunk(
             }
         }
     }
-    height
+    (DocY::from(height), resume.map(|(_, at)| at))
+}
+
+/// The visual line where a chunk that leaves its end to the next chunk
+/// stops, and that line's first byte in the segment. It is the chunk's
+/// last line when that line starts on a byte no earlier line holds.
+/// The rows of a cluster wider than a line all hold its first byte:
+/// when the last line holds the end of such a cluster, the chunk stops
+/// at the last line that starts on a byte of its own, and the cluster's
+/// rows go to the next chunk together. None when the last line has no
+/// glyph, or when no line after the first starts on a byte of its own
+/// (one cluster from the first line to the last): the chunk keeps its
+/// lines and the next chunk starts at the cut.
+fn resume_line(buffer: &Buffer, line_offsets: &[u32], chunk_base: u32) -> Option<(usize, u32)> {
+    let mut held = chunk_base;
+    let mut resume = None;
+    let mut last_has_glyphs = false;
+    for (visual_line, run) in buffer.layout_runs().enumerate() {
+        let base = line_offsets[run.line_i];
+        let first = run.glyphs.iter().map(|g| base + g.start as u32).min();
+        last_has_glyphs = first.is_some();
+        let Some(first) = first else {
+            continue;
+        };
+        if visual_line > 0 && first >= held && first > chunk_base {
+            resume = Some((visual_line, first));
+        }
+        let end = run.glyphs.iter().map(|g| base + g.end as u32).max();
+        held = held.max(end.unwrap_or(first));
+    }
+    resume.filter(|_| last_has_glyphs)
 }
 
 /// Lays out a summary row: the fold chevron in the gutter, text
@@ -4406,7 +5300,7 @@ fn layout_summary(
     x0: f32,
     avail: f32,
     scratch: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let size = cfg.body_size * cfg.zoom;
     let line_height = metrics::LINE_HEIGHT * size;
     let indent = metrics::INDENT * cfg.zoom;
@@ -4427,7 +5321,7 @@ fn layout_summary(
     let h = flow_or_shape(
         fonts, theme, cfg, source, media, spans, &base, text_x, 0.0, text_w, scratch,
     );
-    h.max(line_height)
+    h.max(DocY::from(line_height))
 }
 
 /// Lays out one list item: marker (bullet, number, or checkbox) in the
@@ -4444,10 +5338,10 @@ fn layout_list_item(
     spans: &[Span],
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let size = cfg.body_size * cfg.zoom;
     let line_height = metrics::LINE_HEIGHT * size;
     let indent = metrics::INDENT * cfg.zoom * (depth as f32 + 1.0);
@@ -4496,7 +5390,7 @@ fn layout_list_item(
             } else {
                 text_x - side - gutter
             };
-            let by = y0 + (line_height - side) / 2.0;
+            let by = y0 + DocY::from((line_height - side) / 2.0);
             // The square is the click's hit target, recorded with the
             // same values it is drawn from.
             out.push_checkbox(TaskBox {
@@ -4508,7 +5402,8 @@ fn layout_list_item(
             if *checked {
                 let radius = 3.0 * cfg.zoom;
                 out.rects.push(
-                    DecoRect::fill(bx, by, side, side, theme.text.link).rounded(radius, radius),
+                    DecoRect::fill(bx, by, side, DocY::from(side), theme.text.link)
+                        .rounded(radius, radius),
                 );
                 let (runs, width) = shape_marker(
                     fonts,
@@ -4521,12 +5416,18 @@ fn layout_list_item(
                 // A logical pixel down from the text's own line: the glyph
                 // sits high in its em box and reads off-center otherwise.
                 let lift = cfg.zoom;
-                place_marker(runs, bx + (side - width) / 2.0, y0 + lift, block_index, out);
+                place_marker(
+                    runs,
+                    bx + (side - width) / 2.0,
+                    y0 + DocY::from(lift),
+                    block_index,
+                    out,
+                );
             } else {
                 let t = (1.0 * cfg.zoom).max(1.0);
                 let radius = 3.0 * cfg.zoom;
                 out.rects.push(
-                    DecoRect::fill(bx, by, side, side, theme.blocks.rule)
+                    DecoRect::fill(bx, by, side, DocY::from(side), theme.blocks.rule)
                         .rounded(radius, radius)
                         .stroked(t),
                 );
@@ -4545,7 +5446,7 @@ fn layout_list_item(
     let height = flow_or_shape(
         fonts, theme, cfg, source, media, spans, &base, text_x, y0, text_w, out,
     );
-    height.max(line_height)
+    height.max(DocY::from(line_height))
 }
 
 /// Lays out a table: columns sized to their widest cell, capped at
@@ -4563,10 +5464,10 @@ fn layout_table(
     aligns: &[ColumnAlign],
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     // Cells keep their own natural direction whatever the file forces:
     // tables hold their column order, and forcing a cell's alignment
     // would tear the grid.
@@ -4683,7 +5584,7 @@ fn layout_table(
     let mut span_base = 0usize;
     for (row_index, (cells, is_header)) in all_rows.iter().enumerate() {
         let mut shaped: Vec<LayoutDoc> = Vec::new();
-        let mut row_h = line_height;
+        let mut row_h = DocY::from(line_height);
         for (c, col_width) in widths.iter().enumerate() {
             let spans = cells.get(c).unwrap_or(&empty_cell);
             let mut tmp = LayoutDoc::default();
@@ -4737,7 +5638,7 @@ fn layout_table(
             row_h = row_h.max(h);
             shaped.push(tmp);
         }
-        let full_h = row_h + 2.0 * vpad;
+        let full_h = row_h + DocY::from(2.0 * vpad);
         out.table_rows.push(TableRow {
             block: block_index,
             top: y,
@@ -4766,7 +5667,7 @@ fn layout_table(
         }
         for (c, mut tmp) in shaped.into_iter().enumerate() {
             let dx = col_x[c] + pad;
-            let dy = y + vpad;
+            let dy = y + DocY::from(vpad);
             let (side_base, family_map) = out.merge_refs(&mut tmp);
             for mut run in tmp.runs {
                 run.x += dx;
@@ -4808,7 +5709,8 @@ fn layout_table(
     let border = theme.blocks.table_border;
     let t = (1.0 * cfg.zoom).max(1.0);
     for by in &boundaries[1..boundaries.len().saturating_sub(1)] {
-        out.rects.push(DecoRect::fill(x0, *by, table_w, t, border));
+        out.rects
+            .push(DecoRect::fill(x0, *by, table_w, DocY::from(t), border));
     }
     for bx in &col_x[1..col_x.len().saturating_sub(1)] {
         out.rects.push(DecoRect::fill(*bx, y0, t, y - y0, border));
@@ -4900,10 +5802,10 @@ fn layout_image(
     alt: &str,
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     if let Some((iw, ih)) = media.dimensions(path) {
         let width = (iw as f32 * image_scale(cfg)).min(avail);
         let height = ih as f32 * width / iw as f32;
@@ -4915,7 +5817,7 @@ fn layout_image(
             height,
             link: None,
         });
-        return height;
+        return DocY::from(height);
     }
     let pad = metrics::PLACEHOLDER_PAD * cfg.zoom;
     let radius = metrics::CORNER_RADIUS * cfg.zoom;
@@ -4942,11 +5844,11 @@ fn layout_image(
         false,
         &base,
         x0 + pad,
-        y0 + pad,
+        y0 + DocY::from(pad),
         avail - 2.0 * pad,
         out,
     );
-    let box_h = text_h + 2.0 * pad;
+    let box_h = text_h + DocY::from(2.0 * pad);
     out.rects.splice(
         rects_mark..rects_mark,
         [
@@ -4973,10 +5875,10 @@ fn layout_mermaid(
     text: &str,
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     // The reading theme picks the presentation, and the palette salts
     // the cache key: a theme switch misses by construction.
     let presentation = mermaid::MermaidPresentation::from_oryx(theme);
@@ -5058,7 +5960,7 @@ fn layout_mermaid(
         height,
         link: None,
     });
-    height
+    DocY::from(height)
 }
 
 /// The first line of a diagram's source, for the error panel's caption;
@@ -5077,10 +5979,10 @@ fn layout_mermaid_panel(
     border: Rgba,
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     // The spans own their text; the document source only answers for
     // model spans, which these are not.
     let source = "";
@@ -5104,11 +6006,11 @@ fn layout_mermaid_panel(
         false,
         &base,
         x0 + pad,
-        y0 + pad,
+        y0 + DocY::from(pad),
         avail - 2.0 * pad,
         out,
     );
-    let box_h = text_h + 2.0 * pad;
+    let box_h = text_h + DocY::from(2.0 * pad);
     out.rects.splice(
         rects_mark..rects_mark,
         [
@@ -5131,10 +6033,10 @@ fn layout_mermaid_pending(
     cfg: &ViewConfig,
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let label = {
         let mut span = Span::plain("Rendering diagram…");
         span.italic = true;
@@ -5165,10 +6067,10 @@ fn layout_mermaid_error(
     message: &str,
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let caption = if caption.is_empty() {
         "Mermaid diagram error".to_string()
     } else {
@@ -5440,10 +6342,10 @@ fn layout_frontmatter(
     entries: &[(String, String)],
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let pad = 12.0 * cfg.zoom;
     let radius = metrics::CORNER_RADIUS * cfg.zoom;
     let mut spans = Vec::new();
@@ -5472,7 +6374,7 @@ fn layout_frontmatter(
         false,
         &base,
         x0 + pad,
-        y0 + pad,
+        y0 + DocY::from(pad),
         avail - 2.0 * pad,
         out,
     );
@@ -5481,7 +6383,7 @@ fn layout_frontmatter(
     for run in &mut out.runs[runs_mark..] {
         run.span /= 2;
     }
-    let box_h = text_h + 2.0 * pad;
+    let box_h = text_h + DocY::from(2.0 * pad);
     out.rects.splice(
         rects_mark..rects_mark,
         [
@@ -5578,7 +6480,7 @@ fn emit_math_layout(
     cfg: &ViewConfig,
     m: &noad::layout::MathLayout,
     x: f32,
-    baseline: f32,
+    baseline: DocY,
     block_index: usize,
     out: &mut LayoutDoc,
 ) {
@@ -5592,14 +6494,14 @@ fn emit_math_layout(
             a: 255,
         })
     };
-    let top = baseline - m.ascent;
-    let bottom = baseline + m.descent;
+    let top = baseline - DocY::from(m.ascent);
+    let bottom = baseline + DocY::from(m.descent);
     let right = x + m.width;
     for g in &m.glyphs {
         out.math_glyphs.push(MathGlyph {
             glyph: g.glyph.0,
             x: x + g.x,
-            y: baseline + g.y,
+            y: baseline + DocY::from(g.y),
             size: g.size,
             ch: g.ch,
             top,
@@ -5612,7 +6514,14 @@ fn emit_math_layout(
     }
     for r in &m.rules {
         out.rects.push(
-            DecoRect::fill(x + r.x, baseline + r.y, r.width, r.height, color(r.color)).smooth(),
+            DecoRect::fill(
+                x + r.x,
+                baseline + DocY::from(r.y),
+                r.width,
+                DocY::from(r.height),
+                color(r.color),
+            )
+            .smooth(),
         );
     }
     for lit in &m.literals {
@@ -5626,7 +6535,7 @@ fn emit_math_layout(
             out,
         );
         for mut run in runs {
-            let dy = (baseline + lit.y) - run.baseline;
+            let dy = (baseline + DocY::from(lit.y)) - run.baseline;
             run.x += x + lit.x;
             run.y += dy;
             run.baseline += dy;
@@ -5644,10 +6553,10 @@ fn layout_math_block(
     tex: &str,
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let font = OryxMathFont::new();
     let size = cfg.body_size * cfg.zoom;
     let mut m = noad::layout::layout(tex.trim(), noad::layout::MathStyle::Display, size, &font);
@@ -5659,9 +6568,9 @@ fn layout_math_block(
         scale_math_layout(&mut m, s);
     }
     let x = x0 + ((avail - m.width) / 2.0).max(0.0);
-    let baseline = y0 + m.ascent;
+    let baseline = y0 + DocY::from(m.ascent);
     emit_math_layout(fonts, theme, cfg, &m, x, baseline, block_index, out);
-    (m.ascent + m.descent).max(metrics::LINE_HEIGHT * size)
+    DocY::from((m.ascent + m.descent).max(metrics::LINE_HEIGHT * size))
 }
 
 /// Scales flat math geometry uniformly. Layout is linear in the em size,
@@ -5718,10 +6627,10 @@ fn layout_footnote_def(
     base_size: f32,
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     if !continued && !out.footnote_backs.iter().any(|(b, _)| *b == block_index) {
         out.footnote_backs
             .push((block_index, format!("fnref:{label}")));
@@ -5804,7 +6713,7 @@ fn layout_footnote_def(
             out,
         )
     };
-    text_h.max(metrics::LINE_HEIGHT * base_size)
+    text_h.max(DocY::from(metrics::LINE_HEIGHT * base_size))
 }
 
 /// Chooses between plain shaping and mixed text-and-image flow.
@@ -5818,10 +6727,10 @@ fn flow_or_shape(
     spans: &[Span],
     base: &BlockStyle,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     if spans.iter().any(|s| s.image.is_some() || s.math) {
         layout_flow(
             fonts, theme, cfg, source, media, spans, base, x0, y0, avail, out,
@@ -5847,18 +6756,18 @@ struct LineMarks {
 /// text baseline when it carries one, and whether it is a standalone row
 /// rather than a text line.
 struct FlowLine {
-    top: f32,
-    height: f32,
+    top: DocY,
+    height: DocY,
     end_x: f32,
     /// Present on text lines and equation rows; image rows have none.
-    baseline: Option<f32>,
+    baseline: Option<DocY>,
     row: bool,
     marks: LineMarks,
 }
 
 /// Moves an open line's content down, TeX's baselineskip stretching to
 /// admit taller ink.
-fn shift_line_down(out: &mut LayoutDoc, marks: &LineMarks, dy: f32) {
+fn shift_line_down(out: &mut LayoutDoc, marks: &LineMarks, dy: DocY) {
     for run in &mut out.runs[marks.runs..] {
         run.y += dy;
         run.baseline += dy;
@@ -5877,19 +6786,28 @@ fn shift_line_down(out: &mut LayoutDoc, marks: &LineMarks, dy: f32) {
 }
 
 /// A shaped chunk's last visual line: its top, its right edge, and its
-/// baseline, read off the chunk's runs.
-fn chunk_metrics(runs: &[TextRun], x0: f32, y: f32) -> (f32, f32, f32) {
-    let last_top = runs.iter().map(|r| r.y).fold(y, f32::max);
+/// baseline, read off the chunk's runs by their line box, so that a
+/// subscript, a superscript or a footnote mark counts with its line.
+fn chunk_metrics(runs: &[TextRun], x0: f32, y: DocY) -> (DocY, f32, DocY) {
+    let line_top = |r: &TextRun| r.y + DocY::from(r.rise);
+    let last_top = runs.iter().map(line_top).fold(y, DocY::max);
+    let on_last = |r: &&TextRun| (line_top(r) - last_top).abs() < 1.0;
     let end_x = runs
         .iter()
-        .filter(|r| (r.y - last_top).abs() < 1.0)
+        .filter(on_last)
         .map(|r| r.x + r.width)
         .fold(x0, f32::max);
     let last_base = runs
         .iter()
-        .filter(|r| (r.y - last_top).abs() < 1.0)
-        .map(|r| r.baseline)
-        .fold(0.0, f32::max);
+        .filter(on_last)
+        .map(|r| r.baseline + DocY::from(r.rise))
+        .fold(0.0, DocY::max);
+    debug_assert!(
+        runs.iter()
+            .filter(on_last)
+            .all(|r| (r.baseline + DocY::from(r.rise) - last_base).abs() < 0.5),
+        "the runs of a line share its baseline once their rise is counted"
+    );
     (last_top, end_x, last_base)
 }
 
@@ -5900,9 +6818,10 @@ fn chunk_metrics(runs: &[TextRun], x0: f32, y: f32) -> (f32, f32, f32) {
 /// the first word after the cut, the model offsets of the cut span
 /// shifted by the bytes skipped, so selection and copy stay exact. The
 /// chunk starts a new line whole, from its first word, when no word
-/// fits, when the first line would end inside a word, or when the chunk
-/// reads right to left: shaped alone, such a line is laid out right to
-/// left and lands over the text before the equation. Answers the
+/// fits, when the first word fits only without the blank before it,
+/// when the first line would end inside a word, or when the chunk reads
+/// right to left: shaped alone, such a line is laid out right to left
+/// and lands over the text before the equation. Answers the
 /// remainder's marks and height; marks at the end of the runs mean the
 /// whole chunk joined the line.
 #[allow(clippy::too_many_arguments)]
@@ -5917,12 +6836,12 @@ fn split_after_equation(
     line: &mut FlowLine,
     base: &BlockStyle,
     x0: f32,
-    y: f32,
+    y: DocY,
     avail: f32,
     runs_mark: usize,
     rects_mark: usize,
     out: &mut LayoutDoc,
-) -> (usize, usize, f32) {
+) -> (usize, usize, DocY) {
     let lb = line.baseline.expect("an open line with a baseline");
     let room = x0 + avail - line.end_x;
     out.runs.truncate(runs_mark);
@@ -5939,7 +6858,8 @@ fn split_after_equation(
     // The cut: where the first visual line of the chunk, shaped in the
     // room left, ends. No cut when nothing fits (a first line of a blank
     // alone, which shaping trims, or wider than the room, a word that
-    // cannot break) or when the line would end inside a word.
+    // cannot break), when the first word fits only without its blank,
+    // or when the line would end inside a word.
     let mut cut: Option<(usize, usize)> = None;
     if room > 0.0 && !rtl {
         shape_block_lines(
@@ -5958,9 +6878,19 @@ fn split_after_equation(
                 }
             })
             .max();
+        // The shaper leaves out the blank that opens the chunk when the
+        // first word fits the room only without it, and lays that word
+        // out at the start of the line: the word goes to the next line.
+        let opening = (start..end).find(|&s| !masked[s].text(source).is_empty());
+        let blank_left_out = opening.is_some_and(|s| {
+            masked[s].text(source).starts_with(char::is_whitespace)
+                && !runs
+                    .iter()
+                    .any(|r| r.span == s && matches!(r.text, TextRef::Model { start: 0, .. }))
+        });
         if let Some(c) = last {
             let fits = left >= x0 - 0.5 && right - left <= room + 0.5;
-            if fits && cut_at_a_break(masked, source, c, end) {
+            if fits && !blank_left_out && cut_at_a_break(masked, source, c, end) {
                 cut = Some(c);
             }
         }
@@ -6068,10 +6998,10 @@ fn cut_at_a_break(
 
 /// Closes the flow's open line: a row of its own, whose height the flow
 /// books when the line closes, moves the pen below it.
-fn close_line(line: &mut Option<FlowLine>, y: &mut f32, size: f32) {
+fn close_line(line: &mut Option<FlowLine>, y: &mut DocY, size: f32) {
     if let Some(l) = line.take() {
         if l.row {
-            *y = l.top + l.height + 0.25 * size;
+            *y = l.top + l.height + DocY::from(0.25 * size);
         }
     }
 }
@@ -6080,7 +7010,7 @@ fn close_line(line: &mut Option<FlowLine>, y: &mut f32, size: f32) {
 /// open after another break it leaves a blank line.
 fn hard_break(
     line: &mut Option<FlowLine>,
-    y: &mut f32,
+    y: &mut DocY,
     size: f32,
     line_height: f32,
     broke: &mut bool,
@@ -6088,7 +7018,7 @@ fn hard_break(
     if line.is_some() {
         close_line(line, y, size);
     } else if *broke {
-        *y += line_height;
+        *y += DocY::from(line_height);
     }
     *broke = true;
 }
@@ -6118,10 +7048,10 @@ fn layout_flow(
     spans: &[Span],
     base: &BlockStyle,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     avail: f32,
     out: &mut LayoutDoc,
-) -> f32 {
+) -> DocY {
     let line_height = metrics::LINE_HEIGHT * base.size;
     let gap = 8.0 * cfg.zoom;
     let mut y = y0;
@@ -6211,7 +7141,7 @@ fn layout_flow(
                     fonts, theme, cfg, source, &masked, true, base, x0, y, avail, out,
                 );
                 let (_, end_x, last_base) = chunk_metrics(&out.runs[runs_mark..], x0, y);
-                let single_line = h <= 1.5 * line_height;
+                let single_line = h <= DocY::from(1.5 * line_height);
                 let merged = if let Some(l) = line.as_mut() {
                     let fits = l.end_x + (end_x - x0) <= x0 + avail;
                     match l.baseline {
@@ -6241,7 +7171,7 @@ fn layout_flow(
             if !merged {
                 if let Some(l) = line.take() {
                     if l.row {
-                        let below = l.top + l.height + 0.25 * base.size;
+                        let below = l.top + l.height + DocY::from(0.25 * base.size);
                         if below > y {
                             // The chunk shaped over the open row; it moves
                             // below, and the line metrics move with it so
@@ -6266,14 +7196,14 @@ fn layout_flow(
                 // marks like footnote references sit within half a size
                 // of its top.
                 let line_runs = (runs_mark..out.runs.len())
-                    .find(|&r| out.runs[r].y >= last_top - 0.5 * base.size)
+                    .find(|&r| out.runs[r].y >= last_top - DocY::from(0.5 * base.size))
                     .unwrap_or(runs_mark);
                 let line_rects = (rects_mark..out.rects.len())
-                    .find(|&r| out.rects[r].y >= last_top - 0.5 * base.size)
+                    .find(|&r| out.rects[r].y >= last_top - DocY::from(0.5 * base.size))
                     .unwrap_or(out.rects.len());
                 line = Some(FlowLine {
                     top: last_top,
-                    height: line_height,
+                    height: DocY::from(line_height),
                     end_x,
                     baseline: Some(last_base),
                     row: false,
@@ -6325,7 +7255,7 @@ fn layout_flow(
                 // Ink taller than the line's ascent shifts the whole line
                 // down, TeX's baselineskip stretching, so nothing reaches
                 // the line above.
-                let dy = (m.ascent - (lb - l.top)).max(0.0);
+                let dy = (DocY::from(m.ascent) - (lb - l.top)).max(0.0);
                 if dy > 0.0 {
                     shift_line_down(out, &l.marks, dy);
                     l.baseline = Some(lb + dy);
@@ -6339,14 +7269,14 @@ fn layout_flow(
                 if l.row {
                     l.height = l
                         .height
-                        .max((lb - l.top) + m.descent.max(0.25 * line_height));
+                        .max((lb - l.top) + DocY::from(m.descent.max(0.25 * line_height)));
                 } else {
-                    y = y.max(lb + m.descent + 0.25 * base.size);
+                    y = y.max(lb + DocY::from(m.descent) + DocY::from(0.25 * base.size));
                 }
             } else {
                 if let Some(l) = line.take() {
                     if l.row {
-                        y = l.top + l.height + 0.25 * base.size;
+                        y = l.top + l.height + DocY::from(0.25 * base.size);
                     }
                 }
                 let marks = LineMarks {
@@ -6355,12 +7285,12 @@ fn layout_flow(
                     images: out.images.len(),
                     math: out.math_glyphs.len(),
                 };
-                let baseline = y + m.ascent.max(0.75 * line_height);
+                let baseline = y + DocY::from(m.ascent.max(0.75 * line_height));
                 // A row of its own follows the block's alignment, as the
                 // text lines do: centered or at the right under a mark.
                 let x = x0 + (avail - w).max(0.0) * align_factor(base.align);
                 emit_math_layout(fonts, theme, cfg, &m, x, baseline, base.block_index, out);
-                let height = (baseline - y) + m.descent.max(0.25 * line_height);
+                let height = (baseline - y) + DocY::from(m.descent.max(0.25 * line_height));
                 line = Some(FlowLine {
                     top: y,
                     height,
@@ -6376,15 +7306,15 @@ fn layout_flow(
             let span = &spans[i];
             let image = span.image.as_ref().expect("image span");
             let (w, h, loaded) = image_size(fonts, media, span, image, cfg, source, avail);
-            let joins = line
-                .as_ref()
-                .is_some_and(|l| l.end_x + gap + w <= x0 + avail && (l.row || h <= l.height + 2.0));
+            let joins = line.as_ref().is_some_and(|l| {
+                l.end_x + gap + w <= x0 + avail && (l.row || DocY::from(h) <= l.height + 2.0)
+            });
             if joins {
                 let l = line.as_mut().expect("open line");
                 let iy = if l.row {
                     l.top
                 } else {
-                    l.top + 0.85 * l.height - h
+                    l.top + 0.85 * l.height - DocY::from(h)
                 };
                 place_image(
                     fonts,
@@ -6402,13 +7332,13 @@ fn layout_flow(
                     loaded,
                 );
                 l.end_x += gap + w;
-                if l.row && h > l.height {
-                    l.height = h;
+                if l.row && DocY::from(h) > l.height {
+                    l.height = DocY::from(h);
                 }
             } else {
                 if let Some(l) = line.take() {
                     if l.row {
-                        y = l.top + l.height + 0.25 * base.size;
+                        y = l.top + l.height + DocY::from(0.25 * base.size);
                     }
                 }
                 let marks = LineMarks {
@@ -6434,7 +7364,7 @@ fn layout_flow(
                 );
                 line = Some(FlowLine {
                     top: y,
-                    height: h,
+                    height: DocY::from(h),
                     end_x: x0 + w,
                     baseline: None,
                     row: true,
@@ -6449,7 +7379,7 @@ fn layout_flow(
             y = l.top + l.height;
         }
     }
-    (y - y0).max(line_height)
+    (y - y0).max(DocY::from(line_height))
 }
 
 /// The text a placeholder shows for an inline image: the span's text,
@@ -6525,7 +7455,7 @@ fn place_image(
     image: &SpanImage,
     block_index: usize,
     x: f32,
-    y: f32,
+    y: DocY,
     w: f32,
     h: f32,
     loaded: bool,
@@ -6541,10 +7471,15 @@ fn place_image(
     if loaded {
         return;
     }
+    out.rects.push(DecoRect::fill(
+        x,
+        y,
+        w,
+        DocY::from(h),
+        theme.blocks.frontmatter_bg,
+    ));
     out.rects
-        .push(DecoRect::fill(x, y, w, h, theme.blocks.frontmatter_bg));
-    out.rects
-        .push(DecoRect::fill(x, y, w, h, theme.blocks.code_border).stroked(1.0));
+        .push(DecoRect::fill(x, y, w, DocY::from(h), theme.blocks.code_border).stroked(1.0));
     let label = image_label(span, image, source);
     // The text takes the body size when the box has the height for it,
     // and shrinks to the box otherwise; below a legible size the box
@@ -6567,7 +7502,7 @@ fn place_image(
     }
     let line_height = metrics::LINE_HEIGHT * cfg.body_size * cfg.zoom;
     let text_x = x + pad + (inner - width).max(0.0) / 2.0;
-    let text_y = y + (h - line_height) / 2.0;
+    let text_y = y + DocY::from((h - line_height) / 2.0);
     place_marker(runs, text_x, text_y, block_index, out);
 }
 
@@ -6614,7 +7549,9 @@ fn fit_side_text(
 /// the left edge, 0.5 centers it, 1.0 puts it against the right edge.
 /// A line may move either way, since right-to-left text starts on the
 /// right; a line wider than the content stays where it is. Lines are
-/// clustered by vertical overlap.
+/// clustered by a vertical overlap of more than half a pixel. A text run
+/// counts with its line box, not its own: a raised run and inline code
+/// larger than the body would reach the line before or after.
 #[allow(clippy::too_many_arguments)]
 fn align_lines(
     out: &mut LayoutDoc,
@@ -6628,30 +7565,34 @@ fn align_lines(
 ) {
     // (top, bottom, kind, index) per element; kinds: 0 runs, 1 rects,
     // 2 images, 3 math glyphs.
-    let mut items: Vec<(f32, f32, u8, usize)> = Vec::new();
+    let mut items: Vec<(DocY, DocY, u8, usize)> = Vec::new();
     for (i, r) in out.runs.iter().enumerate().skip(runs_mark) {
-        items.push((r.y, r.y + metrics::LINE_HEIGHT * r.size, 0, i));
+        let top = r.y + DocY::from(r.rise);
+        items.push((top, top + DocY::from(r.line_height), 0, i));
     }
     for (i, r) in out.rects.iter().enumerate().skip(rects_mark) {
         items.push((r.y, r.y + r.height, 1, i));
     }
     for (i, im) in out.images.iter().enumerate().skip(images_mark) {
-        items.push((im.y, im.y + im.height, 2, i));
+        items.push((im.y, im.y + DocY::from(im.height), 2, i));
     }
     for (i, g) in out.math_glyphs.iter().enumerate().skip(math_mark) {
         items.push((g.top, g.bottom, 3, i));
     }
+    // cosmic-text adds up the line tops of a paragraph in f32, so a line
+    // can start a rounding above the exact bottom of the line before it.
+    const OVERLAP: DocY = 0.5;
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut start = 0;
     while start < items.len() {
         let mut end = start + 1;
         let mut bottom = items[start].1;
-        while end < items.len() && items[end].0 < bottom {
+        while end < items.len() && items[end].0 < bottom - OVERLAP {
             bottom = bottom.max(items[end].1);
             end += 1;
         }
         let group = &items[start..end];
-        let span_x = |item: &(f32, f32, u8, usize)| -> (f32, f32) {
+        let span_x = |item: &(DocY, DocY, u8, usize)| -> (f32, f32) {
             match item.2 {
                 0 => (out.runs[item.3].x, out.runs[item.3].width),
                 1 => (out.rects[item.3].x, out.rects[item.3].width),
@@ -6759,10 +7700,12 @@ fn shape_side_text(
         runs.push(TextRun {
             text,
             x: 0.0,
-            y: run.line_top,
-            baseline: run.line_y,
+            y: DocY::from(run.line_top),
+            baseline: DocY::from(run.line_y),
             width: run_width,
             size,
+            rise: 0.0,
+            line_height: metrics::LINE_HEIGHT * size,
             family,
             weight: Weight::NORMAL.0,
             italic: false,
@@ -6775,7 +7718,7 @@ fn shape_side_text(
 }
 
 /// Marker runs use span `usize::MAX`: synthetic, excluded from selection.
-fn place_marker(runs: Vec<TextRun>, x: f32, y: f32, block_index: usize, out: &mut LayoutDoc) {
+fn place_marker(runs: Vec<TextRun>, x: f32, y: DocY, block_index: usize, out: &mut LayoutDoc) {
     for mut run in runs {
         run.x += x;
         run.y += y;
@@ -6829,10 +7772,27 @@ pub fn recolor_batch(
     let last = *affected.last().expect("affected is not empty");
     let run_lo = lay.code_lines[first].runs.start;
     let run_hi = lay.code_lines[last].runs.end;
+    // A window mark inside the span ends at its last record's runs, or
+    // past them when the span holds two code blocks and the mark is of
+    // a block between them, whose runs move through. Its distance to
+    // that record's end is read here, before the records move.
+    let past_record: Vec<usize> = lay.window.as_ref().map_or_else(Vec::new, |window| {
+        window
+            .marks
+            .iter()
+            .map(|mark| {
+                if mark.runs <= run_lo || mark.runs >= run_hi {
+                    return 0;
+                }
+                let end = lay.code_lines[mark.code - 1].runs.end;
+                debug_assert!(end <= mark.runs, "a mark before its last record's end");
+                mark.runs.saturating_sub(end)
+            })
+            .collect()
+    });
     let mut rebuilt: Vec<TextRun> = Vec::with_capacity(run_hi - run_lo);
     let mut copied = run_lo;
     let mut scratch = LayoutDoc::default();
-    let empty: Vec<(Range<usize>, SyntaxRole)> = Vec::new();
     let mut next = affected.iter().peekable();
     for index in first..lay.code_lines.len() {
         if next.peek() != Some(&&index) {
@@ -6858,12 +7818,31 @@ pub fn recolor_batch(
                 return None;
             }
             let line = source_lines.line(&doc.source, record.line);
-            let segments = highlights.get(record.line).unwrap_or(&empty);
-            shape_code_line(
+            let colors: &[(Range<usize>, SyntaxRole)] =
+                highlights.get(record.line).map_or(&[], |s| s);
+            // A piece is shaped again from its own bytes. One whose
+            // line changed under it keeps its old runs, and so does a
+            // line that grew past what one record holds.
+            let (text, local) = if record.piece {
+                let text = line.get(record.bytes.clone())?;
+                (text, Some(segments_within(colors, &record.bytes)))
+            } else if line.len() > LONG_LINE {
+                return None;
+            } else {
+                (line, None)
+            };
+            let whole = [(0..text.len(), SyntaxRole::Plain)];
+            let segments = match local.as_deref().unwrap_or(colors) {
+                [] => &whole[..],
+                segments => segments,
+            };
+            let base = if record.piece { record.bytes.start } else { 0 };
+            shape_code_chunk(
                 fonts,
                 theme,
                 cfg,
-                line,
+                text,
+                base,
                 record.line,
                 segments,
                 record.block,
@@ -6904,17 +7883,18 @@ pub fn recolor_batch(
     // hold; queries fall back to the linear tail until reindexed.
     lay.index.runs.clear();
     // Window marks follow the moved run ends. A mark inside the rebuilt
-    // span belongs to a code position whose records were just updated;
-    // its end is its last record's.
+    // span keeps its distance to its last record's end, which was just
+    // updated: nothing for a code position, the runs of the blocks
+    // since that record for a block between two code blocks.
     if let Some(window) = lay.window.as_mut() {
-        for mark in window.marks.iter_mut() {
+        for (mark, past) in window.marks.iter_mut().zip(past_record) {
             if mark.runs <= run_lo {
                 continue;
             }
             if mark.runs >= run_hi {
                 mark.runs = mark.runs.wrapping_add_signed(delta);
             } else {
-                mark.runs = lay.code_lines[mark.code - 1].runs.end;
+                mark.runs = lay.code_lines[mark.code - 1].runs.end + past;
             }
         }
     }
@@ -6924,14 +7904,29 @@ pub fn recolor_batch(
     Some((run_lo, run_hi, delta))
 }
 
+/// The text a key shapes at most to splice its edit into the layout
+/// (`edit_code_lines`). Shaping costs 0.25 to 0.5 µs a byte on the
+/// window's thread, and up to 0.8 with the frame after it in lines of
+/// two or three bytes, so the bound is half a second or a little
+/// more. Over it the measure starts again, on the pool: Replace All
+/// from the first line of a 194 MB file to its last held the window
+/// for 48 s. Under it the key is the cheaper path: a new measure of
+/// that file takes 10 s, whatever the edit's size.
+pub const KEY_SHAPE_BYTES: usize = 1024 * 1024;
+
 /// Splices an edit into a placed code block, the keystroke fast path:
 /// the touched lines shape once to learn their heights, the block's
 /// tall exceptions and every height shift arithmetically, and the
 /// window clears so the standing per-frame refill re-materializes the
 /// band from the corrected table. Nothing else in the document
-/// re-measures. The document must already carry the edit. Answers
-/// false when the layout is not windowed or the block is not placed as
-/// a code entry, the caller's cue to restart the pass instead.
+/// re-measures: of a line longer than `LONG_LINE`, the pieces the edit
+/// changed alone. The document must already carry the edit, and `edit`
+/// is the new text's bytes in its source. Answers
+/// false when the layout is not windowed, when the block is not placed
+/// as a code entry, or when the units to shape hold more than
+/// `KEY_SHAPE_BYTES`: the caller's cue to restart the pass instead. A
+/// false answer can leave the long lines of the table cut again, and
+/// the layout is then to be dropped whole.
 #[allow(clippy::too_many_arguments)]
 pub fn edit_code_lines(
     lay: &mut LayoutDoc,
@@ -6942,6 +7937,7 @@ pub fn edit_code_lines(
     block: usize,
     old_lines: Range<usize>,
     new_lines: Range<usize>,
+    edit: Range<usize>,
 ) -> bool {
     if lay.window.is_none() {
         return false;
@@ -6962,13 +7958,49 @@ pub fn edit_code_lines(
         return false;
     };
 
-    // What the touched lines measured before the edit: the shared
-    // advance plus their tall exceptions.
-    let mut old_h = old_lines.len() as f32 * line_height;
-    for &(_, l, h) in lay.table.tall_of(position) {
-        if old_lines.contains(&(l as usize)) {
-            old_h += h - line_height;
+    // The units of the touched lines before the edit and after it,
+    // less the pieces of a long line the edit left as they were: their
+    // heights stand.
+    let old_units =
+        lay.table.unit_of(position, old_lines.start)..lay.table.unit_of(position, old_lines.end);
+    let (head, tail) =
+        lay.table
+            .edit_long(lines, &doc.source, position, &old_lines, &new_lines, &edit);
+    let new_units =
+        lay.table.unit_of(position, new_lines.start)..lay.table.unit_of(position, new_lines.end);
+    debug_assert!(
+        long_lines_hold(lines, &doc.source, lay.table.long_of(position)),
+        "the long lines after the edit are the document's"
+    );
+    let same = (head + tail).min(old_units.len()).min(new_units.len());
+    let (head, tail) = (head.min(same), same - head.min(same));
+    let old_units = old_units.start + head..old_units.end - tail;
+    let new_units = new_units.start + head..new_units.end - tail;
+
+    // The bytes the key would shape, a unit at a time as the loop
+    // below asks them. The walk stops at the budget.
+    let mut to_shape = 0;
+    for unit in new_units.clone() {
+        let place = lay.table.unit_place(position, unit);
+        to_shape += match place.piece {
+            Some((start, end)) => end - start,
+            None => lines.line_len(place.line),
+        };
+        if to_shape > KEY_SHAPE_BYTES {
+            return false;
         }
+    }
+
+    // What the touched units measured before the edit: the shared
+    // advance plus their tall exceptions.
+    let mut old_h = old_units.len() as DocY * DocY::from(line_height);
+    let tall = lay.table.tall_of(position);
+    let first = tall.partition_point(|&(_, l, _)| (l as usize) < old_units.start);
+    for &(_, l, h) in &tall[first..] {
+        if l as usize >= old_units.end {
+            break;
+        }
+        old_h += DocY::from(h) - DocY::from(line_height);
     }
 
     // Shape the new touched lines once, for their heights alone; the
@@ -6983,26 +8015,26 @@ pub fn edit_code_lines(
     let x0 = x_base + pad;
     let wrap_width = (avail - 2.0 * pad).max(40.0);
     let size = code_face(doc.plain_file, cfg).1 * cfg.zoom;
-    let empty: Vec<(Range<usize>, SyntaxRole)> = Vec::new();
     let mut scratch = LayoutDoc::default();
-    let mut new_h = 0.0_f32;
+    let mut new_h: DocY = 0.0;
     let mut new_tall: Vec<(u32, u32, f32)> = Vec::new();
-    for line in new_lines.clone() {
-        let text = lines.line(&doc.source, line);
-        let advance = if text.is_empty() {
+    for line in new_units.clone() {
+        let unit = unit_text(&lay.table, position, line, lines, highlights, &doc.source);
+        let advance = if unit.text.is_empty() {
             line_height
         } else {
             scratch.runs.clear();
             scratch.code_lines.clear();
-            let segments = highlights.get(line).unwrap_or(&empty);
             shape_code_line_step(
                 fonts,
                 theme,
                 cfg,
-                text,
-                segments,
+                unit.text,
+                &unit.segments,
                 block,
+                unit.line,
                 line,
+                unit.piece,
                 x0,
                 size,
                 line_height,
@@ -7014,24 +8046,30 @@ pub fn edit_code_lines(
         if advance != line_height {
             new_tall.push((position as u32, line as u32, advance));
         }
-        new_h += advance;
+        new_h += DocY::from(advance);
     }
     let dy = new_h - old_h;
-    let line_delta = new_lines.len() as isize - old_lines.len() as isize;
+    let line_delta = new_units.len() as isize - old_units.len() as isize;
 
     // The tall exceptions: the touched range's entries swap for the
     // measured ones, the position's later lines re-index.
     let tall = &mut lay.table.tall;
     let p = position as u32;
     let lo =
-        tall.partition_point(|&(tp, tl, _)| tp < p || (tp == p && (tl as usize) < old_lines.start));
+        tall.partition_point(|&(tp, tl, _)| tp < p || (tp == p && (tl as usize) < old_units.start));
     let hi =
-        tall.partition_point(|&(tp, tl, _)| tp < p || (tp == p && (tl as usize) < old_lines.end));
+        tall.partition_point(|&(tp, tl, _)| tp < p || (tp == p && (tl as usize) < old_units.end));
     let pos_end = tall.partition_point(|&(tp, _, _)| tp <= p);
     for t in &mut tall[hi..pos_end] {
         t.1 = t.1.wrapping_add_signed(line_delta as i32);
     }
+    let added = new_tall.len();
     tall.splice(lo..hi, new_tall);
+    lay.table
+        .tall_extra
+        .splice(lo..hi, std::iter::repeat_n(0.0, added));
+    lay.table.resum_tall(lo);
+    debug_assert!(lay.table.tall_sums_hold());
 
     // The heights follow arithmetically: this entry grows, everything
     // recorded below it slides.
@@ -7068,17 +8106,23 @@ pub fn recolor_code_lines(
     recolor_batch(lay, doc, theme, fonts, cfg, &[(block, lines)], None)
 }
 
-/// Shapes one code line into the scratch from zero, record included:
-/// the unit place_code_line and a pool worker share.
+/// Shapes one unit of a code block into the scratch from zero, record
+/// included: what `place_code_line` and a pool worker share. `text` is
+/// a line, or the piece of a line longer than `LONG_LINE` that starts
+/// `piece` bytes into it; its styled ranges count from its first byte,
+/// and its runs keep their byte offsets into the whole line, so
+/// selection, copy, search and the editor see one line.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_code_line_step(
     fonts: &mut FontStore,
     theme: &Theme,
     cfg: &ViewConfig,
-    line: &str,
+    text: &str,
     segments: &[(Range<usize>, SyntaxRole)],
     block_index: usize,
     line_index: usize,
+    unit: usize,
+    piece: Option<usize>,
     x0: f32,
     size: f32,
     line_height: f32,
@@ -7086,11 +8130,19 @@ pub(crate) fn shape_code_line_step(
     prose: bool,
     scratch: &mut LayoutDoc,
 ) -> f32 {
-    let advance = shape_code_line(
+    let (base, piece) = (piece.unwrap_or(0), piece.is_some());
+    let whole = [(0..text.len(), SyntaxRole::Plain)];
+    let segments: &[(Range<usize>, SyntaxRole)] = if segments.is_empty() {
+        &whole
+    } else {
+        segments
+    };
+    let height = shape_code_chunk(
         fonts,
         theme,
         cfg,
-        line,
+        text,
+        base,
         line_index,
         segments,
         block_index,
@@ -7105,6 +8157,9 @@ pub(crate) fn shape_code_line_step(
     scratch.code_lines.push(CodeLine {
         block: block_index,
         line: line_index,
+        bytes: base..base + text.len(),
+        unit,
+        piece,
         runs: 0..scratch.runs.len(),
         x0,
         y0: 0.0,
@@ -7112,106 +8167,71 @@ pub(crate) fn shape_code_line_step(
         line_height,
         wrap_width,
     });
-    advance
-}
-
-/// Shapes one code line: one row per source line, wrapping inside the
-/// panel, colors from the highlight roles. A line longer than
-/// `LONG_LINE` shapes in chunks, each its own buffer stacked under the
-/// previous one, so the cost stays linear in the line's length; the
-/// runs keep their byte offsets into the whole line, so selection,
-/// copy, search and the editor see one line.
-#[allow(clippy::too_many_arguments)]
-fn shape_code_line(
-    fonts: &mut FontStore,
-    theme: &Theme,
-    cfg: &ViewConfig,
-    line: &str,
-    line_index: usize,
-    segments: &[(Range<usize>, SyntaxRole)],
-    block_index: usize,
-    x0: f32,
-    y0: f32,
-    size: f32,
-    line_height: f32,
-    wrap_width: f32,
-    prose: bool,
-    out: &mut LayoutDoc,
-) -> f32 {
-    let whole_line = [(0..line.len(), SyntaxRole::Plain)];
-    let segments: &[(Range<usize>, SyntaxRole)] = if segments.is_empty() {
-        &whole_line
-    } else {
-        segments
-    };
-    if line.len() <= LONG_LINE {
-        let height = shape_code_chunk(
-            fonts,
-            theme,
-            cfg,
-            line,
-            0,
-            line_index,
-            segments,
-            block_index,
-            x0,
-            y0,
-            size,
-            line_height,
-            wrap_width,
-            prose,
-            out,
-        );
-        return height.max(line_height);
-    }
-    let mut height = 0.0_f32;
-    for chunk in long_line_chunks(line) {
-        let local = segments_within(segments, &chunk);
-        height += shape_code_chunk(
-            fonts,
-            theme,
-            cfg,
-            &line[chunk.clone()],
-            chunk.start,
-            line_index,
-            &local,
-            block_index,
-            x0,
-            y0 + height,
-            size,
-            line_height,
-            wrap_width,
-            prose,
-            out,
-        );
-    }
     height.max(line_height)
 }
 
-/// Cuts a long line into chunks of at most `LONG_LINE` bytes, each
+/// Cuts a long line into pieces of at most `LONG_LINE` bytes, each
 /// ending on a character boundary and, when one sits in the last few
-/// hundred bytes, after a space, so the cut reads as a wrap. A line
-/// within the threshold is one chunk.
+/// hundred bytes, after a space, so the cut reads as a wrap. Each piece
+/// is shaped in its own buffer, so the cost stays linear in the line's
+/// length. A line within the threshold is one piece.
 fn long_line_chunks(line: &str) -> Vec<Range<usize>> {
-    const LOOK_BACK: usize = 256;
-    let bytes = line.as_bytes();
     let mut chunks = Vec::new();
     let mut start = 0;
     while line.len() - start > LONG_LINE {
-        let target = start + LONG_LINE;
-        let floor = target - LOOK_BACK;
-        let mut end = match bytes[floor..target].iter().rposition(|&b| b == b' ') {
-            Some(space) => floor + space + 1,
-            None => target,
-        };
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = piece_end(line, start + LONG_LINE);
         chunks.push(start..end);
         start = end;
     }
     chunks.push(start..line.len());
     chunks
+}
+
+/// How far back from where a piece may end a space is looked for.
+const LOOK_BACK: usize = 256;
+
+/// A stretch of a long line shorter than this is cut with the piece
+/// beside it.
+const SHORT_STRETCH: usize = LONG_LINE / 4;
+
+/// Where a piece that may reach byte `target` of `line` ends: after the
+/// last space of the `LOOK_BACK` bytes before it, else at `target`,
+/// moved back to a character boundary.
+fn piece_end(line: &str, target: usize) -> usize {
+    let floor = target - LOOK_BACK;
+    let mut end = match line.as_bytes()[floor..target]
+        .iter()
+        .rposition(|&b| b == b' ')
+    {
+        Some(space) => floor + space + 1,
+        None => target,
+    };
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Where the pieces of the bytes `stretch` of a long line end, the
+/// pieces an edit touched cut again: one piece when the stretch is
+/// within `LONG_LINE`, else equal parts, each ended by `piece_end`.
+/// The parts aim under `LONG_LINE` by what `piece_end` can move an end
+/// back, so no piece passes it.
+fn cut_stretch(line: &str, stretch: Range<usize>) -> Vec<u32> {
+    let len = stretch.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let parts = if len <= LONG_LINE {
+        1
+    } else {
+        len.div_ceil(LONG_LINE - LOOK_BACK - 4)
+    };
+    let mut ends: Vec<u32> = (1..parts)
+        .map(|k| piece_end(line, stretch.start + len * k / parts) as u32)
+        .collect();
+    ends.push(stretch.end as u32);
+    ends
 }
 
 /// The styled ranges overlapping `chunk`, clipped to it and rebased to
@@ -7247,7 +8267,7 @@ fn shape_code_chunk(
     segments: &[(Range<usize>, SyntaxRole)],
     block_index: usize,
     x0: f32,
-    y0: f32,
+    y0: DocY,
     size: f32,
     line_height: f32,
     wrap_width: f32,
@@ -7307,10 +8327,12 @@ fn shape_code_chunk(
                     len: (end_byte - start_byte) as u32,
                 },
                 x: x0 + group.x,
-                y: y0 + run.line_top,
-                baseline: y0 + run.line_y,
+                y: y0 + DocY::from(run.line_top),
+                baseline: y0 + DocY::from(run.line_y),
                 width: group.width,
                 size,
+                rise: 0.0,
+                line_height: metrics::LINE_HEIGHT * size,
                 family,
                 weight: if bold {
                     bold_weight.0
@@ -7329,6 +8351,36 @@ fn shape_code_chunk(
         }
     }
     height
+}
+
+/// The height the shaper gives a code line drawn in one plain range,
+/// for the tests of the count.
+#[cfg(test)]
+pub(crate) fn shaped_code_line_height(
+    fonts: &mut FontStore,
+    line: &str,
+    size: f32,
+    line_height: f32,
+    wrap_width: f32,
+) -> f32 {
+    let mut scratch = LayoutDoc::default();
+    shape_code_line_step(
+        fonts,
+        &Theme::default_dark(),
+        &ViewConfig::default(),
+        line,
+        &[],
+        0,
+        0,
+        0,
+        None,
+        0.0,
+        size,
+        line_height,
+        wrap_width,
+        false,
+        &mut scratch,
+    )
 }
 
 pub(crate) fn role_color(theme: &Theme, role: SyntaxRole) -> Rgba {
@@ -7465,10 +8517,18 @@ fn glyphs_touch(a: &cosmic_text::LayoutGlyph, b: &cosmic_text::LayoutGlyph) -> b
     b.start <= a.end && b.end >= a.start
 }
 
-/// Whether a glyph draws only a stretchable space, U+0020 or U+00A0,
-/// the characters justification widens.
+/// Whether a glyph draws only a space, the plain one or a space
+/// separator: the characters a justified line can widen. A thin, a
+/// hair, an em and an ideographic space are places where a line can
+/// break, and cosmic-text stretches each of them.
 fn glyph_is_space(line_text: &str, glyph: &cosmic_text::LayoutGlyph) -> bool {
-    matches!(&line_text[glyph.start..glyph.end], " " | "\u{a0}")
+    let mut chars = line_text[glyph.start..glyph.end].chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if is_space(c))
+}
+
+/// The plain space or a space separator.
+fn is_space(c: char) -> bool {
+    c == ' ' || space_separator(c)
 }
 
 /// Drops line-trailing whitespace glyphs so run widths match visible text.
@@ -7496,6 +8556,159 @@ mod tests {
     use crate::style::fonts::FontStore;
     use crate::style::theme::Theme;
     use std::path::PathBuf;
+
+    /// A code position of `lines` lines where every other line wrapped
+    /// into a row more, as a playlist of long lines does.
+    fn table_of_wrapped_lines(lines: u32) -> BlockTable {
+        let mut table = BlockTable::default();
+        table.push(
+            0,
+            BlockEntry {
+                block: 0,
+                y: 0.0,
+                content_y: 12.5,
+                height: 0.0,
+                deco_top: DocY::NAN,
+                line_height: 30.3,
+                pad: 14.0,
+                x0: 0.0,
+                flags: ENTRY_CODE,
+            },
+        );
+        for line in (0..lines).step_by(2) {
+            let rows = 2 + (line / 2) % 3;
+            table.push_tall(0, line, rows as f32 * 30.3);
+        }
+        table
+    }
+
+    /// The top of a line as the pass adds it up: the extra height of
+    /// each wrapped line above, one by one from the first.
+    fn top_by_walk(table: &BlockTable, line: usize) -> DocY {
+        let entry = &table.entries[0];
+        let mut extra: DocY = 0.0;
+        for &(_, l, height) in table.tall_of(0) {
+            if l as usize >= line {
+                break;
+            }
+            extra += DocY::from(height) - DocY::from(entry.line_height);
+        }
+        code_line_y(
+            entry.content_y + DocY::from(entry.pad),
+            line,
+            entry.line_height,
+            extra,
+        )
+    }
+
+    /// The table of a code file of plain lines whose rows are
+    /// `line_height` tall, under the 44 px of the user's file at code
+    /// size 17 (Task 418).
+    fn table_of_plain_lines(line_height: f32) -> BlockTable {
+        let mut table = BlockTable::default();
+        table.push(
+            0,
+            BlockEntry {
+                block: 0,
+                y: 0.0,
+                content_y: 44.0,
+                height: 0.0,
+                deco_top: DocY::NAN,
+                line_height,
+                pad: 0.0,
+                x0: 0.0,
+                flags: ENTRY_CODE,
+            },
+        );
+        table
+    }
+
+    /// At code size 17 a row is 25.5 px. The lines are those of the
+    /// user's report and the heights where an f32 starts to lose pixels.
+    #[test]
+    fn the_rows_far_down_a_huge_file_are_evenly_spaced() {
+        let table = table_of_plain_lines(25.5);
+        let first = table.unit_top(0, 0);
+        for line in [3, 658_000, 1_300_000, 2_600_000, 3_626_165, 6_912_603] {
+            let unit = line - 1;
+            let top = table.unit_top(0, unit);
+            let gap = top - table.unit_top(0, unit - 1);
+            assert_eq!(gap.to_bits(), DocY::from(25.5_f32).to_bits(), "line {line}");
+            let exact = first + unit as DocY * 25.5;
+            assert_eq!(top.to_bits(), exact.to_bits(), "line {line}");
+        }
+    }
+
+    /// At zoom 1.1 a row of code size 17 is 28.05 px, which binary
+    /// cannot hold: each row far down is still the row's height.
+    #[test]
+    fn the_rows_far_down_keep_a_height_that_binary_cannot_hold() {
+        let row = metrics::LINE_HEIGHT * 17.0 * 1.1;
+        let table = table_of_plain_lines(row);
+        for unit in [6_900_000, 6_900_001, 6_912_602] {
+            let gap = table.unit_top(0, unit) - table.unit_top(0, unit - 1);
+            assert_eq!(gap.to_bits(), DocY::from(row).to_bits(), "{unit}: {gap}");
+        }
+    }
+
+    #[test]
+    fn a_line_past_two_to_the_24_has_a_top_of_its_own() {
+        let next = code_line_y(0.0, 16_777_217, 1.0, 0.0);
+        assert_eq!(next - code_line_y(0.0, 16_777_216, 1.0, 0.0), 1.0);
+        assert_eq!(code_line_y(0.0, 17_000_001, 25.5, 0.0), 433_500_025.5);
+    }
+
+    /// Ten lines that wrap to three rows, far down: the top of each line
+    /// is the walk's, and adds the rows above it exactly.
+    #[test]
+    fn wrapped_lines_far_down_add_their_rows_exactly() {
+        let mut table = table_of_plain_lines(25.5);
+        for line in (6_900_000..6_900_040).step_by(4) {
+            table.push_tall(0, line, 3.0 * 25.5);
+        }
+        for unit in 6_900_000..6_900_042 {
+            assert_eq!(
+                table.unit_top(0, unit).to_bits(),
+                top_by_walk(&table, unit).to_bits(),
+                "{unit}"
+            );
+        }
+        let gap = table.unit_top(0, 6_900_005) - table.unit_top(0, 6_900_004);
+        assert_eq!(gap, 3.0 * 25.5);
+        assert_eq!(table.unit_top(0, 6_900_041), 175_951_599.5);
+    }
+
+    #[test]
+    fn a_line_top_is_the_walk_of_the_wrapped_lines_to_the_bit() {
+        let table = table_of_wrapped_lines(20_000);
+        for line in (0..20_001)
+            .step_by(7)
+            .chain([0, 1, 2, 19_998, 19_999, 20_000])
+        {
+            assert_eq!(
+                table.code_line_top(0, line).to_bits(),
+                top_by_walk(&table, line).to_bits(),
+                "line {line}"
+            );
+        }
+        assert!(table.tall_sums_hold());
+    }
+
+    #[test]
+    fn a_line_top_far_down_does_not_walk_the_wrapped_lines_above() {
+        let lines = 1_400_000;
+        let table = table_of_wrapped_lines(lines);
+        let start = std::time::Instant::now();
+        let mut sum: DocY = 0.0;
+        for k in 0..2_000 {
+            sum += table.code_line_top(0, lines as usize - 1 - k);
+        }
+        let spent = start.elapsed();
+        assert!(sum > 0.0);
+        // 2,000 lookups at the end of 700,000 wrapped lines: a walk is
+        // seconds, a lookup microseconds.
+        assert!(spent.as_millis() < 100, "2,000 tops took {spent:?}");
+    }
 
     fn seg(text: &str, script: Script) -> (String, Script) {
         (text.to_string(), script)
@@ -7580,6 +8793,813 @@ mod tests {
         );
     }
 
+    /// A pass with a retention bound that keeps every line, stepped
+    /// until the long line 1 has its first piece and `more` pieces
+    /// after it; then `between`, then the rest of the pass.
+    fn stepped(
+        doc: &Document,
+        fonts: &mut FontStore,
+        more: usize,
+        between: impl FnOnce(&mut LayoutDoc, &mut LayoutPass, &mut FontStore),
+    ) -> LayoutDoc {
+        let (theme, cfg) = (Theme::default_dark(), ViewConfig::default());
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let (mut out, mut pass) = layout_begin(doc, &cfg, 800.0);
+        pass.retain_around(0.0, 1.0e9);
+        while !out.code_lines.last().is_some_and(|record| record.line == 1) {
+            assert!(!layout_step(
+                doc, &theme, fonts, &mut media, &cfg, &mut out, &mut pass
+            ));
+        }
+        for _ in 0..more {
+            layout_step(doc, &theme, fonts, &mut media, &cfg, &mut out, &mut pass);
+        }
+        assert!(
+            out.code_lines.last().is_some_and(|record| record.line == 1) && !pass.is_complete(),
+            "the line is partly placed"
+        );
+        between(&mut out, &mut pass, fonts);
+        layout_more(
+            doc, &theme, fonts, &mut media, &cfg, &mut out, &mut pass, None,
+        );
+        out
+    }
+
+    /// A file of `lines` short lines. In a `.rs` file the count answers
+    /// each line but every `odd`th, which opens with a tab.
+    fn lines_file(name: &str, lines: usize, odd: usize) -> Document {
+        let text: String = (0..lines)
+            .map(|i| {
+                if odd > 0 && i % odd == odd - 1 {
+                    format!("\tcall({i});\n")
+                } else {
+                    format!("let value_{i} = {i};\n")
+                }
+            })
+            .collect();
+        let dir = std::env::temp_dir().join("oryx-count-seed-unit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, &text).unwrap();
+        load::open(&path, None).unwrap().document
+    }
+
+    /// One slice of a pass, `ms` long. An expired slice (`ms` of zero)
+    /// runs the seeding alone.
+    fn slice(
+        doc: &Document,
+        fonts: &mut FontStore,
+        lay: &mut LayoutDoc,
+        pass: &mut LayoutPass,
+        ms: u64,
+    ) -> bool {
+        let (theme, cfg) = (Theme::default_dark(), ViewConfig::default());
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        layout_more(
+            doc,
+            &theme,
+            fonts,
+            &mut media,
+            &cfg,
+            lay,
+            pass,
+            Some(deadline),
+        )
+    }
+
+    /// A pass with a pool of two workers and the window's retention,
+    /// sliced until the count is on.
+    fn counting_pass(
+        doc: &Document,
+        fonts: &mut FontStore,
+    ) -> (
+        LayoutDoc,
+        LayoutPass,
+        std::sync::Arc<crate::layout::pool::ShapePool>,
+    ) {
+        let pool = std::sync::Arc::new(crate::layout::pool::ShapePool::new(2, &fonts.seed()));
+        let (mut lay, mut pass) = layout_begin(doc, &ViewConfig::default(), 800.0);
+        pass.attach_pool(std::sync::Arc::clone(&pool));
+        pass.retain_around(0.0, 600.0);
+        while pass.counting.is_none() {
+            assert!(
+                !slice(doc, fonts, &mut lay, &mut pass, 2),
+                "the pass ended before the count was on"
+            );
+        }
+        (lay, pass, pool)
+    }
+
+    /// A pass with no count seeds a window of jobs ahead of the
+    /// assembler, four per worker, and no more. A job a worker has in
+    /// hand is in neither of the pool's lists, so the seed can be one
+    /// unit further per worker.
+    #[test]
+    fn a_pass_with_no_count_seeds_a_window_of_units() {
+        let doc = lines_file("plain.txt", 3000, 0);
+        let mut fonts = FontStore::new();
+        let pool = std::sync::Arc::new(crate::layout::pool::ShapePool::new(2, &fonts.seed()));
+        let (mut lay, mut pass) = layout_begin(&doc, &ViewConfig::default(), 800.0);
+        pass.attach_pool(std::sync::Arc::clone(&pool));
+        pass.retain_around(0.0, 600.0);
+        slice(&doc, &mut fonts, &mut lay, &mut pass, 0);
+        assert_eq!(pass.counting, None);
+        let window = 4 * pool.width();
+        assert_eq!(pass.seed_position, 0);
+        assert!(
+            (window..=window + pool.width()).contains(&pass.seed_line),
+            "the seed is at unit {}",
+            pass.seed_line
+        );
+    }
+
+    /// A wave of coloring puts the seed back at the assembler. Under the
+    /// count no unit left may need a job, so the seed stops `SEED_AHEAD`
+    /// units ahead and does not walk the rest of the file.
+    #[test]
+    fn a_reseed_under_the_count_stays_near_the_assembler() {
+        let doc = lines_file("counted.rs", 150_000, 0);
+        let mut fonts = FontStore::new();
+        let (mut lay, mut pass, _pool) = counting_pass(&doc, &mut fonts);
+        pass.invalidate_pool();
+        slice(&doc, &mut fonts, &mut lay, &mut pass, 0);
+        let open = pass.open.as_ref().expect("the assembler is in the block");
+        assert_eq!(pass.seed_position, open.position, "the seed left the block");
+        assert!(
+            pass.seed_line <= open.unit + SEED_AHEAD,
+            "the seed is at unit {}, the assembler at {}",
+            pass.seed_line,
+            open.unit
+        );
+    }
+
+    /// The seeding runs before each step. A seed at its bound does not
+    /// read the pool again for each unit the assembler places: it waits
+    /// until the assembler is half the bound nearer.
+    #[test]
+    fn a_seed_at_its_bound_under_the_count_waits() {
+        let doc = lines_file("waits.rs", 150_000, 0);
+        let mut fonts = FontStore::new();
+        let (mut lay, mut pass, _pool) = counting_pass(&doc, &mut fonts);
+        pass.invalidate_pool();
+        slice(&doc, &mut fonts, &mut lay, &mut pass, 0);
+        let (seed, unit) = (pass.seed_line, pass.open.as_ref().unwrap().unit);
+        assert_eq!(seed, unit + SEED_AHEAD);
+        // Slices of a millisecond until the assembler has moved: a few
+        // units in the debug build, a few thousand in a release one,
+        // under half the bound in both.
+        while pass.open.as_ref().unwrap().unit == unit {
+            slice(&doc, &mut fonts, &mut lay, &mut pass, 1);
+        }
+        let now = pass.open.as_ref().unwrap().unit;
+        assert!(now < unit + SEED_AHEAD / 2, "{unit} then {now}");
+        assert_eq!(pass.seed_line, seed);
+    }
+
+    /// Under the count the assembler takes no result for a counted unit,
+    /// so the pool stays full and the seed stops while the assembler
+    /// goes on. The seed starts again at the assembler's place, not
+    /// behind it.
+    #[test]
+    fn the_seed_under_the_count_starts_at_the_assembler() {
+        let doc = lines_file("behind.rs", 150_000, 0);
+        let mut fonts = FontStore::new();
+        let (mut lay, mut pass, _pool) = counting_pass(&doc, &mut fonts);
+        for _ in 0..5 {
+            slice(&doc, &mut fonts, &mut lay, &mut pass, 2);
+        }
+        let unit = pass
+            .open
+            .as_ref()
+            .expect("the assembler is in the block")
+            .unit;
+        assert!(
+            pass.seed_position == 0 && pass.seed_line < unit,
+            "the test needs the seed behind the assembler: {} and {unit}",
+            pass.seed_line
+        );
+        pool_top_up(&doc, &mut lay, &mut pass);
+        assert_eq!(pass.seed_position, 0, "the seed left the block");
+        assert!(pass.seed_line >= unit, "{} and {unit}", pass.seed_line);
+    }
+
+    /// The pool changes when a unit is shaped, not what the pass places:
+    /// a counted file longer than the seed's bound, with lines the count
+    /// does not answer and the seed put back every few slices, stands
+    /// where the same file laid out with no pool does.
+    #[test]
+    fn a_counted_file_seeded_under_waves_stands_where_the_serial_one_does() {
+        let doc = lines_file("waves.rs", 70_000, 97);
+        let mut fonts = FontStore::new();
+        let (mut serial, mut pass) = layout_begin(&doc, &ViewConfig::default(), 800.0);
+        pass.retain_around(0.0, 600.0);
+        while !slice(&doc, &mut fonts, &mut serial, &mut pass, 50) {}
+        let (mut lay, mut pass, _pool) = counting_pass(&doc, &mut fonts);
+        let mut slices = 0;
+        while !slice(&doc, &mut fonts, &mut lay, &mut pass, 10) {
+            slices += 1;
+            if slices % 4 == 0 {
+                pass.invalidate_pool();
+            }
+        }
+        assert_eq!(lay.height.to_bits(), serial.height.to_bits());
+        assert_eq!(lay.runs.len(), serial.runs.len());
+        assert_eq!(lay.code_lines.len(), serial.code_lines.len());
+        for line in [0, 96, 97, 5000, 66_000, 69_999] {
+            assert_eq!(
+                lay.table.code_line_top(0, line).to_bits(),
+                serial.table.code_line_top(0, line).to_bits(),
+                "line {line}"
+            );
+        }
+    }
+
+    /// A batch that recolors two code blocks rebuilds the runs from the
+    /// first to the second, and what is between them moves through. The
+    /// window's mark of a paragraph between the two still ends at the
+    /// paragraph's last run.
+    #[test]
+    fn a_recolor_of_two_code_blocks_keeps_the_mark_of_a_paragraph_between_them() {
+        let mut doc = markdown::parse(
+            "intro\n\n```rust\nfn a() {}\n```\n\nbetween the two\n\n```rust\nfn b() {}\n```\n\ntail\n",
+        );
+        let code: Vec<usize> = (0..doc.blocks.len())
+            .filter(|&i| matches!(doc.blocks[i].kind, BlockKind::CodeBlock { .. }))
+            .collect();
+        assert_eq!(code.len(), 2);
+        let (theme, cfg) = (Theme::default_dark(), ViewConfig::default());
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let (mut lay, mut pass) = layout_begin(&doc, &cfg, 800.0);
+        pass.retain_around(0.0, 600.0);
+        layout_more(
+            &doc, &theme, &mut fonts, &mut media, &cfg, &mut lay, &mut pass, None,
+        );
+        // The mark of each position, and where the runs of each block
+        // end: the two lists are the same in a layout that holds each
+        // block of the page.
+        let marks = |lay: &LayoutDoc| -> Vec<usize> {
+            let window = lay.window.as_ref().expect("a windowed layout");
+            window.marks.iter().map(|mark| mark.runs).collect()
+        };
+        let blocks = doc.blocks.len();
+        let ends = |lay: &LayoutDoc| -> Vec<usize> {
+            let mut end = 0;
+            (0..blocks)
+                .map(|block| {
+                    if let Some(last) = lay.runs.iter().rposition(|run| run.block == block) {
+                        end = last + 1;
+                    }
+                    end
+                })
+                .collect()
+        };
+        assert_eq!(marks(&lay), ends(&lay));
+        // The same colors: no run end moves.
+        let patches = [(code[0], 0..1), (code[1], 0..1)];
+        recolor_batch(&mut lay, &doc, &theme, &mut fonts, &cfg, &patches, None);
+        assert_eq!(
+            marks(&lay),
+            ends(&lay),
+            "after a recolor with the same colors"
+        );
+        // New colors cut each code line into more runs.
+        let before = lay.runs.len();
+        let source = std::sync::Arc::clone(&doc.source);
+        for &block in &code {
+            let BlockKind::CodeBlock {
+                language,
+                lines,
+                highlights,
+                ..
+            } = &mut doc.blocks[block].kind
+            else {
+                unreachable!()
+            };
+            *highlights = crate::style::highlight::spans(&source, lines, language.as_deref());
+        }
+        recolor_batch(&mut lay, &doc, &theme, &mut fonts, &cfg, &patches, None);
+        assert!(lay.runs.len() > before, "the colors cut the lines");
+        assert_eq!(marks(&lay), ends(&lay), "after a recolor with new colors");
+    }
+
+    fn long_line_file(name: &str) -> (Document, String) {
+        let long: String = (0..9000).map(|i| format!("\"key{i}\": {i}, ")).collect();
+        let text = format!("first\n{long}\nlast\n");
+        let dir = std::env::temp_dir().join("oryx-long-line-unit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, &text).unwrap();
+        (crate::doc::load::open(&path, None).unwrap().document, long)
+    }
+
+    #[test]
+    fn a_recolor_of_a_long_line_partly_placed_changes_no_run() {
+        let (doc, _) = long_line_file("recolor.json");
+        let once = lay_of(&doc);
+        let mut fonts = FontStore::new();
+        for patch in [0..1, 1..2, 0..3] {
+            let out = stepped(&doc, &mut fonts, 2, |out, pass, fonts| {
+                recolor_batch(
+                    out,
+                    &doc,
+                    &Theme::default_dark(),
+                    fonts,
+                    &ViewConfig::default(),
+                    &[(0, patch.clone())],
+                    Some(pass),
+                );
+            });
+            assert_eq!(out.runs.len(), once.runs.len(), "recolor of {patch:?}");
+            assert!(
+                out.runs == once.runs,
+                "recolor of {patch:?}: the runs differ"
+            );
+            assert_eq!(out.height.to_bits(), once.height.to_bits());
+        }
+    }
+
+    /// A line longer than `LONG_LINE` is placed a piece at a step, each
+    /// piece a unit of the table. Its runs are those of its chunks
+    /// shaped one under the other: the same text, the same rows, the
+    /// same `x`. A row's `y` is the piece's top plus the row's place in
+    /// the piece, where it was the line's top plus the row's place in
+    /// the line: the two sums can differ in their last bit.
+    #[test]
+    fn the_pieces_of_a_long_line_are_its_chunks_stacked() {
+        let (doc, long) = long_line_file("long.json");
+        assert!(long.len() > 10 * LONG_LINE);
+        let lay = stepped(&doc, &mut FontStore::new(), 2, |_, _, _| {});
+        lay.records_consistent().unwrap();
+        let records: Vec<&CodeLine> = lay.code_lines.iter().filter(|r| r.line == 1).collect();
+        let chunks = long_line_chunks(&long);
+        assert_eq!(records.len(), chunks.len(), "a record a piece");
+        let first = records[0];
+        let mut fonts = FontStore::new();
+        let mut whole = LayoutDoc::default();
+        let mut height = 0.0_f32;
+        let plain = |len: usize| [(0..len, SyntaxRole::Plain)];
+        for (record, chunk) in records.iter().zip(&chunks) {
+            assert_eq!(record.bytes, *chunk);
+            assert!(record.piece);
+            height += shape_code_chunk(
+                &mut fonts,
+                &Theme::default_dark(),
+                &ViewConfig::default(),
+                &long[chunk.clone()],
+                chunk.start,
+                1,
+                &plain(chunk.len()),
+                0,
+                first.x0,
+                DocY::from(height),
+                first.size,
+                first.line_height,
+                first.wrap_width,
+                false,
+                &mut whole,
+            );
+        }
+        let top = lay.approx_top(0, 1).unwrap();
+        assert_eq!(first.y0.to_bits(), top.to_bits());
+        let near = |a: DocY, b: DocY| {
+            (a - b).abs() <= 4.0 * DocY::from(f32::EPSILON) * a.abs().max(b.abs())
+        };
+        let placed_height = lay.approx_top(0, 2).unwrap() - top;
+        assert!(
+            near(placed_height + top, DocY::from(height) + top),
+            "the line's height: {placed_height} against {height}"
+        );
+        let last = records[records.len() - 1];
+        let placed = &lay.runs[first.runs.start..last.runs.end];
+        assert_eq!(placed.len(), whole.runs.len());
+        for (step, once) in placed.iter().zip(&whole.runs) {
+            assert_eq!(step.text, once.text);
+            assert_eq!(step.x.to_bits(), once.x.to_bits());
+            assert_eq!(step.width.to_bits(), once.width.to_bits());
+            assert_eq!(
+                (step.baseline - step.y).round(),
+                (once.baseline - once.y).round()
+            );
+            assert!(
+                near(step.y, once.y + top),
+                "{} against {}",
+                step.y,
+                once.y + top
+            );
+        }
+        // The lines around it are units as before, and the table
+        // answers in lines.
+        assert_eq!(lay.code_line_at(0, 3, top + 1.0), Some(1));
+        assert_eq!(
+            lay.code_line_at(0, 3, top + DocY::from(height) - 1.0),
+            Some(1)
+        );
+        assert_eq!(
+            lay.code_line_at(0, 3, top + DocY::from(height) + 1.0),
+            Some(2)
+        );
+        assert_eq!(lay.code_line_at(0, 3, top - 1.0), Some(0));
+        let middle = &records[chunks.len() / 2];
+        for byte in [middle.bytes.start, middle.bytes.end - 1] {
+            let piece_top = lay.approx_top_at(0, 1, byte).unwrap();
+            assert_eq!(piece_top.to_bits(), middle.y0.to_bits());
+            let span = lay.code_span_at(0, 1, byte).unwrap();
+            assert_eq!(span.start.to_bits(), middle.y0.to_bits());
+            assert_eq!(
+                lay.code_place_at(0, 3, span.start + 1.0),
+                Some((1, middle.bytes.start))
+            );
+            assert_eq!(
+                lay.code_place_at(0, 3, span.end - 1.0),
+                Some((1, middle.bytes.start))
+            );
+        }
+        assert_eq!(lay.approx_top_at(0, 2, 0), lay.approx_top(0, 2));
+        assert_eq!(lay.approx_top_at(0, 1, long.len()), Some(last.y0));
+        assert_eq!(lay.code_place_at(0, 3, top - 1.0), Some((0, 0)));
+        assert_eq!(
+            lay.code_place_at(0, 3, top + DocY::from(height) + 1.0),
+            Some((2, 0))
+        );
+    }
+
+    /// An edit inside a long line cuts again the pieces it touches.
+    /// The pieces before and after keep their bytes: their heights are
+    /// not measured again.
+    #[test]
+    fn an_edit_in_a_long_line_cuts_again_the_pieces_it_touches() {
+        let (mut doc, long) = long_line_file("edit.json");
+        let pieces = long_line_chunks(&long);
+        let n = pieces.len();
+        assert!(n > 10);
+        let (theme, cfg) = (Theme::default_dark(), ViewConfig::default());
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let (mut lay, mut pass) = layout_begin(&doc, &cfg, 800.0);
+        pass.retain_around(0.0, 600.0);
+        layout_more(
+            &doc, &theme, &mut fonts, &mut media, &cfg, &mut lay, &mut pass, None,
+        );
+        let line_start = "first\n".len();
+        let edit = |doc: &mut Document, lay: &mut LayoutDoc, range: Range<usize>, text: &str| {
+            let removed = doc.source[range.clone()].matches('\n').count();
+            let line = doc.source[..range.start].matches('\n').count();
+            let touched = line..line + text.matches('\n').count() + 1;
+            let mut current = doc.source.to_string();
+            current.replace_range(range.clone(), text);
+            let (old, new) =
+                crate::edit::splice_document(doc, &current, range.clone(), touched).unwrap();
+            assert_eq!(old.len(), removed + 1);
+            let BlockKind::CodeBlock { lines, .. } = &doc.blocks[0].kind else {
+                panic!("a code file");
+            };
+            let inserted = range.start..range.start + text.len();
+            let same = lay
+                .table
+                .edit_long(lines, &doc.source, 0, &old, &new, &inserted);
+            assert!(long_lines_hold(lines, &doc.source, lay.table.long_of(0)));
+            same
+        };
+        let ends = |lay: &LayoutDoc, line: usize| -> Vec<usize> {
+            lay.table
+                .long_of(0)
+                .iter()
+                .find(|p| p.line as usize == line)
+                .map(|p| p.ends.iter().map(|&end| end as usize).collect())
+                .unwrap_or_default()
+        };
+        // A letter inside the fourth piece: the piece is one byte
+        // longer, the others stand.
+        let at = line_start + pieces[3].start + 100;
+        assert_eq!(edit(&mut doc, &mut lay, at..at, "x"), (3, n - 4));
+        assert_eq!(ends(&lay, 1)[3], pieces[3].end + 1);
+        assert_eq!(edit(&mut doc, &mut lay, at..at + 1, ""), (3, n - 4));
+        assert_eq!(edit(&mut doc, &mut lay, at..at + 1, "y"), (3, n - 4));
+        // A letter typed where a piece ends touches no piece: it is cut
+        // with the piece before it.
+        let at = line_start + pieces[5].start;
+        assert_eq!(edit(&mut doc, &mut lay, at..at, "z"), (4, n - 5));
+        assert_eq!(ends(&lay, 1)[4], pieces[4].end + 1);
+        // A space typed where the fourth piece ended after a space
+        // moves no piece: the end is kept, not looked for again.
+        let at = line_start + pieces[3].end - 1;
+        assert_eq!(edit(&mut doc, &mut lay, at..at, " "), (3, n - 4));
+        assert_eq!(edit(&mut doc, &mut lay, at..at + 1, ""), (3, n - 4));
+        // A line break 199 bytes into the sixth piece. The first line
+        // keeps four pieces: the 199 bytes are cut with the fifth, in
+        // two parts, the two being over 8 KB. The second line keeps
+        // the pieces after the sixth.
+        let at = line_start + pieces[5].start + 200;
+        assert_eq!(edit(&mut doc, &mut lay, at..at, "\n"), (4, n - 6));
+        assert_eq!(ends(&lay, 1).len(), 6);
+        assert_eq!(ends(&lay, 2).len(), n - 5);
+        // The break removed: the pieces of both lines, none measured.
+        assert_eq!(edit(&mut doc, &mut lay, at..at + 1, ""), (6, n - 5));
+        let count = ends(&lay, 1).len();
+        assert_eq!(count, n + 1);
+        // 9,000 bytes written in the third piece: it is cut in three.
+        let at = line_start + pieces[2].start + 100;
+        let written = "w".repeat(9_000);
+        assert_eq!(edit(&mut doc, &mut lay, at..at, &written), (2, count - 3));
+        assert_eq!(ends(&lay, 1).len(), count + 2);
+        // All but 50 bytes of those three pieces removed: what is left
+        // is cut with the piece before, in two parts here.
+        let from = line_start + pieces[2].start + 25;
+        let to = line_start + ends(&lay, 1)[4] - 25;
+        assert_eq!(edit(&mut doc, &mut lay, from..to, ""), (1, count - 3));
+        assert_eq!(ends(&lay, 1).len(), count);
+        // The line cut down to 5,000 bytes is a line as another.
+        let end = line_start + *ends(&lay, 1).last().unwrap();
+        assert_eq!(
+            edit(&mut doc, &mut lay, line_start + 5_000..end, ""),
+            (0, 0)
+        );
+        assert!(lay.table.long_of(0).is_empty());
+        // 20,000 bytes written in it: cut from the line's start, as a
+        // fresh pass cuts it.
+        let at = line_start + 2_000;
+        let written = "word ".repeat(4_000);
+        assert_eq!(edit(&mut doc, &mut lay, at..at, &written), (0, 0));
+        let BlockKind::CodeBlock { lines, .. } = &doc.blocks[0].kind else {
+            panic!("a code file");
+        };
+        assert_eq!(lay.table.long_of(0), long_lines_of(lines, &doc.source));
+    }
+
+    /// A stretch of at most `LONG_LINE` bytes is one piece. A longer
+    /// one is cut in equal parts, each ending after a space when one
+    /// is near, on a character boundary, none over `LONG_LINE`.
+    #[test]
+    fn a_stretch_is_cut_in_equal_parts() {
+        let plain = "x".repeat(40_000);
+        assert_eq!(cut_stretch(&plain, 500..500), Vec::<u32>::new());
+        assert_eq!(cut_stretch(&plain, 500..501), [501]);
+        assert_eq!(cut_stretch(&plain, 100..100 + LONG_LINE), [8_292]);
+        assert_eq!(cut_stretch(&plain, 100..101 + LONG_LINE), [4_196, 8_293]);
+        assert_eq!(cut_stretch(&plain, 0..10_000), [5_000, 10_000]);
+        assert_eq!(cut_stretch(&plain, 0..16_384), [5_461, 10_922, 16_384]);
+        // After the last space of the 256 bytes before the middle.
+        let mut spaced = plain.clone();
+        spaced.replace_range(4_900..4_901, " ");
+        spaced.replace_range(4_700..4_701, " ");
+        assert_eq!(cut_stretch(&spaced, 0..10_000), [4_901, 10_000]);
+        // Not inside a character of two bytes.
+        let mut accent = "x".repeat(4_999);
+        accent.push('\u{e9}');
+        accent.push_str(&"x".repeat(5_000));
+        assert_eq!(cut_stretch(&accent, 0..10_000), [4_999, 10_000]);
+        // The parts of a stretch of any length are within `LONG_LINE`.
+        let words = "word ".repeat(12_000);
+        for len in (LONG_LINE + 1..60_000).step_by(997) {
+            let mut start = 3;
+            for end in cut_stretch(&words, 3..3 + len) {
+                let end = end as usize;
+                assert!(end > start && end - start <= LONG_LINE, "{start}..{end}");
+                start = end;
+            }
+            assert_eq!(start, 3 + len);
+        }
+    }
+
+    /// The line table and the map of the long lines of a plain text,
+    /// for the tests of `edit_long` alone.
+    mod pieces_of_text {
+        use super::*;
+        pub fn body(text: &str) -> CodeBody {
+            let mut start = 0;
+            let mut lines = Vec::new();
+            for line in text.split('\n') {
+                lines.push(start as u32..(start + line.len()) as u32);
+                start += line.len() + 1;
+            }
+            CodeBody::verbatim(lines)
+        }
+        pub fn table(lines: &CodeBody, text: &str) -> BlockTable {
+            let mut table = BlockTable::default();
+            table.long.push(LongLines {
+                position: 0,
+                lines: long_lines_of(lines, text),
+            });
+            table
+        }
+    }
+
+    /// A short stretch that takes the one kept piece of its line is
+    /// cut with it in equal parts: no piece of a few hundred bytes is
+    /// left beside a full one.
+    #[test]
+    fn a_short_stretch_with_the_one_kept_piece_is_cut_in_equal_parts() {
+        use pieces_of_text::{body, table};
+        let text = "x".repeat(20_000);
+        let lines = body(&text);
+        let mut map = table(&lines, &text);
+        assert_eq!(map.long_of(0)[0].ends, [8_192, 16_384, 20_000]);
+        // A line break 200 bytes into the second piece.
+        let mut after = text.clone();
+        after.insert(8_392, '\n');
+        let after_lines = body(&after);
+        let same = map.edit_long(&after_lines, &after, 0, &(0..1), &(0..2), &(8_392..8_393));
+        assert!(long_lines_hold(&after_lines, &after, map.long_of(0)));
+        assert_eq!(map.long_of(0)[0].ends, [4_196, 8_392]);
+        assert_eq!(map.long_of(0)[1].ends, [7_992, 11_608]);
+        assert_eq!(same, (0, 1));
+    }
+
+    /// A line break written at the very end of a file that had none:
+    /// the line table has no row after a final break, so the edit ends
+    /// one byte past the last line. The pieces before it are kept.
+    #[test]
+    fn a_line_break_at_the_end_of_the_last_line_keeps_its_pieces() {
+        use pieces_of_text::{body, table};
+        let text = "x ".repeat(10_000);
+        let len = text.len();
+        let lines = body(&text);
+        let n = table(&lines, &text).long_of(0)[0].ends.len();
+        assert_eq!(n, 3);
+        let one_line = |len: usize| CodeBody::verbatim(std::iter::once(0..len as u32).collect());
+        // Enter at the end.
+        let mut map = table(&lines, &text);
+        let after = format!("{text}\n");
+        let same = map.edit_long(&one_line(len), &after, 0, &(0..1), &(0..1), &(len..len + 1));
+        assert!(long_lines_hold(&one_line(len), &after, map.long_of(0)));
+        assert_eq!(same, (n, 0));
+        // A paste that ends with a line break: its three letters are
+        // cut with the last piece.
+        let mut map = table(&lines, &text);
+        let after = format!("{text}abc\n");
+        let same = map.edit_long(
+            &one_line(len + 3),
+            &after,
+            0,
+            &(0..1),
+            &(0..1),
+            &(len..len + 4),
+        );
+        assert!(long_lines_hold(&one_line(len + 3), &after, map.long_of(0)));
+        assert_eq!(same, (n - 1, 0));
+        // The last ten bytes replaced by a line break.
+        let mut map = table(&lines, &text);
+        let after = format!("{}\n", &text[..len - 10]);
+        let same = map.edit_long(
+            &one_line(len - 10),
+            &after,
+            0,
+            &(0..1),
+            &(0..1),
+            &(len - 10..len - 9),
+        );
+        assert!(long_lines_hold(&one_line(len - 10), &after, map.long_of(0)));
+        assert_eq!(same, (n - 1, 0));
+    }
+
+    /// The map of the long lines through random edits: lines of up to
+    /// five pieces, with spaces often, seldom or never, and a letter
+    /// of two bytes; an edit that removes and writes a few bytes, a
+    /// line break or a piece's worth. After each edit the map holds
+    /// (`long_lines_hold`), the units it says the edit left have the
+    /// bytes they had, the units it cut again are those the edit
+    /// touched or one beside them, and the units of a line are the
+    /// line.
+    #[test]
+    #[ignore]
+    fn fuzz_pieces() {
+        use pieces_of_text::{body, table};
+        use proptest::prelude::*;
+        let config = ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        let line = (
+            0usize..40_000,
+            prop::sample::select(vec![0usize, 7, 60, 400]),
+        );
+        let written = prop::sample::select(vec![
+            String::new(),
+            "x".to_string(),
+            " ".to_string(),
+            "\n".to_string(),
+            "\u{e9}".to_string(),
+            "a b\n\nc".to_string(),
+            "y".repeat(9_000),
+            "w ".repeat(5_000),
+        ]);
+        let edit = (
+            0.0f64..1.0,
+            prop::sample::select(vec![0usize, 0, 1, 3, 300, 20_000]),
+            written,
+        );
+        proptest!(config, |(
+            lines in prop::collection::vec(line, 1..5),
+            edits in prop::collection::vec(edit, 1..6),
+        )| {
+            let mut text = String::new();
+            for (index, (len, space)) in lines.iter().enumerate() {
+                if index > 0 {
+                    text.push('\n');
+                }
+                let start = text.len();
+                while text.len() - start < *len {
+                    let at = text.len() - start;
+                    text.push(match at {
+                        _ if *space > 0 && at % space == space - 1 => ' ',
+                        _ if at.is_multiple_of(997) => '\u{e9}',
+                        _ => (b'a' + (at % 23) as u8) as char,
+                    });
+                }
+            }
+            let mut lines = body(&text);
+            let mut map = table(&lines, &text);
+            for (place, removed, written) in edits {
+                let mut start = (place * text.len() as f64) as usize;
+                while !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = (start + removed).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                let first = text[..start].matches('\n').count();
+                let old = first..first + text[start..end].matches('\n').count() + 1;
+                let new = first..first + written.matches('\n').count() + 1;
+                let mut after = text.clone();
+                after.replace_range(start..end, &written);
+                let after_lines = body(&after);
+                let mut was = BlockTable::default();
+                was.long.clone_from(&map.long);
+                let (head, tail) = map.edit_long(
+                    &after_lines,
+                    &after,
+                    0,
+                    &old,
+                    &new,
+                    &(start..start + written.len()),
+                );
+                prop_assert!(long_lines_hold(&after_lines, &after, map.long_of(0)));
+                let old_units = was.unit_of(0, old.start)..was.unit_of(0, old.end);
+                let new_units = map.unit_of(0, new.start)..map.unit_of(0, new.end);
+                prop_assert!(head + tail <= old_units.len().min(new_units.len()));
+                // An edit inside a line that stays long measures the
+                // pieces it touches and at most one beside them.
+                if old.len() == 1 && new.len() == 1 && old_units.len() > 1 && new_units.len() > 1 {
+                    let line_start = lines.line_range(first).unwrap().start;
+                    let (from, to) = (start - line_start, end - line_start);
+                    let untouched = old_units
+                        .clone()
+                        .filter(|&unit| {
+                            let (a, b) = was.unit_place(0, unit).piece.unwrap();
+                            b <= from || a >= to
+                        })
+                        .count();
+                    prop_assert!(
+                        head + tail + 1 >= untouched,
+                        "{} kept of {} untouched", head + tail, untouched
+                    );
+                }
+                let unit = |table: &BlockTable, lines: &CodeBody, text: &str, unit: usize| {
+                    unit_text(table, 0, unit, lines, &[], text).text.to_string()
+                };
+                for k in 0..head {
+                    prop_assert_eq!(
+                        unit(&was, &lines, &text, old_units.start + k),
+                        unit(&map, &after_lines, &after, new_units.start + k)
+                    );
+                }
+                for k in 1..=tail {
+                    prop_assert_eq!(
+                        unit(&was, &lines, &text, old_units.end - k),
+                        unit(&map, &after_lines, &after, new_units.end - k)
+                    );
+                }
+                // The units of each line, in order, are the line.
+                let units = map.unit_of(0, after_lines.len());
+                let mut joined = vec![String::new(); after_lines.len()];
+                let mut last = 0;
+                for index in 0..units {
+                    let place = map.unit_place(0, index);
+                    prop_assert!(place.line >= last && place.line < after_lines.len());
+                    last = place.line;
+                    if joined[place.line].is_empty() {
+                        prop_assert_eq!(map.unit_of(0, place.line), index);
+                    }
+                    let piece = unit(&map, &after_lines, &after, index);
+                    prop_assert!(piece.len() <= LONG_LINE);
+                    if let Some((from, _)) = place.piece {
+                        prop_assert_eq!(map.unit_of_byte(0, place.line, from), index);
+                        prop_assert_eq!(from, joined[place.line].len());
+                    }
+                    joined[place.line].push_str(&piece);
+                }
+                for (index, line) in joined.iter().enumerate() {
+                    prop_assert_eq!(line.as_str(), after_lines.line(&after, index));
+                }
+                text = after;
+                lines = after_lines;
+            }
+        });
+    }
+
     fn lay_of(doc: &Document) -> LayoutDoc {
         let mut fonts = FontStore::new();
         let mut media = MediaCache::offline(PathBuf::from("."));
@@ -7593,7 +9613,7 @@ mod tests {
         )
     }
 
-    fn run_y(l: &LayoutDoc, doc: &Document, text: &str) -> f32 {
+    fn run_y(l: &LayoutDoc, doc: &Document, text: &str) -> DocY {
         l.runs
             .iter()
             .find(|r| l.run_text(doc, r) == text)
@@ -7629,7 +9649,7 @@ mod tests {
         let hit = l
             .image_at(
                 placed.x + placed.width / 2.0,
-                placed.y + placed.height / 2.0,
+                placed.y + DocY::from(placed.height / 2.0),
             )
             .expect("the click inside the image");
         assert_eq!(hit.src, "pic.png");
@@ -7650,7 +9670,7 @@ mod tests {
             .expect("the linked image placed");
         let (x, y) = (
             placed.x + placed.width / 2.0,
-            placed.y + placed.height / 2.0,
+            placed.y + DocY::from(placed.height / 2.0),
         );
         assert_eq!(
             l.link_at(&doc, x, y),
@@ -7676,7 +9696,7 @@ mod tests {
                 r.x >= word.x - 0.5
                     && r.x + r.width <= word.x + word.width + 0.5
                     && r.y > word.y
-                    && (r.width - r.height).abs() < 0.01
+                    && (DocY::from(r.width) - r.height).abs() < 0.01
                     && r.color == word.color
             })
             .collect();
@@ -7687,7 +9707,7 @@ mod tests {
         );
         let gap = dots[1].x - dots[0].x;
         assert!(gap > dots[0].width, "dots stand apart");
-        let mid_y = word.y + metrics::LINE_HEIGHT * word.size / 2.0;
+        let mid_y = word.y + DocY::from(metrics::LINE_HEIGHT * word.size / 2.0);
         assert_eq!(
             l.abbr_at(&doc, word.x + word.width / 2.0, mid_y),
             Some("Hyper Text Markup Language")
@@ -7778,7 +9798,7 @@ mod tests {
             .expect("the reference run");
         let back = l.anchor_y("fnref:n").expect("an anchor at the reference");
         assert!(
-            (back - reference.y).abs() < reference.size,
+            (back - reference.y).abs() < DocY::from(reference.size),
             "the anchor sits on the reference's line: {back} against {}",
             reference.y
         );
@@ -7806,7 +9826,7 @@ mod tests {
             .anchor_y("fnref:n")
             .expect("an anchor at the cell's reference");
         assert!(
-            (back - reference.y).abs() < reference.size,
+            (back - reference.y).abs() < DocY::from(reference.size),
             "the anchor sits on the cell's line: {back} against {}",
             reference.y
         );
@@ -7852,7 +9872,7 @@ mod tests {
         let advance = run_y(&l, &doc, "beta") - run_y(&l, &doc, "alpha");
         let line = metrics::LINE_HEIGHT * cfg.body_size;
         assert!(
-            (advance - 2.0 * line).abs() < 0.5,
+            (advance - DocY::from(2.0 * line)).abs() < 0.5,
             "the blank line is one row: {advance} vs {line}"
         );
     }
