@@ -1996,11 +1996,35 @@ impl App {
         self.layout.as_ref().map(|l| l.height).unwrap_or(0.0)
     }
 
+    /// The height of the document area: the window's, less the tab strip
+    /// that stands above the document (`top_px`).
     fn viewport_h(&self) -> f32 {
         self.gfx
             .as_ref()
-            .map(|g| g.window.inner_size().height as f32)
+            .map(|g| g.window.inner_size().height.saturating_sub(self.top_px()) as f32)
             .unwrap_or(0.0)
+    }
+
+    /// The height of the tab strip in physical pixels: the room the
+    /// document area leaves above itself, where the open files line up.
+    /// Zero while the strip is hidden, and then the document starts at
+    /// the window's top as it always did.
+    fn top_px(&self) -> u32 {
+        0
+    }
+
+    /// The pointer's y in the document area's own pixels, counted from
+    /// under the tab strip: what a press, a drag and a hover read of the
+    /// document. (`ui_cursor` is the window's, for the panels.)
+    fn view_y(&self) -> f32 {
+        self.cursor.y as f32 - self.top_px() as f32
+    }
+
+    /// As `view_y`, in logical units: what the bars standing over the
+    /// document are hit-tested with, since they are drawn from under
+    /// the strip.
+    fn view_ui_y(&self) -> f32 {
+        self.view_y() / self.scale
     }
 
     fn scroll_to(&mut self, y: DocY) {
@@ -5286,7 +5310,7 @@ impl App {
     /// A click while editing places the caret at the character.
     fn place_caret(&mut self) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
+        let y = DocY::from(self.view_y()) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -5315,7 +5339,7 @@ impl App {
     /// on the layout as ever.
     fn press_on_picture(&mut self) -> bool {
         let x = self.cursor.x as f32 - self.inset();
-        let y = self.cursor.y as f32;
+        let y = self.view_y();
         let painted = self.preview.as_ref().and_then(|frame| frame.painted);
         let reads = {
             let (view, page) = self.page();
@@ -5501,7 +5525,9 @@ impl App {
         let Some(width) = self.logical_width() else {
             return false;
         };
-        let (x, y) = self.ui_cursor();
+        // The bar is drawn from under the strip, and hit there.
+        let (x, _) = self.ui_cursor();
+        let y = self.view_ui_y();
         let Some(state) = self
             .path_ask
             .as_mut()
@@ -5669,7 +5695,9 @@ impl App {
         let Some(width) = self.logical_width() else {
             return false;
         };
-        let (x, y) = self.ui_cursor();
+        // The bar is drawn from under the strip, and hit there.
+        let (x, _) = self.ui_cursor();
+        let y = self.view_ui_y();
         let Some(state) = self.goto.as_mut().filter(|_| goto::bar_hit(width, x, y)) else {
             return false;
         };
@@ -5934,7 +5962,8 @@ impl App {
         let Some(width) = self.logical_width() else {
             return false;
         };
-        let (x, y) = self.ui_cursor();
+        let (x, _) = self.ui_cursor();
+        let y = self.view_ui_y();
         let Some(hit) = search::bar_hit(width, replace_row, x, y) else {
             return false;
         };
@@ -6482,6 +6511,9 @@ impl App {
     }
 
     fn drag_to(&mut self, cursor_y: f32) {
+        // The thumb's y is counted from under the strip, as the pointer
+        // that grabbed it is read.
+        let cursor_y = cursor_y - self.top_px() as f32;
         let (Some(Drag::Scrollbar(grab)), Some((_, thumb_h))) = (self.drag, self.thumb()) else {
             return;
         };
@@ -6543,7 +6575,7 @@ impl App {
     /// a following cursor move does not re-extend character-wise.
     fn select_unit(&mut self, paragraph: bool) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
+        let y = DocY::from(self.view_y()) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6582,7 +6614,7 @@ impl App {
     /// selection.
     fn begin_selection(&mut self) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
+        let y = DocY::from(self.view_y()) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6605,8 +6637,8 @@ impl App {
             return;
         };
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(scroll::edge_clamp(self.cursor.y as f32, self.viewport_h()))
-            + self.view.scroll_y;
+        let y =
+            DocY::from(scroll::edge_clamp(self.view_y(), self.viewport_h())) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -9649,7 +9681,7 @@ impl App {
             return;
         };
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
+        let y = DocY::from(self.view_y()) + self.view.scroll_y;
         if let Some(block) = lay.checkbox_at(x, y) {
             self.click_checkbox(block);
             return;
@@ -9774,11 +9806,13 @@ impl App {
             self.request_redraw();
         }
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.cursor.y as f32) + self.view.scroll_y;
+        let y = DocY::from(self.view_y()) + self.view.scroll_y;
+        // The bars stand over the document, from under the strip.
+        let vy = self.view_ui_y();
         let on_toggle = self.search.is_some()
             && self
                 .logical_width()
-                .is_some_and(|width| search::toggle_hit(width, ux, uy));
+                .is_some_and(|width| search::toggle_hit(width, ux, vy));
         let hovering = on_toggle
             || (!on_edge
                 && self.layout.as_ref().is_some_and(|l| {
@@ -9819,7 +9853,7 @@ impl App {
         let Some((thumb_y, thumb_h)) = self.thumb() else {
             return;
         };
-        let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
+        let (x, y) = (self.cursor.x as f32, self.view_y());
         let width = self
             .gfx
             .as_ref()
@@ -9833,7 +9867,7 @@ impl App {
         } else {
             // Track click: jump so the thumb centers on the cursor.
             self.drag = Some(Drag::Scrollbar(thumb_h / 2.0));
-            self.drag_to(y);
+            self.drag_to(self.cursor.y as f32);
         }
     }
 
@@ -10158,6 +10192,7 @@ impl App {
         });
         let field_lit = live == Some(CaretAt::Field) && self.blink_visible && composing.is_none();
         let inset = self.inset() as u32;
+        let top = self.top_px();
         let Some(size) = self.gfx.as_ref().map(|g| g.window.inner_size()) else {
             return;
         };
@@ -10168,8 +10203,12 @@ impl App {
         };
         let avail_px = size.width.saturating_sub(inset).max(1);
         let avail = avail_px as f32;
+        // The document's rows: the window's below the strip. Everything
+        // drawn over the document starts at `off`, the strip's last row.
+        let view_px = size.height.saturating_sub(top).max(1);
+        let off = top as usize * size.width as usize;
         self.sync_gutter(avail);
-        self.sync_comic_viewport(size.height as f32);
+        self.sync_comic_viewport(view_px as f32);
         let budget = if self.start_pass(avail) {
             OPEN_SLICE
         } else {
@@ -10206,7 +10245,7 @@ impl App {
         // viewport under a live gesture.
         let mut slid = false;
         {
-            let (view, page) = self.page_at(size.height as f32);
+            let (view, page) = self.page_at(view_px as f32);
             view.clamp(&page);
         }
         if let Some(lay) = self.layout.as_mut() {
@@ -10219,7 +10258,7 @@ impl App {
                 lay,
                 Some(&self.pool),
                 self.view.scroll_y,
-                size.height as f32,
+                view_px as f32,
                 !interactive,
             );
             // Anything the slide, the pass or a recolor left unindexed
@@ -10237,7 +10276,7 @@ impl App {
         self.sync_search();
         self.settle_search_anchor();
         {
-            let (view, page) = self.page_at(size.height as f32);
+            let (view, page) = self.page_at(view_px as f32);
             view.settle_landing(&page);
         }
         self.after_scroll();
@@ -10246,7 +10285,7 @@ impl App {
         // once its line is placed, inside the same re-window the search
         // landing uses. A landing that still waits comes first.
         if self.view.caret_snap && self.view.pending_row.is_none() {
-            let (view, mut page) = self.page_at(size.height as f32);
+            let (view, mut page) = self.page_at(view_px as f32);
             view.caret_snap = !view.settle_caret(&mut page);
             self.after_scroll();
         }
@@ -10292,17 +10331,17 @@ impl App {
         self.view.release_thumb_landing();
         self.view.release_parked_row();
         {
-            let (view, page) = self.page_at(size.height as f32);
+            let (view, page) = self.page_at(view_px as f32);
             view.show_waiting_row(&page);
         }
-        let preview = self.preview_frame(avail_px, size.height);
+        let preview = self.preview_frame(avail_px, view_px);
         let thumb = self.thumb();
         let lay = self.layout.as_ref().expect("layout exists");
         let numbers = self.numbers_color();
         let band_usable = self.band.as_ref().is_some_and(|b| {
             b.width == avail_px
-                && b.height == size.height * 5
-                && !b.needs_repaint(frame_y, size.height as f32)
+                && b.height == view_px * 5
+                && !b.needs_repaint(frame_y, view_px as f32)
         });
         // The selection's boxes for a frame that paints, on the lines a
         // band can cover: it starts at most four views above the view,
@@ -10310,7 +10349,7 @@ impl App {
         // A run is found by its own height and boxed at its line's, so
         // the runs are read a tallest line further, in a window of a
         // few pixels too.
-        let view_h = size.height as f32;
+        let view_h = view_px as f32;
         let reach = view_h.max(metrics::tallest_line(
             self.cfg.body_size,
             self.cfg.code_size,
@@ -10366,7 +10405,7 @@ impl App {
                     numbers,
                     frame_y,
                     avail_px,
-                    size.height,
+                    view_px,
                 ));
                 self.pending_band_for = None;
             } else {
@@ -10380,7 +10419,7 @@ impl App {
                     numbers,
                     frame_y,
                     avail_px,
-                    size.height,
+                    view_px,
                 ));
                 self.pending_band_for = (!interactive).then_some(size_tag);
             }
@@ -10396,7 +10435,7 @@ impl App {
                 .band
                 .as_ref()
                 .expect("band exists")
-                .view(frame_y, size.height),
+                .view(frame_y, view_px),
         };
 
         // Read before the frame borrows the graphics: the outline's end
@@ -10425,9 +10464,11 @@ impl App {
                 return;
             }
         };
+        // The document starts under the strip, at the window's top when
+        // none shows.
+        let len = view.len().min(buffer.len().saturating_sub(off));
         if inset == 0 {
-            let len = view.len().min(buffer.len());
-            buffer[..len].copy_from_slice(&view[..len]);
+            buffer[off..off + len].copy_from_slice(&view[..len]);
         } else {
             // The band is narrower than the window: copy it row by row at
             // the sidebar offset.
@@ -10435,7 +10476,7 @@ impl App {
             let stride = size.width as usize;
             for row in 0..size.height as usize {
                 let src = row * bw;
-                let dst = row * stride + inset as usize;
+                let dst = off + row * stride + inset as usize;
                 if src + bw > view.len() || dst + bw > buffer.len() {
                     break;
                 }
@@ -10461,7 +10502,14 @@ impl App {
                 paint::gutter::strip(&mut self.fonts, lay, &self.document, 0, line, paper, ink)
             });
             if let Some(strip) = strip {
-                draw_strip(&mut buffer, size.width, size.height, inset, frame_y, &strip);
+                draw_strip(
+                    &mut buffer[off..],
+                    size.width,
+                    view_px,
+                    inset,
+                    frame_y,
+                    &strip,
+                );
             }
         }
         if let Some(thumb) = thumb {
@@ -10470,10 +10518,11 @@ impl App {
             } else {
                 self.theme.ui.scrollbar
             };
+            // The track is the document area's, from under the strip.
             scrollbar::draw(
-                &mut buffer,
+                &mut buffer[off..],
                 size.width,
-                size.height,
+                view_px,
                 thumb,
                 color,
                 self.scale,
@@ -10485,9 +10534,9 @@ impl App {
         if self.mode == edit::Mode::Edit {
             let color = self.theme.ui.selection_bg;
             let value = oryx::paint::pixel(color.r, color.g, color.b);
-            let h = (self.scale as u32).max(1).min(size.height);
+            let h = (self.scale as u32).max(1).min(view_px);
             for y in 0..h {
-                let row = (y * size.width) as usize;
+                let row = off + (y * size.width) as usize;
                 for x in inset as usize..size.width as usize {
                     buffer[row + x] = value;
                 }
@@ -10503,15 +10552,19 @@ impl App {
         if live == Some(CaretAt::Text) && placed {
             if let Some(c) = self.caret {
                 if let Some(b) = c.geometry(lay, &self.document, &mut self.fonts) {
-                    let (w, h) = (size.width, size.height);
-                    self.text_caret = Some(caret_bar(w, h, inset, frame_y, self.scale, b));
+                    // The bar in the document area's own pixels, where it
+                    // is drawn; the system's input method gets it in the
+                    // window's, beside the pointer.
+                    let mut bar = caret_bar(size.width, view_px, inset, frame_y, self.scale, b);
+                    bar.y += top as i32;
+                    self.text_caret = Some(bar);
                     if composing.is_some() {
                         composing_at = Some((c, b));
                     } else if self.blink_visible {
                         draw_caret(
-                            &mut buffer,
+                            &mut buffer[off..],
                             size.width,
-                            size.height,
+                            view_px,
                             inset,
                             frame_y,
                             self.scale,
@@ -10536,7 +10589,7 @@ impl App {
             if let Some((canvas, stale)) = self.notice_canvas.as_mut() {
                 let face = c.face(lay, &self.document);
                 let gutter = self.cfg.gutter;
-                let spot = compose_spot(
+                let mut spot = compose_spot(
                     size.width,
                     inset,
                     frame_y,
@@ -10546,6 +10599,10 @@ impl App {
                     face,
                     &self.theme,
                 );
+                // The box stands under the strip, as the bar it follows.
+                let shift = top as f32 / self.scale;
+                spot.top += shift;
+                spot.text_top += shift;
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
                 compose::draw(&mut painter, shown, spot);
                 painter.composite(&mut buffer, size.width);
@@ -10572,7 +10629,7 @@ impl App {
                     side,
                     lay,
                     self.view.scroll_y,
-                    size.height as f32,
+                    view_px as f32,
                     pending,
                 )
             } else {
@@ -10603,10 +10660,10 @@ impl App {
             let fits = self
                 .search_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == size.height);
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == view_px);
             if !fits {
                 self.search_canvas =
-                    tiny_skia::Pixmap::new(size.width, size.height).map(|pixmap| (pixmap, None));
+                    tiny_skia::Pixmap::new(size.width, view_px).map(|pixmap| (pixmap, None));
             }
             if let Some((canvas, stale)) = self.search_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
@@ -10618,7 +10675,8 @@ impl App {
                     field_lit && owner == KeyOwner::Search,
                     composing.filter(|_| owner == KeyOwner::Search),
                 );
-                painter.composite(&mut buffer, size.width);
+                // The bars stand over the document, from under the strip.
+                painter.composite(&mut buffer[off..], size.width);
                 *stale = painter.dirty();
             }
         }
@@ -10628,10 +10686,10 @@ impl App {
             let fits = self
                 .search_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == size.height);
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == view_px);
             if !fits {
                 self.search_canvas =
-                    tiny_skia::Pixmap::new(size.width, size.height).map(|pixmap| (pixmap, None));
+                    tiny_skia::Pixmap::new(size.width, view_px).map(|pixmap| (pixmap, None));
             }
             if let Some((canvas, stale)) = self.search_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
@@ -10642,7 +10700,7 @@ impl App {
                     size.width as f32 / self.scale,
                     field_lit && owner == KeyOwner::GoTo,
                 );
-                painter.composite(&mut buffer, size.width);
+                painter.composite(&mut buffer[off..], size.width);
                 *stale = painter.dirty();
             }
         }
@@ -10651,10 +10709,10 @@ impl App {
             let fits = self
                 .search_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == size.height);
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == view_px);
             if !fits {
                 self.search_canvas =
-                    tiny_skia::Pixmap::new(size.width, size.height).map(|pixmap| (pixmap, None));
+                    tiny_skia::Pixmap::new(size.width, view_px).map(|pixmap| (pixmap, None));
             }
             if let Some((canvas, stale)) = self.search_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
@@ -10666,7 +10724,7 @@ impl App {
                     field_lit && owner == KeyOwner::Path,
                     composing.filter(|_| owner == KeyOwner::Path),
                 );
-                painter.composite(&mut buffer, size.width);
+                painter.composite(&mut buffer[off..], size.width);
                 *stale = painter.dirty();
             }
         }
@@ -11393,8 +11451,9 @@ impl ApplicationHandler for App {
                 } else if self.drag.is_some() {
                     self.drag_to(position.y as f32);
                 } else if self.selecting() {
-                    self.edge_scroll
-                        .moved(position.y as f32, self.viewport_h(), Instant::now());
+                    // The edges are the document area's, from under the strip.
+                    let (y, view_h) = (self.view_y(), self.viewport_h());
+                    self.edge_scroll.moved(y, view_h, Instant::now());
                     self.extend_selection();
                 } else {
                     self.update_hover();
