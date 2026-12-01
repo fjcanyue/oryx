@@ -112,7 +112,7 @@ cargo test --test perf dump_huge_fixture -- --ignored
 - 中键和 `Ctrl+Enter` 在搜索列表中使用搜索结果，避免误打开底层树中同一索引的文件；树刷新和隐藏文件切换保留搜索状态。隐藏文件开关沿用上游的树显示语义，搜索仍遵守其原有隐藏路径与 ignore 规则。
 - 富文本复制完整 Mermaid 块时内嵌 PNG，部分选择或渲染失败时保留转义后的源码；纯文本复制和 Markdown 复制保持原有语义。
 
-自动门禁是 `Fork regression checks`（`.github/workflows/fork-ci.yml`），在推送到 `main`、打开 PR 和手动触发时运行。Linux 上运行上游与本地的整个 Rust workspace 测试，包含分发配方。Windows 上运行 workspace 单元测试，以及 Mermaid 全主题矩阵、中文 fixture、布局、PDF、HTML 复制的集成测试；工作区搜索、快捷键和侧栏在库单元测试中覆盖。性能测量用例原本标记为 ignored，不在普通 CI 内；需要时单独运行 release 模式测量。全新检出（CI runner 也是）没有按需生成的 `tests/fixtures/huge.rs`，见“下次升级流程”。
+自动门禁是 `Fork regression checks`（`.github/workflows/fork-ci.yml`），在推送到 `main`、打开 PR 和手动触发时运行。Linux 上运行上游与本地的整个 Rust workspace 测试，包含分发配方。Windows 上运行 workspace 单元测试，以及 Mermaid 全主题矩阵、中文 fixture、布局、PDF、HTML 复制的集成测试；工作区搜索、快捷键和侧栏在库单元测试中覆盖。性能测量用例原本标记为 ignored，不在普通 CI 内；需要时单独运行 release 模式测量。全新检出没有按需生成的 `tests/fixtures/huge.rs`，而上游 1.4.0 起一个单测读取它，所以工作流在跑测试前先生成这两个夹具。
 
 Windows 单元门禁明确排除两个合并前就存在的 Unix 路径断言：`app::tests::theme_dirs_from_adds_the_system_data_dirs_after_the_user_dir` 和 `app::tests::theme_dirs_from_reads_each_xdg_data_dirs_entry_in_order`。它们分别写死 `/usr/share` 默认值和冒号分隔的 XDG 路径，Linux 门禁仍运行它们。保留上游测试源码，不将这类既存平台问题混入功能合并。
 

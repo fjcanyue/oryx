@@ -36,6 +36,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check all targets
         run: cargo check --workspace --all-targets --locked
+      # tests/fixtures/huge.rs and huge.md are generated on demand and
+      # not tracked; a unit test of the layout reads huge.rs (upstream
+      # 1.4.0), so a fresh checkout has to make them before the tests.
+      - name: Generate the big test fixtures
+        run: cargo test --locked --test perf dump_huge_fixture -- --ignored
       - name: Run the complete workspace on Linux
         if: runner.os == 'Linux'
         run: cargo test --workspace --locked
