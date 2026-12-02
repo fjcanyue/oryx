@@ -75,12 +75,14 @@ pub enum Command {
     DeleteLines,
     Comment,
     Quit,
+    /// Close the tab of the open file, in the strip above the document.
+    CloseTab,
 }
 
 impl Command {
     /// Every variant. One test checks each entry has a row in the table,
     /// another that every command a row binds is listed here.
-    pub const ALL: [Command; 68] = [
+    pub const ALL: [Command; 69] = [
         Command::OpenFile,
         Command::Reload,
         Command::Refetch,
@@ -149,6 +151,7 @@ impl Command {
         Command::DeleteLines,
         Command::Comment,
         Command::Quit,
+        Command::CloseTab,
     ];
 }
 
@@ -405,6 +408,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
         action: "Toggle the sidebar tab",
         section: "Navigation",
         bindings: &[(Binding::CtrlNamed(NamedKey::Tab), Command::SidebarTab)],
+    },
+    // The strip above the document, with the files open in this window.
+    Shortcut {
+        keys: "Ctrl+W",
+        action: "Close the tab of the open file",
+        section: "Tabs",
+        bindings: &[(Binding::Ctrl("w"), Command::CloseTab)],
     },
     Shortcut {
         keys: "Ctrl+F",
@@ -1395,8 +1405,9 @@ mod tests {
             |c: &str, code: KeyCode| resolve(&chr(c), PhysicalKey::Code(code), true, false, false);
         assert_eq!(
             ctrl("w", KeyCode::Comma),
-            None,
-            "Dvorak: Ctrl+W is a letter chord, bound to nothing"
+            Some(Command::CloseTab),
+            "Dvorak: Ctrl+W is a letter chord, taken by its letter and \
+             not by the place of the comma key"
         );
         assert_eq!(ctrl("\u{431}", KeyCode::Comma), Some(Command::Settings));
         assert_eq!(
@@ -2124,6 +2135,27 @@ mod tests {
             command(&named(NamedKey::ArrowRight), false, false),
             Some(Command::PaneRight)
         );
+    }
+
+    #[test]
+    fn ctrl_w_closes_the_open_tab() {
+        let w = || Key::Character("w".into());
+        assert_eq!(command(&w(), true, false), Some(Command::CloseTab));
+        assert_eq!(
+            command(&w(), true, true),
+            Some(Command::CloseTab),
+            "the shift state does not matter"
+        );
+        assert_eq!(command(&w(), false, false), None, "the letter types");
+        // A tab closes from the page, the editor and a field alike.
+        for owner in [
+            KeyOwner::Text,
+            KeyOwner::Code,
+            KeyOwner::Search,
+            KeyOwner::GoTo,
+        ] {
+            assert!(Command::CloseTab.live(owner), "{owner:?}");
+        }
     }
 
     #[test]

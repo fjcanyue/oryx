@@ -124,6 +124,12 @@ The sidebar is open the first time you start Oryx, on your home folder. A file a
 
 A middle click on a file in the sidebar, or `Ctrl+Enter` on the selected file, opens it in a second Oryx window, a little below and to the right of the first one. On Wayland, the desktop decides where it goes. The two windows share the settings and the reading positions of books, and each one saves only what it changed.
 
+### Tabs
+
+The files you open line up in a strip above the page, each under its file's name, with the open file underlined. A click on a tab goes back to its file at the place you left it, as opening it from the sidebar does. `Ctrl+W`, a middle click on a tab or the cross on the tab closes it and opens the tab beside it; with the last tab closed, the welcome page comes back, and `Alt+Left` opens the file again. A file with unsaved edits asks before it is left, as it does when another file opens, and its tab carries a mark meanwhile.
+
+When the tabs do not fit, they narrow and their names are cut; past that the strip scrolls with the wheel, and the open file's tab comes back into view on its own. The pointer resting on a tab shows its whole path.
+
 ### Find files
 
 Press `/` in the Files tab of the sidebar (or click the magnifier in the caption) and type: files match fuzzily across their whole path — `usrctrl` finds `src/user/UserController.rs` — ranked best first, with the matched characters highlighted. Case is smart, like the in-document search. `Enter` opens the selection, `Up` and `Down` move it, `PageUp` and `PageDown` page, and `Esc` returns to the tree; the mouse clicks, drags and scrolls the same list. The walk respects `.gitignore` and `.ignore`, skips hidden folders the way `fd` does, and runs off the UI thread, so a huge folder never freezes the panel.
@@ -301,4 +307,4 @@ A few choices are opinionated:
 - No buttons and no menu bar: Oryx is used from the keyboard.
 - The default fonts for Latin, Arabic and Hebrew are built in (you can still pick a font of your system).
 
-This fork adds Mermaid diagrams rendered natively by Merman, and workspace search in the sidebar's Files tab. Fork maintenance and upstream upgrades: [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md).
+This fork adds Mermaid diagrams rendered natively by Merman, tabs for the open files above the page, and workspace search in the sidebar's Files tab. Fork maintenance and upstream upgrades: [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md).

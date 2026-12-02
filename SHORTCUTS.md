@@ -34,6 +34,12 @@ On a non-Latin keyboard layout, such as Cyrillic or Greek, or a layout with acce
 | `Enter` | In the sidebar, open the selected file |
 | `Ctrl+Enter` | In the sidebar, open the selected file in a second window |
 
+## Tabs
+
+| Key | What it does |
+|---|---|
+| `Ctrl+W` | Close the tab of the open file; the tab beside it opens, or the welcome page when it was the last |
+
 ## Find
 
 | Key | What it does |
@@ -148,6 +154,9 @@ With text selected, typing a bracket, a quote, `*`, `_` or a backtick wraps the 
 | Click on a task box | Tick or untick it, without entering the editor |
 | Click on a picture or a diagram | Open it in the viewer |
 | Middle click on a file in the sidebar | Open it in a second window |
+| Click on a tab above the page | Show its file, where you left it |
+| Click on a tab's cross, or middle click on the tab | Close it |
+| Mouse wheel over the tabs | Scroll them, when they do not fit |
 | `Ctrl` + mouse wheel | Zoom |
 | Back and forward mouse buttons | Same as `Alt+Left` / `Alt+Right` |
 

@@ -90,6 +90,7 @@ cargo test --test perf dump_huge_fixture -- --ignored
 | Mermaid | `src/doc/mermaid.rs`、`src/doc/mermaid_text.rs`、`src/doc/mermaid_theme.rs` | `BlockKind`、Markdown 解析、媒体缓存、布局（`layout_mermaid`、`DocY`）、HTML/PDF 导出 | 新增文档遍历是否覆盖 Mermaid；异步渲染、中文、主题切换、复制与导出 |
 | 图片查看器 | `src/ui/viewer.rs` | `src/ui/overlay.rs`（`scroll_at`、`refine_at`）、`src/app.rs`（`open_viewer`、`overlay_result`、滚轮分发）、`src/layout/engine.rs` 的 `image_at` | 点击图片或图表、滚轮缩放、`0`/`1`、`Ctrl+C`；上游改 `Overlay` trait、滚轮分发或重绘流程时 |
 | Workspace search | `src/workspace_search/`、`src/ui/sidebar_search.rs` | `src/app.rs`（按键路由、`PendingSearchJump`）、`src/input/route.rs`、`src/input/method.rs`、`src/ui/sidebar.rs`、快捷键表 | 焦点/输入法、搜索根目录、未保存缓冲区、结果跳转、侧栏刷新与第二窗口 |
+| 标签页 | `src/ui/tabs.rs` | `src/app.rs`（`top_px` 与文档区坐标换算、`open_file` 末尾的钩子、`close_document`）、`src/ui/confirm.rs`（`Pending::CloseTab`）、快捷键表的 “Tabs” 分区 | 文档区顶部的坐标换算（鼠标、滚动条、三个浮动条）；关闭最后一个标签回到欢迎页；上游改 `open_file`、`redraw` 或确认框的 `Pending` 时 |
 | Fork 工程维护 | `docs/UPSTREAM_SYNC.md`、`.github/workflows/fork-ci.yml` | Git 配置、工具链、发布流程 | Rust 最低版本、锁文件、测试门禁、标签来源 |
 
 新增检索算法、缓存、取消和结果处理放在独立模块；`app.rs` 尽量只增加少量调用和事件分发。下次整理 Workspace search 时，可单独把 App 的搜索集成方法提取到 `src/app/workspace_search.rs`，使用同一个 `App` 的 `impl`；先补充应用状态测试，再做不改变行为的搬移。版本升级时不将大规模重构混入其中。
@@ -111,6 +112,7 @@ cargo test --test perf dump_huge_fixture -- --ignored
 - 上游检测到侧栏目录变化时刷新搜索索引；拖入新目录时同步搜索根目录。
 - 中键和 `Ctrl+Enter` 在搜索列表中使用搜索结果，避免误打开底层树中同一索引的文件；树刷新和隐藏文件切换保留搜索状态。隐藏文件开关沿用上游的树显示语义，搜索仍遵守其原有隐藏路径与 ignore 规则。
 - 富文本复制完整 Mermaid 块时内嵌 PNG，部分选择或渲染失败时保留转义后的源码；纯文本复制和 Markdown 复制保持原有语义。
+- 标签页：文档区顶部给标签栏预留 `tabs::HEIGHT`（与侧栏标题行同高）。文档的 y 坐标和视口高度都从条带下面算起（`top_px`、`view_y`、`view_ui_y`），行号框、滚动条、光标和查找/跳转/路径三个浮动条画在条带以下，靠传入缓冲的子切片实现，上游绘制函数的签名都没改。上游以后新增读取鼠标 y 或视口高度的代码时，要同样减去 `top_px`。标签是单文档模型上的导航条：切换就是 `open_file`，未保存的修改照旧先询问。
 
 自动门禁是 `Fork regression checks`（`.github/workflows/fork-ci.yml`），在推送到 `main`、打开 PR 和手动触发时运行。Linux 上运行上游与本地的整个 Rust workspace 测试，包含分发配方。Windows 上运行 workspace 单元测试，以及 Mermaid 全主题矩阵、中文 fixture、布局、PDF、HTML 复制的集成测试；工作区搜索、快捷键和侧栏在库单元测试中覆盖。性能测量用例原本标记为 ignored，不在普通 CI 内；需要时单独运行 release 模式测量。全新检出没有按需生成的 `tests/fixtures/huge.rs`，而上游 1.4.0 起一个单测读取它，所以工作流在跑测试前先生成这两个夹具。
 

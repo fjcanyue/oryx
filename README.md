@@ -50,7 +50,7 @@ Oryx lays out only the first screens on open and processes the rest in the backg
 
 Oryx works directly on your disk: no vault, no library, and nothing to import. Organize your files in plain folders, just as you always have. Open anything from the sidebar, with `Ctrl+O`, by dropping a file or folder onto the window, or from a terminal with `oryx notes.md`. The sidebar displays the current folder alongside an outline of the active file.
 
-Switch to another file in the sidebar and return later to find your exact scroll position preserved. `Alt+Left` and `Alt+Right` navigate backward and forward across your file history or jump between locations in the same document, just like a web browser. Middle-click any file in the sidebar, or press `Ctrl+Enter`, to open it in a separate Oryx window (no tabs for the moment 🙂).
+Switch to another file in the sidebar and return later to find your exact scroll position preserved. `Alt+Left` and `Alt+Right` navigate backward and forward across your file history or jump between locations in the same document, just like a web browser. Middle-click any file in the sidebar, or press `Ctrl+Enter`, to open it in a separate Oryx window. The files you open line up in tabs above the page, and a click on a tab returns to its file.
 
 <p align="center"><img src="images/sidebar.png" alt="The Oryx sidebar on a folder of notes, with a note open" width="800"></p>
 

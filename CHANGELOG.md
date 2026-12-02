@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Tabs
+
+- The files you open line up in a strip above the page, each under its file's name, with the open file underlined and the same height as the sidebar's own caption row. A click on a tab goes back to its file at the place you left it.
+- `Ctrl+W`, a middle click on a tab or the cross on it closes the tab and opens the one beside it. With the last tab closed, the welcome page comes back, and `Alt+Left` opens the file again.
+- A file with unsaved edits asks before it is left, as it does when another file opens; its tab carries a mark meanwhile. Tabs narrow and their names are cut when they do not fit, and past that the strip scrolls with the wheel.
+
 ### Image viewer
 
 - A click on a picture or a Mermaid diagram opens it alone over the page, as large as the window allows and at natural size when it is smaller. `Escape`, or a click away from it, closes the viewer; the pictures inside a book open the same way.

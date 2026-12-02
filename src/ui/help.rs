@@ -163,6 +163,11 @@ pub const TIPS: &[Tip] = &[
         text: r#"`Ctrl+N` creates a new file. Oryx will ask you to save it first, so it knows the file's type and can apply the right syntax highlighting as you type."#,
     },
     Tip {
+        kind: TipKind::Tip,
+        area: Area::Files,
+        text: r#"The files you open line up in tabs above the page. A click on a tab goes back to its file; `Ctrl+W`, a middle click on the tab or its cross closes it."#,
+    },
+    Tip {
         kind: TipKind::Note,
         area: Area::Files,
         text: r#"A file with nothing in it opens in the editor, ready to type: the file `Ctrl+N` just created, or an empty one from the sidebar."#,
@@ -908,6 +913,17 @@ pub fn page() -> String {
         keymap::display("Right"),
         keymap::display("Ctrl+Tab"),
         keymap::display("Ctrl+Enter"),
+    );
+    out.push_str("\n### Tabs\n\n");
+    let _ = writeln!(
+        out,
+        "The files you open line up in a strip above the page, each under its \
+         file's name. A click on a tab shows its file, where you left it. A click \
+         on the tab's cross, a middle click on it or `{}` closes it, and the tab \
+         beside it opens; with the last tab closed, the welcome page comes back. \
+         A file with unsaved edits asks before it is left, as it does when another \
+         file opens.",
+        keymap::display("Ctrl+W")
     );
     out.push_str("\n### Mouse and touch\n\n");
     let _ = writeln!(

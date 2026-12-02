@@ -28,6 +28,9 @@ pub enum Pending {
     /// the fetch cache.
     Refetch,
     Open(std::path::PathBuf, bool),
+    /// The tab of a file closing while its edits are unsaved: the file
+    /// goes with the tab, and the tab beside it opens.
+    CloseTab(std::path::PathBuf),
     New,
     /// A fresh untitled note over the open file's unsaved edits.
     Note,
@@ -182,6 +185,7 @@ impl Confirm {
             Pending::Quit => "Save and quit",
             Pending::Reload | Pending::Refetch => "Save and reload",
             Pending::Open(..) => "Save and open",
+            Pending::CloseTab(..) => "Save and close the tab",
             Pending::New => "Save and start a new file",
             Pending::Note => "Save and start a note",
         };
@@ -487,6 +491,10 @@ mod tests {
             (
                 Pending::Open(std::path::PathBuf::from("a.md"), false),
                 "Save and open",
+            ),
+            (
+                Pending::CloseTab(std::path::PathBuf::from("a.md")),
+                "Save and close the tab",
             ),
             (Pending::New, "Save and start a new file"),
             (Pending::Note, "Save and start a note"),

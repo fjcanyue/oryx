@@ -982,6 +982,12 @@ impl Sidebar {
         }
     }
 
+    /// No file is open to mark: the welcome page shows, after the last
+    /// tab closed.
+    pub fn clear_current(&mut self) {
+        self.current = None;
+    }
+
     fn max_scroll(&self) -> f32 {
         (self.entries.len() as f32 * ROW_H - self.list_h).max(0.0)
     }

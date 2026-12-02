@@ -62,6 +62,7 @@ use oryx::ui::selection::{self, window_rects, ModelPos, Selection};
 use oryx::ui::settings::{self, Settings};
 use oryx::ui::sidebar::{self, Sidebar};
 use oryx::ui::sidebar_search::{self, FilesView, SearchStatus};
+use oryx::ui::tabs;
 use oryx::ui::textfield::{Edit, TextField};
 use oryx::ui::theme_browser::ThemeBrowser;
 use oryx::ui::theme_editor::ThemeEditor;
@@ -304,6 +305,12 @@ pub fn run(
         ..ViewConfig::default()
     };
     let theme_choice = theme_name.as_deref().unwrap_or(&config.theme);
+    // A file on the command line is the first tab; it does not come
+    // through `open_file`, where every later one joins.
+    let mut tabs = tabs::Tabs::new();
+    if let Some(path) = &path {
+        tabs.open(path);
+    }
     // At least one theme file always exists: an emptied collection is
     // reseeded from the compiled palette before resolution runs.
     if let Some(target) = theme::user_dir() {
@@ -400,6 +407,9 @@ pub fn run(
         path_ask: None,
         pending_export: None,
         pending_goto: launch_target,
+        tabs,
+        tabs_canvas: None,
+        tabs_tip_stale: false,
         search_canvas: None,
         last_query: String::new(),
         last_regex: false,
@@ -1639,6 +1649,15 @@ struct App {
     /// the command line or the field: the jump waits for the whole
     /// source, since a line is counted from the top of it.
     pending_goto: Option<goto::Target>,
+    /// The files open in this window, in the strip above the document
+    /// (`ui::tabs`). The strip stands while one is open, and the
+    /// document starts under it.
+    tabs: tabs::Tabs,
+    /// Reused strip canvas, mirroring the overlay canvas mechanics.
+    tabs_canvas: Option<OverlayCanvas>,
+    /// The tab under the pointer is another's than its tip and its
+    /// hand were read for: the next pass of the loop reads them again.
+    tabs_tip_stale: bool,
     /// Reused search bar canvas, mirroring the overlay canvas mechanics.
     search_canvas: Option<OverlayCanvas>,
     /// Query of the last closed search, restored when the bar reopens.
@@ -2007,10 +2026,14 @@ impl App {
 
     /// The height of the tab strip in physical pixels: the room the
     /// document area leaves above itself, where the open files line up.
-    /// Zero while the strip is hidden, and then the document starts at
-    /// the window's top as it always did.
+    /// Zero while the strip is hidden, with no file open, and then the
+    /// document starts at the window's top as it always did.
     fn top_px(&self) -> u32 {
-        0
+        if self.tabs.is_empty() {
+            0
+        } else {
+            (tabs::HEIGHT * self.scale).round() as u32
+        }
     }
 
     /// The pointer's y in the document area's own pixels, counted from
@@ -2229,6 +2252,7 @@ impl App {
             // The Escape ladder, innermost out. The overlay branch
             // catches it upstream; the find bar rung is normally spent
             // there too and stands here for totality.
+            Command::CloseTab => self.close_active_tab(),
             Command::Quit => {
                 let act = edit::escape(
                     self.mode,
@@ -3892,6 +3916,10 @@ impl App {
                 }
                 // The file lives in the chosen folder now, and the
                 // sidebar moves there, as it does for a new file.
+                // The tab follows the file to its new name.
+                if let Some(from) = outgoing.as_deref() {
+                    self.tabs.renamed(from, &target);
+                }
                 self.open_file(&target, true);
                 // `open_file` notes the outgoing file for a resumed edit,
                 // as for any switch; a Save As is done with that file,
@@ -4426,6 +4454,7 @@ impl App {
             confirm::Pending::Reload => self.reload_now(),
             confirm::Pending::Refetch => self.refetch_now(),
             confirm::Pending::Open(path, reroot) => self.open_file(&path, reroot),
+            confirm::Pending::CloseTab(path) => self.close_tab_now(&path),
             confirm::Pending::New => self.new_file(),
             confirm::Pending::Note => self.open_note(),
             // Answered through `recover_decide`, never resolved here.
@@ -6781,6 +6810,14 @@ impl App {
                 let (x, y) = self.ui_cursor();
                 self.sidebar_click(x, y);
                 self.move_ownership(PaneAct::ClickSidebar);
+            } else if self.on_strip() {
+                // The strip is chrome: the keys stay where they are, and
+                // the page under it takes nothing of the press.
+                match self.strip_hit() {
+                    Some(tabs::Hit::Tab(index)) => self.activate_tab(index),
+                    Some(tabs::Hit::Close(index)) => self.close_tab(index),
+                    None => {}
+                }
             } else {
                 self.move_ownership(PaneAct::ClickDocument);
                 self.scrollbar_press();
@@ -7466,6 +7503,7 @@ impl App {
         if self.inset() != before {
             self.band = None;
             self.sidebar_canvas = None;
+            self.tabs.reveal();
             // The same deferral a window resize gets: restarting a
             // slow pass on every dragged frame would strand the reader
             // at the top for the whole drag.
@@ -8430,6 +8468,7 @@ impl App {
             self.sidebar = None;
             self.sidebar_canvas = None;
         }
+        self.tabs.reveal();
         self.keep_view();
         self.layout = None;
         self.band = None;
@@ -8494,6 +8533,157 @@ impl App {
         self.layout = None;
         self.band = None;
         self.request_redraw();
+    }
+
+    /// The tab of the file on screen. Under the help page it is the
+    /// tab of the file the page stands over.
+    fn active_tab(&self) -> Option<usize> {
+        let open = self
+            .help_stash
+            .as_ref()
+            .and_then(|stash| stash.path.as_deref())
+            .or(self.path.as_deref())?;
+        self.tabs.position(open)
+    }
+
+    /// Whether the pointer stands in the tab strip.
+    fn on_strip(&self) -> bool {
+        (self.cursor.y as f32) < self.top_px() as f32
+    }
+
+    /// What stands under the pointer in the strip, in the window's
+    /// units, from the last paint.
+    fn strip_hit(&mut self) -> Option<tabs::Hit> {
+        self.tabs.hover(
+            self.cursor.x as f32 / self.scale,
+            self.cursor.y as f32 / self.scale,
+        )
+    }
+
+    /// Shows the file of the tab at `index`. It is the ordinary open of
+    /// another file: the place left is filed for `Alt+Left`, and unsaved
+    /// edits ask first. The tab that is already open ends the help page.
+    fn activate_tab(&mut self, index: usize) {
+        let Some(path) = self.tabs.path(index).map(Path::to_path_buf) else {
+            return;
+        };
+        if self.help_stash.is_some() {
+            self.help_return();
+        }
+        if self.path.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.tabs.reveal();
+        if self.guard_unsaved(confirm::Pending::Open(path.clone(), false)) {
+            self.open_file(&path, false);
+        }
+    }
+
+    /// `Ctrl+W`: the tab of the open file.
+    fn close_active_tab(&mut self) {
+        if let Some(index) = self.active_tab() {
+            self.close_tab(index);
+        }
+    }
+
+    /// Closes the tab at `index`. A tab in the background holds no
+    /// edits and goes at once. The open file asks while its edits are
+    /// unsaved; the help page over it ends first, whatever is answered.
+    fn close_tab(&mut self, index: usize) {
+        let Some(path) = self.tabs.path(index).map(Path::to_path_buf) else {
+            return;
+        };
+        if self
+            .help_stash
+            .as_ref()
+            .and_then(|stash| stash.path.as_deref())
+            == Some(path.as_path())
+        {
+            self.help_return();
+        }
+        let open = self.path.as_deref() == Some(path.as_path());
+        if !open || self.guard_unsaved(confirm::Pending::CloseTab(path.clone())) {
+            self.close_tab_now(&path);
+        }
+    }
+
+    /// The tab of `path` goes, with nothing left unsaved. The open
+    /// file's place is taken by the tab beside it, or by the welcome
+    /// page when it was the last.
+    fn close_tab_now(&mut self, path: &Path) {
+        let Some(index) = self.tabs.position(path) else {
+            return;
+        };
+        let next = self.tabs.neighbor(index);
+        let open = self.path.as_deref() == Some(path);
+        self.tabs.remove(index);
+        match next.filter(|_| open) {
+            Some(next) => self.open_file(&next, false),
+            None if open => self.close_document(),
+            None => self.request_redraw(),
+        }
+    }
+
+    /// The last tab closed: the welcome page takes the document's
+    /// place, as at a launch with no file. The file's place is kept for
+    /// when it opens again, and `Alt+Left` finds it from here.
+    fn close_document(&mut self) {
+        self.close_path_ask();
+        if self.export.take().is_some() {
+            self.overlay = None;
+        }
+        self.export_warning = None;
+        self.push_jump();
+        self.remember_position();
+        if self.mode == edit::Mode::Edit {
+            self.edit_park = None;
+            self.leave_edit();
+            // As for a file switched away from mid-edit: it reopens in
+            // the editor, at its caret.
+            if let Some(path) = self.path.clone() {
+                self.resume_edit.insert(path);
+            }
+        }
+        self.ledger = None;
+        self.undo = None;
+        self.rehighlight_at = None;
+        self.notice = None;
+        self.pending_goto = None;
+        self.pending_search_jump = None;
+        self.drop_composition();
+        // The page shows its tip; the next welcome page gets the next.
+        self.document = oryx::doc::markdown::parse(help::welcome(self.config.tip as usize));
+        self.config.tip = self.config.tip.wrapping_add(1);
+        config::save(&self.config);
+        self.path = None;
+        self.lossy = false;
+        self.crlf = Vec::new();
+        self.cr = false;
+        self.bom = false;
+        self.book_toc = Vec::new();
+        self.open_failed = false;
+        self.start_highlight(Vec::new());
+        self.parser.cancel();
+        self.parse_pending = false;
+        self.outline = OutlineTree::build(&self.document);
+        self.note_disk_state();
+        self.cfg.justify = justify_pref(&self.config, &self.document);
+        self.cfg.direction = DirectionMode::Auto;
+        self.caret = None;
+        self.selection = None;
+        self.sel_anchor = None;
+        self.pending_recolor.clear();
+        self.view.other_document();
+        self.media = MediaCache::new(PathBuf::from("."));
+        self.media.set_waker(self.waker.clone());
+        if let Some(side) = self.sidebar.as_mut() {
+            side.clear_current();
+        }
+        if let Some(gfx) = self.gfx.as_ref() {
+            gfx.window
+                .set_title(&window_title(None, None, false, false));
+        }
+        self.restart_layout();
     }
 
     /// Shows a file in the document area. A failure renders the error
@@ -8681,6 +8871,12 @@ impl App {
         // the file remembered.
         if let Some(place) = landing.filter(|_| opened) {
             self.land_on(&place);
+        }
+        // A file joins the tabs, where it stands until its tab closes.
+        // The note and the piped text have none: they go with the
+        // session, and no tab would outlive them.
+        if !self.unnamed() {
+            self.tabs.open(&path);
         }
         self.request_redraw();
     }
@@ -9206,6 +9402,8 @@ impl App {
         self.sidebar_canvas = None;
         self.search_canvas = None;
         self.overlay_canvas = None;
+        self.tabs_canvas = None;
+        self.tabs.reveal();
         self.apply_zoom();
         self.request_redraw();
     }
@@ -9813,7 +10011,20 @@ impl App {
             && self
                 .logical_width()
                 .is_some_and(|width| search::toggle_hit(width, ux, vy));
-        let hovering = on_toggle
+        // The strip: a tab under the pointer is the pointer's hand, with
+        // its path for a tip, and shows its cross.
+        let was_on_tab = self.tabs.hovered();
+        let on_tab = if self.on_strip() {
+            self.tabs.hover(ux, uy)
+        } else {
+            self.tabs.leave();
+            None
+        };
+        if on_tab != was_on_tab {
+            self.request_redraw();
+        }
+        let hovering = on_tab.is_some()
+            || on_toggle
             || (!on_edge
                 && self.layout.as_ref().is_some_and(|l| {
                     l.link_at(&self.document, x, y).is_some()
@@ -9821,13 +10032,18 @@ impl App {
                         || (self.mode == edit::Mode::Read && l.checkbox_at(x, y).is_some())
                         || (self.mode == edit::Mode::Read && l.image_at(x, y).is_some())
                 }));
-        let tip = (!on_edge)
-            .then(|| {
-                self.layout
-                    .as_ref()
-                    .and_then(|l| l.abbr_at(&self.document, x, y).map(str::to_owned))
-            })
-            .flatten();
+        let tip = match on_tab {
+            // A name cut by its tab, or one another tab shares, reads
+            // whole here.
+            Some(hit) => self.tabs.path(hit.index()).map(tabs::shown_path),
+            None => (!on_edge)
+                .then(|| {
+                    self.layout
+                        .as_ref()
+                        .and_then(|l| l.abbr_at(&self.document, x, y).map(str::to_owned))
+                })
+                .flatten(),
+        };
         // The pill follows the cursor while it stays on the word.
         if tip.is_some() || self.tooltip.is_some() {
             self.tooltip = tip;
@@ -10176,8 +10392,10 @@ impl App {
         let owner = self.key_owner();
         let live = self.follow_caret(owner);
         // Read before the frame borrows the graphics: the sidebar's
-        // search field draws a composing text only while it has the keys.
+        // search field draws a composing text only while it has the keys,
+        // and the strip names the open file's tab with its mark.
         let search_field = self.sidebar_search_owns_keys();
+        let (tab_open, tab_dirty) = (self.active_tab(), self.edits_unsaved());
         // A field paints its caret on the blink's lit half while it has
         // the keys; the owner says which of the bars and the dialog it is.
         // An input method's composing text shows where a caret is live,
@@ -10482,6 +10700,34 @@ impl App {
                 }
                 buffer[dst..dst + bw].copy_from_slice(&view[src..src + bw]);
             }
+        }
+        // The tab strip, over the rows the document left for it.
+        if top > 0 {
+            let fits = self
+                .tabs_canvas
+                .as_ref()
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == top);
+            if !fits {
+                self.tabs_canvas =
+                    tiny_skia::Pixmap::new(size.width, top).map(|pixmap| (pixmap, None));
+            }
+            if let Some((canvas, stale)) = self.tabs_canvas.as_mut() {
+                let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
+                let moved = self.tabs.draw(
+                    &mut painter,
+                    &self.theme,
+                    inset as f32 / self.scale,
+                    avail / self.scale,
+                    tab_open,
+                    tab_dirty,
+                );
+                // Read on the next pass of the loop, with the frame done.
+                self.tabs_tip_stale = moved;
+                painter.composite(&mut buffer, size.width);
+                *stale = painter.dirty();
+            }
+        } else {
+            self.tabs_canvas = None;
         }
         // The caret's line shows its number in a box, so it is found at
         // a glance: that line's stretch of the margin is painted again
@@ -10893,6 +11139,11 @@ impl ApplicationHandler for App {
             return;
         }
         self.make_held_steps();
+        // The tabs moved under the pointer since it last asked: its tip
+        // and its hand are read again, on the layout the frame painted.
+        if std::mem::take(&mut self.tabs_tip_stale) {
+            self.update_hover();
+        }
         let mut wake = Wake::default();
         if !self.pending_recolor.is_empty() {
             let due = self.last_recolor + RECOLOR_WAVE;
@@ -11383,6 +11634,10 @@ impl ApplicationHandler for App {
                     self.move_ownership(PaneAct::WheelSidebar);
                     self.update_hover();
                     self.request_redraw();
+                } else if self.on_strip() && self.tabs.wheel(lines) {
+                    // A strip that overflows scrolls sideways; one that
+                    // fits leaves the wheel to the document.
+                    self.request_redraw();
                 } else {
                     self.scroll_by(lines * 3.0 * self.line_step());
                     self.move_ownership(PaneAct::WheelDocument);
@@ -11392,6 +11647,9 @@ impl ApplicationHandler for App {
             // a folder opens the sidebar on it.
             WindowEvent::DroppedFile(path) => self.drop_path(&path),
             WindowEvent::CursorLeft { .. } => {
+                if self.tabs.leave() {
+                    self.request_redraw();
+                }
                 if let Some(side) = self.sidebar.as_mut() {
                     if side.clear_hover() {
                         self.request_redraw();
@@ -11470,7 +11728,13 @@ impl ApplicationHandler for App {
                 if self.mouse_muted() || self.confirm.is_some() || self.overlay.is_some() {
                     return;
                 }
-                if (self.cursor.x as f32) < self.inset() && self.sidebar.is_some() {
+                if self.on_strip() {
+                    // A middle click on a tab closes it, as in a browser.
+                    if let Some(tabs::Hit::Tab(index) | tabs::Hit::Close(index)) = self.strip_hit()
+                    {
+                        self.close_tab(index);
+                    }
+                } else if (self.cursor.x as f32) < self.inset() && self.sidebar.is_some() {
                     let (x, y) = self.ui_cursor();
                     if let Some(path) = self.sidebar.as_ref().and_then(|s| s.file_at(x, y)) {
                         self.open_beside(&path);
@@ -11524,6 +11788,8 @@ impl ApplicationHandler for App {
                 }
             },
             WindowEvent::Resized(size) => {
+                // The strip lays its tabs out again for the new width.
+                self.tabs.reveal();
                 // A drag delivers a width per frame. When a full pass
                 // outlasts a slice, restarting it on each one would strand
                 // the reader at the top for the whole drag, so the current
