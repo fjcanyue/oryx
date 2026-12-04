@@ -19,7 +19,7 @@ for Linux, Windows, and macOS.
 
 [Install](#install) · [Features](FEATURES.md) · [Shortcuts](SHORTCUTS.md) · [Performance](PERFORMANCE.md) · [Changelog](CHANGELOG.md)
 
-<img src="images/oryx.gif" alt="Oryx demo: an 8 MB file, editing, themes, then code, an ebook and a comic">
+<img src="images/oryx.gif" alt="Oryx demo: markdown and math, an 8 MB file, a 194 MB file, PDF export, code, themes, ebooks and a comic">
 
 </div>
 
@@ -102,7 +102,7 @@ Oryx has no menus and no toolbars. Everything relies on keyboard and mouse using
 
 A few consistent rules apply across the app: `Escape` closes the active overlay (or quits Oryx when nothing is open), formatting shortcuts act as toggles, and arrow keys navigate and adjust values inside dialogs. Press `F1` to open a searchable reference of all shortcuts and supported Markdown syntax, or check [SHORTCUTS.md](SHORTCUTS.md) for the full list of shortcuts and CLI flags.
 
-<img src="images/editor-tricks.gif" alt="Editing markdown in Oryx with the keyboard only: lists, tasks, headings, links, pictures, moving lines and find and replace">
+<p align="center"><img src="images/editor-tricks.gif" alt="Writing markdown in Oryx with the keyboard only, then reading the page: headings, lists and tasks, bold, italic and highlight, a link, a pasted picture, aligned table columns, find and replace with groups, and lines moved and hidden"></p>
 
 | Key | What it does |
 |---|---|
