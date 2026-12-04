@@ -25,6 +25,28 @@ for Linux, Windows, and macOS.
 
 Oryx is a daily-driver code and text editor made for a keyboard-first workflow. Files open directly in reading mode, and `Ctrl+E` toggles instantly between reading and editing. With no menus and no toolbars, the interface stays out of your way so you can focus on your code, writing, and reading. As a true native app running its own rendering engine (with no embedded browser or Electron), it combines raw speed with clean typography: showing an **8 MB** Markdown file takes **milliseconds** (try it yourself with the `markdown-challenge.md` file in the [examples](examples/) folder).
 
+## What this fork adds
+
+This is a fork of [wmahfoudh/oryx](https://github.com/wmahfoudh/oryx) that follows upstream release by release. On top of upstream it adds four things:
+
+### Mermaid diagrams
+
+A fenced `mermaid` block renders as the diagram itself: flowcharts, sequence, class, state, ER, mindmap, pie, timeline, gantt and git graphs. The renderer is native, [Merman](https://github.com/Latias94/merman): no browser engine, no JavaScript, no network. Diagrams follow the active theme, render off the UI thread, are cached, and are included in the PDF export. [examples/sample-mermaid.md](examples/sample-mermaid.md) has one of every kind.
+
+### Image viewer
+
+A click on a picture or a diagram opens it alone over the page. The wheel zooms under the pointer, up to eight times natural size; `0` and `1` go back to the fit and to natural size; arrow keys and a drag pan; `Ctrl+C` copies the picture. The pictures inside a book open the same way.
+
+### Workspace search
+
+Two searches live in the Files tab of the sidebar. `/` finds a file by its name, matching fuzzily across the whole path. `Ctrl+Shift+F` searches inside the files of the folder shown there, in plain text or in regular expressions, and lists the hits grouped by file; `Enter` opens the file at the match. Both respect `.gitignore` and run off the UI thread.
+
+### Tabs
+
+The files you open line up in a strip above the page. A click on a tab returns to its file where you left it; `Ctrl+W`, or a middle click on the tab, closes it.
+
+The details of each are in [FEATURES.md](FEATURES.md): [diagrams](FEATURES.md#diagrams), [the image viewer](FEATURES.md#the-image-viewer), [find files](FEATURES.md#find-files), [search in files](FEATURES.md#search-in-files) and [tabs](FEATURES.md#tabs). How the fork keeps up with upstream is in [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md).
+
 ## Install
 
 <a href="https://apps.microsoft.com/detail/9NQGHNSJF3VB"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg"><img alt="Get it from Microsoft" src="https://get.microsoft.com/images/en-us%20dark.svg" width="200"></picture></a>
