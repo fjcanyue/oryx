@@ -19,6 +19,8 @@ for Linux, Windows, and macOS.
 
 [Install](#install) · [Features](FEATURES.md) · [Shortcuts](SHORTCUTS.md) · [Performance](PERFORMANCE.md) · [Changelog](CHANGELOG.md)
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 <img src="images/oryx.gif" alt="Oryx demo: markdown and math, an 8 MB file, a 194 MB file, PDF export, code, themes, ebooks and a comic">
 
 </div>
