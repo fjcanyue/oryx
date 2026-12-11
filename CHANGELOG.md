@@ -28,6 +28,10 @@ Workspace search in the sidebar's Files tab, built on ripgrep's own search crate
 - Plain queries are literal; `Alt+R` (or the `.*` toggle) switches to regular expressions in ripgrep's Rust `regex` flavor — linear-time, without backreferences and lookarounds (the in-document `Ctrl+F` keeps `fancy-regex` with them).
 - `Enter` (or a click) opens the file at the match, verified against the line as the search read it; a file changed since lands on its line rather than nowhere. Binary files are skipped on their first NUL byte, and a file with unsaved edits is searched as it stands in the editor, not as it lies on disk.
 
+### Input method
+
+- The input method of the system works in the editor and in the text fields, as upstream v1.4.0 brought it: the letters show at the caret, underlined, and the candidates open beside them. In this fork the `Input method` setting starts on, since the input method was always on here before; upstream's setting starts off. The setting (`Ctrl+,`) turns it off, and the choice is kept.
+
 ## v1.4.0
 
 This is a feature release focused on big files. Most of the rendering engine has been refactored for better performance and lower memory usage on big files. Oryx now stays responsive in a file of 200 MB: you can scroll, jump, search and type while it is still working on the file, and a small dot tells you when it is busy. Oryx now opens a file of one very long line, such as a big JSON file, in about a second. New in this release: you can type Chinese, Japanese and Korean with an input method, the Windows zip is a portable copy that you can carry on a USB stick, and a new page compares Oryx with other editors, with its strengths and its weaknesses. In books, text alignment and line breaks are now respected. Three crashes and several display bugs were fixed in markdown pages.

@@ -575,7 +575,7 @@ pub const TIPS: &[Tip] = &[
     Tip {
         kind: TipKind::Tip,
         area: Area::Editing,
-        text: r#"To type Chinese, Japanese or Korean, open the settings with `Ctrl+,` and turn on "Input method". The letters you type show at the caret, underlined, and the candidates open beside them."#,
+        text: r#"To type Chinese, Japanese or Korean, switch to the input method of the system and type: the letters show at the caret, underlined, and the candidates open beside them. To do without it, turn off "Input method" in the settings (`Ctrl+,`)."#,
     },
     Tip {
         kind: TipKind::Note,

@@ -6,8 +6,9 @@ are run again after each change of `src/input/method.rs` or of the
 `tests/input_method.rs`.
 
 Work on a copy of this file, since the steps type in it. Open the copy
-with Oryx and turn the setting on: `Ctrl+,`, the row "Input method",
-`Space`, `Escape`.
+with Oryx with the setting on: `Ctrl+,`, the row "Input method", `Space`
+if it reads off, `Escape`. In this fork the setting starts on; upstream's
+starts off.
 
 While you compose, the composing text shows in a box at the caret,
 underlined, and the candidates open beside the box. The text the steps

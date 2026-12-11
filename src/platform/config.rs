@@ -67,8 +67,10 @@ pub struct Config {
     /// written by hand is honored as it stands, up to the same limit.
     pub save_after_pause: u32,
     /// Whether the system's input method is on in the editor and in
-    /// the text fields, to type Chinese, Japanese or Korean; off by
-    /// default. An on/off row in the settings dialog.
+    /// the text fields, to type Chinese, Japanese or Korean; on by
+    /// default in this fork, where the input method was always on
+    /// before upstream's setting came (upstream's default is off). An
+    /// on/off row in the settings dialog.
     pub input_method: bool,
     /// Where the welcome page's tips stand in their rotation: the index
     /// of the next tip to show. Advances each time the page shows one,
@@ -139,7 +141,7 @@ impl Default for Config {
             word_count: false,
             save_on_focus_loss: false,
             save_after_pause: 0,
-            input_method: false,
+            input_method: true,
             tip: 0,
             export: None,
             window: None,
@@ -1094,18 +1096,26 @@ mod tests {
         assert!(!loaded.line_numbers);
     }
 
+    /// This fork starts the input method on, as it was always on before
+    /// upstream's setting came: a config from before the setting reads
+    /// on, and turning it off is kept where the next launch reads it.
     #[test]
-    fn the_input_method_starts_off_and_a_save_keeps_it_on() {
-        assert!(!Config::default().input_method);
+    fn the_input_method_starts_on_and_a_save_keeps_it_off() {
+        assert!(Config::default().input_method);
         let path = temp_path("no-input-method-key.toml");
         std::fs::write(&path, "theme = \"nord\"\n").unwrap();
         let (mut config, seen) = load_with_baseline(&path);
-        assert!(!config.input_method, "an older config reads off");
-        config.input_method = true;
+        assert!(config.input_method, "an older config reads on");
+        config.input_method = false;
         let _ = save_changes(&path, &config, &seen);
+        let on_disk_text = std::fs::read_to_string(&path).unwrap();
         let on_disk = load_from(&path);
         std::fs::remove_file(&path).unwrap();
-        assert!(on_disk.input_method, "the choice is kept");
+        assert!(
+            on_disk_text.contains("input_method = false"),
+            "the choice is written, not left to the default: {on_disk_text}"
+        );
+        assert!(!on_disk.input_method, "the choice is kept");
         assert_eq!(on_disk.theme, "nord");
     }
 

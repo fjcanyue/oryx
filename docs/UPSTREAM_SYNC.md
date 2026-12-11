@@ -9,7 +9,8 @@
 - 本次对象来自 `.source/oryx` 的 Git 仓库，以 `git fetch <本地路径> +main:refs/remotes/upstream/main` 更新跟踪分支，再 `git merge --no-commit --no-ff upstream/main`，绕开 GitHub fetch 的 SSL 中断。
 - 包版本随上游为 `1.4.0`，本地 Mermaid 使用 Merman `=0.11.0`，最低 Rust 版本仍为 **1.95**，不能退回上游的 1.89（上游 `Cargo.toml` 至今仍写 1.89）；`rust-toolchain.toml` 随上游钉在 1.99.1。
 - 按键路由（上游 1.4.0）：`app.rs` 的按键阶梯改写为 `route::first` 和 `route::after`，次序是问题、全局开关、对话框、字段、编辑器或页面、余下的命令，规则在 `src/input/route.rs` 里有穷举测试。fork 的 Files 标签搜索视图排在编辑器或页面之前，它未认领的按键照旧落到 `edit_key` 和余下的规则；`/` 打开文件搜索挂在 `after` 无动作时，只在阅读态。更早的约定不变：fork 的调用统一传上游的 `key` 变量（有修饰键时为 Latin 键，否则为逻辑键）；上游 `Regex` 命令（find bar 的 `Alt+R`）与 fork sidebar 搜索的 `Alt+R` 作用域不同，共存。
-- 输入法（上游 1.4.0）：上游自带输入法实现（`src/input/method.rs`，设置项 `Input method`，**默认关闭**）。fork 原先自写的 IME 实现已删除，由它接管；侧栏搜索框作为一个输入法站点接入（`method::At::with_sidebar_search`、`CommitTo::SidebarSearch`），组合文本画在字段里。
+- 输入法（上游 1.4.0）：上游自带输入法实现（`src/input/method.rs`，设置项 `Input method`，上游**默认关闭**，**fork 改为默认开启**，见下一条）。fork 原先自写的 IME 实现已删除，由它接管；侧栏搜索框作为一个输入法站点接入（`method::At::with_sidebar_search`、`CommitTo::SidebarSearch`），组合文本画在字段里。
+- 输入法默认值（fork 与上游的有意差异，2026-12-11）：合并前 fork 的输入法常开；上游设置项默认关闭，合入后没打开它的窗口完全无法输入中文——winit 在 Windows 上建窗时解除输入法关联，只有 `set_ime_allowed(true)` 才恢复，而它只在设置开启且光标所在处接收文本时才调用。改动点：`src/platform/config.rs`（`Config::default` 的 `input_method: true`、测试 `the_input_method_starts_on_and_a_save_keeps_it_off`）、`src/ui/help.rs` 的输入法提示、FEATURES.md 的 “Input methods”、两份 README 的限制条目、CHANGELOG、`tests/field/input-method.md` 的开头。没有该键的旧配置读作开启；关闭会写入 `input_method = false` 并保留。上游若改动这些位置，合并时保留 fork 的默认开启，不要按上游测试名改回去。
 - 视图（上游 1.4.0）：滚动与等待中的定位请求集中到 `View`（`src/app/view.rs`），每帧断言“同一时刻只有一个等待请求”。fork 的搜索跳转在落地前调用 `view.drop_waits()`。纵向坐标统一为 `DocY`（`f64`），`layout_mermaid` 系列与 `image_at` 已随之修改。
 - `sidebar::fit` 采纳上游 widths 闭包（一次 shaping 的性能修复）；fork 的 `fit_with_source_len`（搜索高亮需要字节前缀长度）保留 measure 闭包签名，两者并存。
 
@@ -91,6 +92,7 @@ cargo test --test perf dump_huge_fixture -- --ignored
 | 图片查看器 | `src/ui/viewer.rs` | `src/ui/overlay.rs`（`scroll_at`、`refine_at`）、`src/app.rs`（`open_viewer`、`overlay_result`、滚轮分发）、`src/layout/engine.rs` 的 `image_at` | 点击图片或图表、滚轮缩放、`0`/`1`、`Ctrl+C`；上游改 `Overlay` trait、滚轮分发或重绘流程时 |
 | Workspace search | `src/workspace_search/`、`src/ui/sidebar_search.rs` | `src/app.rs`（按键路由、`PendingSearchJump`）、`src/input/route.rs`、`src/input/method.rs`、`src/ui/sidebar.rs`、快捷键表 | 焦点/输入法、搜索根目录、未保存缓冲区、结果跳转、侧栏刷新与第二窗口 |
 | 标签页 | `src/ui/tabs.rs` | `src/app.rs`（`top_px` 与文档区坐标换算、`open_file` 末尾的钩子、`close_document`）、`src/ui/confirm.rs`（`Pending::CloseTab`）、快捷键表的 “Tabs” 分区 | 文档区顶部的坐标换算（鼠标、滚动条、三个浮动条）；关闭最后一个标签回到欢迎页；上游改 `open_file`、`redraw` 或确认框的 `Pending` 时 |
+| 输入法默认开启 | `src/platform/config.rs`（`Config::default` 及其测试） | `src/ui/help.rs` 的输入法提示、FEATURES.md 的 “Input methods”、两份 README 的限制条目、CHANGELOG、`tests/field/input-method.md` | 上游改默认值、设置对话框或输入法文档时保留 fork 的开启；设置里关掉后重启仍是关 |
 | Fork 工程维护 | `docs/UPSTREAM_SYNC.md`、`.github/workflows/fork-ci.yml` | Git 配置、工具链、发布流程 | Rust 最低版本、锁文件、测试门禁、标签来源 |
 
 新增检索算法、缓存、取消和结果处理放在独立模块；`app.rs` 尽量只增加少量调用和事件分发。下次整理 Workspace search 时，可单独把 App 的搜索集成方法提取到 `src/app/workspace_search.rs`，使用同一个 `App` 的 `impl`；先补充应用状态测试，再做不改变行为的搬移。版本升级时不将大规模重构混入其中。
@@ -120,7 +122,7 @@ Windows 单元门禁明确排除两个合并前就存在的 Unix 路径断言：
 
 本机直接运行全量 Windows 测试还会遇到打包测试的环境限制：没有 `sh`、Linux/glibc 工具链，且部分文本断言要求 LF，而本地 `core.autocrlf=true`。上游 1.3.0、1.4.0 带入的 `app::tests::the_input_log_is_a_build_option_that_is_off_by_default`（读 `Cargo.toml`）和 `ui::help::tests::the_math_page_is_the_reference_with_a_way_back`（读 `MATH.md`）属于这一类。因此不能把本机全量命令称为全部通过；打包门禁安排在 Linux，Windows 验证使用工作流中的相应命令。若之后专门改善跨平台打包测试，应独立提交。
 
-每次升级还需手动检查：打开 `examples/mermaid-theme-showcase.md`，切换主题与编辑/阅读模式，复制到支持 HTML 的应用并导出 PDF；使用 `/` 和 `Ctrl+Shift+F` 搜索中文路径、修改未保存缓冲区、打开命中后前进/后退、测试保存/放弃/取消、切换 `Ctrl+G`、刷新侧栏与打开第二窗口；输入法要先在设置里打开 `Input method`，再看编辑器和侧栏搜索框里的候选位置与上屏，上游的 `tests/field/input-method.md` 列了各平台的手工步骤。
+每次升级还需手动检查：打开 `examples/mermaid-theme-showcase.md`，切换主题与编辑/阅读模式，复制到支持 HTML 的应用并导出 PDF；使用 `/` 和 `Ctrl+Shift+F` 搜索中文路径、修改未保存缓冲区、打开命中后前进/后退、测试保存/放弃/取消、切换 `Ctrl+G`、刷新侧栏与打开第二窗口；输入法在 fork 里默认开启，直接看编辑器、find bar（`Ctrl+F`）和侧栏两个搜索框里的候选位置与上屏，上游的 `tests/field/input-method.md` 列了各平台的手工步骤。
 
 上游 `tests/field/cr.htm`、`crcrlf.htm`、`rom.bin` 等刻意包含特殊换行或二进制字节，Markdown fixture 也可能刻意保留行尾空格。不要为消除全局 `git diff --check` 提示改写这些样本，应针对本次手写代码检查空白。
 

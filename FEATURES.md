@@ -214,7 +214,7 @@ With text selected, typing a bracket or a quote wraps the selection instead of r
 
 ### Input methods
 
-To type Chinese, Japanese or Korean, turn on `Input method` in the settings (`Ctrl+,`). It is off by default.
+To type Chinese, Japanese or Korean, switch to the input method of the system and type. The setting `Input method` in the settings (`Ctrl+,`) is on by default in this fork (upstream's is off); to do without it, turn the setting off.
 
 With the setting on, the input method of the system works in the editor and in the text fields, such as the search bar. The letters you type show at the caret, underlined, and the candidates open beside them. `Escape` cancels them, and the editor stays open.
 
