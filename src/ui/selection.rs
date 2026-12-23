@@ -115,14 +115,16 @@ pub(crate) fn block_pieces(doc: &Document, index: usize) -> Vec<Piece<'_>> {
                 text: crate::layout::math_display(tex).into(),
             });
         }
-        BlockKind::Frontmatter { entries } => {
-            for (i, (key, value)) in entries.iter().enumerate() {
+        // The lines of the file, whatever the page shows of them: the
+        // table's runs are slices of these lines.
+        BlockKind::Frontmatter(matter) => {
+            for i in 0..matter.len() {
                 if i > 0 {
                     out.push(Piece::Sep("\n"));
                 }
                 out.push(Piece::Addr {
                     span: i,
-                    text: format!("{key}: {value}").into(),
+                    text: matter.line(source, i).into(),
                 });
             }
         }
@@ -671,6 +673,17 @@ pub fn paragraph_at(doc: &Document, pos: ModelPos) -> Option<Selection> {
                 end: ModelPos { byte: len, ..pos },
             })
         }
+        // A line of the front matter: a row of its table.
+        BlockKind::Frontmatter(matter) => {
+            if pos.span >= matter.len() {
+                return None;
+            }
+            let len = matter.line(&doc.source, pos.span).len();
+            Some(Selection {
+                start: ModelPos { byte: 0, ..pos },
+                end: ModelPos { byte: len, ..pos },
+            })
+        }
         BlockKind::Table { .. } => {
             let window = piece_window(doc, pos.block, pos.span);
             let (first, _) = *window.first()?;
@@ -722,12 +735,13 @@ pub fn pos_at(
     x: f32,
     y: DocY,
 ) -> Option<ModelPos> {
+    let measures = lay.measures();
     let mut best: Option<(DocY, f32, usize)> = None;
     for (i, run) in lay.runs.iter().enumerate() {
         if run.span == MARKER_SPAN {
             continue;
         }
-        let bottom = run.y + DocY::from(metrics::LINE_HEIGHT * run.size);
+        let bottom = run.y + DocY::from(measures.row(run.size));
         let dy = if y < run.y {
             run.y - y
         } else if y > bottom {
@@ -836,7 +850,7 @@ pub fn rects_window(
 /// The selection's boxes on the lines between `top` and `bottom`, what
 /// a frame paints. The runs are read `margin` further on each side, so
 /// a line at an edge has all its runs and its boxes are whole: `margin`
-/// is at least the height of the tallest line (`metrics::tallest_line`),
+/// is at least the height of the tallest line (`Measures::tallest_line`),
 /// a small run being found by its own height and boxed at its line's. A
 /// layout can hold every row of a line of megabytes, and each run that
 /// ends in spaces is shaped for its box: over the whole layout that is
@@ -1146,10 +1160,13 @@ fn breaks_only(doc: &Document, sel: &Selection) -> Option<usize> {
                 .all(|i| lines.line(source, i).is_empty())
                 .then_some(b.span - a.span)
         }
-        BlockKind::Frontmatter { entries } => {
-            let (key, value) = entries.get(a.span)?;
-            let whole = a.byte == format!("{key}: {value}").len();
-            (whole && b.span == a.span + 1 && b.span < entries.len()).then_some(1)
+        BlockKind::Frontmatter(matter) => {
+            if b.span >= matter.len() || a.byte != matter.line(source, a.span).len() {
+                return None;
+            }
+            (a.span + 1..b.span)
+                .all(|i| matter.line(source, i).is_empty())
+                .then_some(b.span - a.span)
         }
         BlockKind::Table { header, rows, .. } => {
             // The spans of every cell chain header first; a break stands
@@ -1244,13 +1261,14 @@ fn run_tail_len(lay: &LayoutDoc, index: usize, run: &TextRun, len: usize) -> usi
 
 /// The height of the line a run stands on: its tallest run's.
 fn line_height_at(lay: &LayoutDoc, run: &TextRun) -> f32 {
+    let measures = lay.measures();
     let (head, tail) = lay.runs_in(run.y, run.y);
     lay.runs[head]
         .iter()
         .chain(&lay.runs[tail])
         .filter(|r| r.block == run.block && r.y == run.y)
-        .map(|r| metrics::LINE_HEIGHT * r.size)
-        .fold(metrics::LINE_HEIGHT * run.size, f32::max)
+        .map(|r| measures.row(r.size))
+        .fold(measures.row(run.size), f32::max)
 }
 
 /// The advance of one space in a face.
@@ -1474,7 +1492,9 @@ pub(crate) fn shape_run(fonts: &mut FontStore, run: &TextRun, text: &str, family
 }
 
 /// Shapes `text` in a face named outright, where no run stands to
-/// take the attributes from.
+/// take the attributes from. The buffer is read for its advances and
+/// its direction alone, which the height of a row does not change: it
+/// is shaped in the standard row, whatever the measures of the layout.
 pub(crate) fn shape_text(
     fonts: &mut FontStore,
     size: f32,
@@ -1483,7 +1503,7 @@ pub(crate) fn shape_text(
     text: &str,
     family: &str,
 ) -> Buffer {
-    let line_height = metrics::LINE_HEIGHT * size;
+    let line_height = metrics::Measures::STANDARD.row(size);
     let mut buffer = Buffer::new(&mut fonts.font_system, Metrics::new(size, line_height));
     buffer.set_size(&mut fonts.font_system, None, None);
     let mut attrs = Attrs::new()
@@ -2657,7 +2677,10 @@ mod tests {
         let sel = select_all(&doc);
         let whole = rects(&sel, &l, &doc, &mut fonts);
         let view = 2.0;
-        let margin = metrics::tallest_line(cfg.body_size, cfg.code_size, cfg.zoom).max(view);
+        let margin = cfg
+            .measures
+            .tallest_line(cfg.body_size, cfg.code_size, cfg.zoom)
+            .max(view);
         // The index keeps a run under the buckets, 512 pixels each,
         // that its own height reaches. The frames are those whose runs
         // are read from a bucket's edge that a small run ends above and
@@ -3252,5 +3275,70 @@ mod tests {
         )
         .expect("a word");
         assert_eq!(plain_text(&sel, &doc).trim(), "أن");
+    }
+
+    #[test]
+    fn a_selected_justified_rtl_line_with_a_dash_is_one_full_box() {
+        // The dash between two spaces is a run alone, and its space
+        // another: the boxes still join across them.
+        let source = format!("{}الغاية.\n", "اعلم أن فن — التاريخ فن عزيز ".repeat(8));
+        let doc = markdown::parse(source);
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let l = layout(
+            &doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &ViewConfig {
+                justify: true,
+                ..ViewConfig::default()
+            },
+            600.0,
+        );
+        let sel = select_all(&doc);
+        let boxes = rects(&sel, &l, &doc, &mut fonts);
+        let mut ys: Vec<i32> = boxes.iter().map(|b| b.1.round() as i32).collect();
+        ys.dedup();
+        assert_eq!(
+            boxes.len(),
+            ys.len(),
+            "a fully selected justified line is one unbroken box: {boxes:?}"
+        );
+    }
+
+    /// A click and the boxes of a selection take the height of a row
+    /// from the layout, under measures other than the standard ones too.
+    #[test]
+    fn a_click_and_a_box_read_a_row_at_the_layout_s_height() {
+        let cfg = ViewConfig {
+            measures: metrics::Measures {
+                line: 2.0,
+                gap: 2.0,
+            },
+            ..ViewConfig::default()
+        };
+        let doc = crate::doc::load::text_document("first\nsecond\n");
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let l = layout(
+            &doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &cfg,
+            800.0,
+        );
+        let first = &l.runs[0];
+        // Low in the first row: under where a standard row ends, and
+        // nearer to the second row's top than to that end.
+        let low = first.y + DocY::from(1.8 * first.size);
+        let pos = pos_at(&l, &doc, &mut fonts, first.x + 2.0, low).expect("a place");
+        assert_eq!(pos.span, 0, "the click lands on the first line");
+        let boxes = rects(&select_all(&doc), &l, &doc, &mut fonts);
+        assert!(!boxes.is_empty());
+        for (_, _, _, height) in boxes {
+            assert_eq!(height, 2.0 * cfg.body_size, "the box of a row");
+        }
     }
 }

@@ -1,24 +1,22 @@
-//! The corner word count: a small standing line at the page's bottom
-//! right while the setting is on. It draws in the theme's comment color,
-//! the one quiet text color every theme keeps readable, on a plate of
-//! the page's own color (`paint::paper`), so the text scrolling under it
-//! never crosses its letters. It takes no key and no click.
-//!
-//! The busy dot is drawn here too, at the right end of the same plate,
-//! or on a small plate when there is no count. `ui::busy` says when it
-//! shows.
+//! The count's rest and its text size, which the status bar uses, and
+//! the busy sign's corner. With the status bar off, the sign is alone
+//! at the page's bottom right, on a small plate of the page's own
+//! color (`paint::paper`), so the text scrolling under it never
+//! crosses it. With the bar on, the bar draws the count and the sign.
+//! `ui::busy` says when the sign shows.
 
 use std::time::Duration;
 
 use crate::paint::painter::Painter;
-use crate::style::fonts::BODY_FAMILY;
 use crate::style::theme::{Rgba, Theme};
+use crate::ui::icons::{self, Icon, Icons};
 use crate::ui::scrollbar::STRIP_WIDTH;
 
 /// How long a change rests before the file is counted again, so a burst
 /// of typing or a selection drag costs one count at its end.
 pub const REST: Duration = Duration::from_millis(150);
 
+/// The size of the count's text.
 pub const SIZE: f32 = 12.0;
 const PAD: f32 = 8.0;
 const HEIGHT: f32 = 22.0;
@@ -27,100 +25,56 @@ const RADIUS: f32 = 6.0;
 const RIGHT: f32 = STRIP_WIDTH + 4.0;
 const BOTTOM: f32 = 8.0;
 
-/// The plate's left, top and width for a text `text_w` wide in a window
-/// `width` by `height`. A window narrower than the line keeps the
-/// line's start in view.
-pub fn place(text_w: f32, width: f32, height: f32) -> (f32, f32, f32) {
-    let w = text_w + 2.0 * PAD;
+/// The room of the busy sign, its width and height. The sign is a
+/// filled diamond (`Icon::Busy`), drawn in a square of `icons::SIDE`
+/// centered on the room. The square is wider than the room: the
+/// diamond is about 10 px from tip to tip, and the pads of the plate
+/// and of the status bar hold what passes the room.
+pub const BUSY: f32 = 8.0;
+/// How far the room's middle is above the plate's.
+const BUSY_RISE: f32 = 2.0;
+
+/// The plate's left, top and width in a window `width` by `height`.
+pub fn plate(width: f32, height: f32) -> (f32, f32, f32) {
+    let w = BUSY + 2.0 * PAD;
     let x = (width - w - RIGHT).max(0.0);
     (x, height - HEIGHT - BOTTOM, w)
 }
 
-/// The busy dot's width and height.
-pub const DOT: f32 = 8.0;
-/// Between the dot and the count's text.
-const DOT_GAP: f32 = 6.0;
-/// How far the dot's middle is above the plate's: the middle of the
-/// count's digits, measured on a picture.
-const DOT_RISE: f32 = 2.0;
-
-/// Where the parts of the corner go.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Corner {
-    /// The plate's left, top and width.
-    pub plate: (f32, f32, f32),
-    /// The dot's left and top, when it shows.
-    pub dot: Option<(f32, f32)>,
-    /// The text's left.
-    pub text_x: f32,
-    /// The left and the width of a patch of the page's color under the
-    /// dot, when the plate is wider than the window and the dot is over
-    /// the count's text. It reaches the window's right edge, as the
-    /// plate does then, so that no letter shows after the dot.
-    pub patch: Option<(f32, f32)>,
+/// The left and the top of the sign's room. In a window narrower than
+/// the plate the room keeps to the window's right end, and to its left
+/// in a window too narrow for it.
+pub fn busy(width: f32, height: f32) -> (f32, f32) {
+    let (x, y, w) = plate(width, height);
+    let right = (x + w).min(width);
+    (
+        (right - PAD - BUSY).max(0.0),
+        y + (HEIGHT - BUSY) / 2.0 - BUSY_RISE,
+    )
 }
 
-/// The corner for a count `text_w` wide, if one shows, and the busy
-/// dot, if it shows. The dot is at the right end of the plate, at the
-/// same place with or without a count, and a count leaves it its room
-/// when it is out, so the text does not move when the dot comes and
-/// goes. In a window narrower than the plate, the line keeps its start
-/// and the dot is at the window's right end, over the text, on a patch.
-/// None when neither shows.
-pub fn corner(text_w: Option<f32>, dot: bool, width: f32, height: f32) -> Option<Corner> {
-    if text_w.is_none() && !dot {
-        return None;
-    }
-    let text_room = text_w.map_or(0.0, |text_w| text_w + DOT_GAP);
-    let plate = place(text_room + DOT, width, height);
-    let (x, y, w) = plate;
-    // The plate's right end, or the window's when the plate is cut.
-    let cut = x + w > width;
-    let right = if cut { width } else { x + w };
-    let dot_x = (right - PAD - DOT).max(0.0);
-    let patch_x = dot_x - DOT_GAP;
-    Some(Corner {
-        plate,
-        dot: dot.then_some((dot_x, y + (HEIGHT - DOT) / 2.0 - DOT_RISE)),
-        text_x: x + PAD,
-        patch: (dot && cut && text_w.is_some()).then_some((patch_x, width - patch_x)),
-    })
-}
-
-/// Draws the corner: the count's text when there is one, the busy dot
-/// when `dot` is set. The dot takes the theme's `strike` color.
+/// Draws the busy sign on its plate, in the theme's `strike` color.
+/// `scale` is the painter's, for the size of the sign, and `icons`
+/// keeps the sign as rendered, by size.
 pub fn draw(
     painter: &mut Painter,
     theme: &Theme,
-    text: Option<&str>,
-    dot: bool,
+    icons: &mut Icons,
     paper: Rgba,
     width: f32,
     height: f32,
+    scale: f32,
 ) {
-    let text_w = text.map(|text| painter.measure(text, BODY_FAMILY, SIZE, 400));
-    let Some(corner) = corner(text_w, dot, width, height) else {
+    let (x, y, w) = plate(width, height);
+    painter.fill(x, y, w, HEIGHT, RADIUS, paper);
+    let side = (icons::SIDE * scale).round() as u32;
+    let Some(mask) = icons.mask(Icon::Busy, side) else {
         return;
     };
-    let (x, y, w) = corner.plate;
-    painter.fill(x, y, w, HEIGHT, RADIUS, paper);
-    if let Some(text) = text {
-        painter.text(
-            corner.text_x,
-            y + 3.0,
-            text,
-            BODY_FAMILY,
-            SIZE,
-            400,
-            theme.syntax.comment,
-        );
-    }
-    if let Some((patch_x, patch_w)) = corner.patch {
-        painter.fill(patch_x, y, patch_w, HEIGHT, 0.0, paper);
-    }
-    if let Some((dot_x, dot_y)) = corner.dot {
-        painter.fill(dot_x, dot_y, DOT, DOT, DOT / 2.0, theme.text.strike);
-    }
+    let (room_x, room_y) = busy(width, height);
+    let lead = (side as f32 / scale - BUSY) / 2.0;
+    let color = theme.text.strike;
+    painter.mask(room_x - lead, room_y - lead, mask.width, &mask.alpha, color);
 }
 
 #[cfg(test)]
@@ -128,106 +82,116 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_line_sits_in_the_bottom_right_clear_of_the_scrollbar() {
-        let (x, y, w) = place(300.0, 1200.0, 800.0);
-        assert_eq!(w, 316.0);
+    fn the_sign_is_in_the_bottom_right_clear_of_the_scrollbar() {
+        let (x, y, w) = plate(1200.0, 800.0);
+        assert_eq!(w, BUSY + 2.0 * PAD);
         assert_eq!(x + w, 1200.0 - STRIP_WIDTH - 4.0);
         assert_eq!(y + HEIGHT, 800.0 - BOTTOM);
+        let (room_x, room_y) = busy(1200.0, 800.0);
+        assert_eq!(room_x + BUSY, x + w - PAD);
+        assert_eq!(room_y + BUSY / 2.0, y + HEIGHT / 2.0 - BUSY_RISE);
+        assert_eq!(BUSY_RISE, 2.0);
     }
 
+    /// The room in a window of 1000 by 600, where `409-dot-read.py`
+    /// reads the sign with the status bar off.
     #[test]
-    fn a_narrow_window_keeps_the_start_of_the_line() {
-        let (x, _, _) = place(300.0, 200.0, 800.0);
-        assert_eq!(x, 0.0);
+    fn the_room_is_where_the_recipe_reads_it() {
+        assert_eq!(busy(1000.0, 600.0), (1000.0 - RIGHT - PAD - BUSY, 575.0));
     }
 
+    /// In the corner the busy sign is the diamond of the status bar:
+    /// inked in the middle of its room, as far to the left of it as to
+    /// the right, and empty on its four diagonals.
     #[test]
-    fn the_count_stays_in_place_when_the_dot_comes_and_goes() {
-        let idle = corner(Some(300.0), false, 1200.0, 800.0).unwrap();
-        let busy = corner(Some(300.0), true, 1200.0, 800.0).unwrap();
-        assert_eq!(idle.plate, busy.plate);
-        assert_eq!(idle.text_x, busy.text_x);
-        assert_eq!(idle.text_x, idle.plate.0 + PAD);
-        assert_eq!(idle.dot, None);
-        assert!(busy.dot.is_some());
-    }
-
-    #[test]
-    fn the_dot_is_at_the_right_of_the_count_on_its_plate() {
-        let corner = corner(Some(300.0), true, 1200.0, 800.0).unwrap();
-        let (x, _, w) = corner.plate;
-        assert_eq!(w, 300.0 + DOT_GAP + DOT + 2.0 * PAD);
-        assert_eq!(x + w, 1200.0 - STRIP_WIDTH - 4.0);
-        let (dot_x, _) = corner.dot.unwrap();
-        assert_eq!(dot_x, corner.text_x + 300.0 + DOT_GAP);
-        assert_eq!(dot_x + DOT, x + w - PAD);
-    }
-
-    #[test]
-    fn the_dot_alone_is_where_it_is_beside_a_count() {
-        let alone = corner(None, true, 1200.0, 800.0).unwrap();
-        let (x, y, w) = alone.plate;
-        assert_eq!(w, DOT + 2.0 * PAD);
-        assert_eq!(x + w, 1200.0 - STRIP_WIDTH - 4.0);
-        assert_eq!(y + HEIGHT, 800.0 - BOTTOM);
-        let beside = corner(Some(300.0), true, 1200.0, 800.0).unwrap();
-        assert_eq!(alone.dot, beside.dot);
-    }
-
-    #[test]
-    fn in_a_window_narrower_than_the_count_the_dot_is_at_the_windows_right_end() {
-        let narrow = corner(Some(300.0), true, 200.0, 800.0).unwrap();
-        // The line keeps its start, as before.
-        assert_eq!(narrow.plate.0, 0.0);
-        assert_eq!(narrow.text_x, PAD);
-        // The dot is as far from the window's edge as it is from the
-        // plate's end in a window that holds the plate.
-        let (dot_x, _) = narrow.dot.unwrap();
-        assert_eq!(dot_x + DOT, 200.0 - PAD);
-        // It is over the count's text there, on a patch that reaches
-        // the window's edge, so no letter shows after the dot.
-        let (patch_x, patch_w) = narrow.patch.unwrap();
-        assert_eq!(patch_x, dot_x - DOT_GAP);
-        assert_eq!(patch_x + patch_w, 200.0);
-        // No dot, no patch.
-        let idle = corner(Some(300.0), false, 200.0, 800.0).unwrap();
-        assert_eq!(idle.patch, None);
-        // A window too narrow for the dot alone keeps it at the left.
-        let tiny = corner(None, true, 10.0, 800.0).unwrap();
-        assert_eq!(tiny.dot.unwrap().0, 0.0);
-        assert_eq!(tiny.patch, None);
-    }
-
-    #[test]
-    fn a_window_that_holds_the_plate_has_the_dot_at_the_plates_end() {
-        // The plate of a count 300 wide is 330 wide.
-        let plate_w = 300.0 + DOT_GAP + DOT + 2.0 * PAD;
-        // A wide window, a window just too narrow for the margin
-        // beside the scrollbar, and a window exactly as wide as the plate.
-        for width in [1200.0, plate_w + RIGHT - 1.0, plate_w + 5.0, plate_w] {
-            let corner = corner(Some(300.0), true, width, 800.0).unwrap();
-            let (x, _, w) = corner.plate;
-            assert_eq!(w, plate_w);
-            assert_eq!(corner.dot.unwrap().0, x + w - PAD - DOT, "{width}");
-            assert_eq!(corner.patch, None, "{width}");
+    fn the_corner_shows_a_diamond_centered_on_its_room() {
+        use crate::style::fonts::FontStore;
+        use tiny_skia::Pixmap;
+        let mut fonts = FontStore::new();
+        let mut icons = Icons::default();
+        let theme = Theme::default_dark();
+        let paper = Rgba {
+            r: 250,
+            g: 250,
+            b: 250,
+            a: 255,
+        };
+        for scale in [1.0_f32, 1.25, 1.3125, 2.0] {
+            let (w, h) = ((200.0 * scale) as u32, (100.0 * scale) as u32);
+            let mut pixmap = Pixmap::new(w, h).unwrap();
+            let mut painter = Painter::new(&mut pixmap, &mut fonts, None, scale);
+            draw(&mut painter, &theme, &mut icons, paper, 200.0, 100.0, scale);
+            drop(painter);
+            let (x, y) = busy(200.0, 100.0);
+            let cx = ((x + BUSY / 2.0) * scale).floor() as i32;
+            let cy = ((y + BUSY / 2.0) * scale).floor() as i32;
+            let inked = |x: i32, y: i32| {
+                let pixel = pixmap.pixel(x as u32, y as u32).unwrap();
+                pixel.alpha() != 0
+                    && (pixel.red(), pixel.green(), pixel.blue()) != (paper.r, paper.g, paper.b)
+            };
+            let reach = (7.0 * scale).ceil() as i32;
+            assert!(inked(cx, cy), "at {scale}: the middle is inked");
+            let across: Vec<i32> = (cx - reach..=cx + reach)
+                .filter(|x| inked(*x, cy))
+                .collect();
+            let (first, last) = (across[0], across[across.len() - 1]);
+            assert_eq!(across.len() as i32, last - first + 1, "at {scale}: no hole");
+            assert!(
+                ((cx - first) - (last - cx)).abs() <= 1,
+                "at {scale}: {first}, {cx}, {last}"
+            );
+            // A diamond covers half the square of its tips, where a
+            // disc of that width covers 0.79 of it and a square all.
+            let lit = theme.text.strike;
+            let cover = |x: i32, y: i32| {
+                let pixel = pixmap.pixel(x as u32, y as u32).unwrap();
+                (paper.r as f32 - pixel.red() as f32) / (paper.r as f32 - lit.r as f32)
+            };
+            let area: f32 = (cy - reach..=cy + reach)
+                .flat_map(|y| (cx - reach..=cx + reach).map(move |x| (x, y)))
+                .map(|(x, y)| cover(x, y))
+                .sum();
+            // The diamond is 10.4 px from tip to tip in its square of 14.
+            let tips = 10.4 / 14.0 * (icons::SIDE * scale).round();
+            let share = area / (tips * tips);
+            assert!(
+                (0.44..=0.56).contains(&share),
+                "at {scale}: {share} of the square"
+            );
         }
-        // One pixel narrower than the plate, the dot is on its patch.
-        let cut = corner(Some(300.0), true, plate_w - 1.0, 800.0).unwrap();
-        assert!(cut.patch.is_some());
-        assert_eq!(cut.dot.unwrap().0 + DOT, plate_w - 1.0 - PAD);
+    }
+
+    /// A window too narrow for the sign: its room is at the left edge
+    /// and its square starts before the canvas. What is outside is not
+    /// painted.
+    #[test]
+    fn a_window_too_narrow_for_the_sign_paints_what_fits() {
+        use crate::style::fonts::FontStore;
+        use tiny_skia::Pixmap;
+        let mut fonts = FontStore::new();
+        let mut icons = Icons::default();
+        let theme = Theme::default_dark();
+        let paper = Rgba {
+            r: 250,
+            g: 250,
+            b: 250,
+            a: 255,
+        };
+        for width in [1.0_f32, 6.0, 10.0, 20.0] {
+            let mut pixmap = Pixmap::new(width as u32, 60).unwrap();
+            let mut painter = Painter::new(&mut pixmap, &mut fonts, None, 1.0);
+            draw(&mut painter, &theme, &mut icons, paper, width, 60.0, 1.0);
+        }
     }
 
     #[test]
-    fn the_dot_is_at_the_height_of_the_digits() {
-        let corner = corner(None, true, 1200.0, 800.0).unwrap();
-        let (_, y, _) = corner.plate;
-        let (_, dot_y) = corner.dot.unwrap();
-        assert_eq!(dot_y + DOT / 2.0, y + HEIGHT / 2.0 - DOT_RISE);
-        assert_eq!(DOT_RISE, 2.0);
-    }
-
-    #[test]
-    fn a_corner_with_no_count_and_no_dot_is_nothing() {
-        assert_eq!(corner(None, false, 1200.0, 800.0), None);
+    fn a_narrow_window_keeps_the_sign_in_view() {
+        // Narrower than the plate: the room at the window's right end.
+        let (x, _, w) = plate(20.0, 800.0);
+        assert_eq!((x, w), (0.0, 24.0));
+        assert_eq!(busy(20.0, 800.0).0 + BUSY, 20.0 - PAD);
+        // Too narrow for the room: at the left.
+        assert_eq!(busy(10.0, 800.0).0, 0.0);
     }
 }

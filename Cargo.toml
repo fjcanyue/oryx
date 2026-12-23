@@ -1,9 +1,12 @@
 [workspace]
 members = ["noad", "palmbook", "rarball"]
+# Someone else's crate, copied: built as a dependency, not checked as
+# Oryx's own code.
+exclude = ["vendor/syntect"]
 
 [package]
 name = "oryx"
-version = "1.4.0"
+version = "1.5.0"
 description = "Fast editor for markdown and code, reader for ebooks and comics"
 edition = "2021"
 license = "GPL-3.0-only"
@@ -15,11 +18,9 @@ rust-version = "1.95"
 anyhow = "1"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 base64 = "0.22"
-# The local time in a pasted picture's file name.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cosmic-text = "0.17.0"
 directories = "6"
-fancy-regex = "0.16.2"
+fancy-regex = "0.21.0"
 # Workspace search: the walk, the fuzzy matcher and the grep stack,
 # ripgrep's own traversal and search crates behind a small module.
 grep-matcher = "0.1"
@@ -38,9 +39,6 @@ memchr = "2.8"
 # features would drag a second resvg/usvg stack in beside Oryx's own.
 merman = { version = "=0.11.0", default-features = false, features = ["all-diagrams", "complete-svg", "math"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "rayon"] }
-# The X11 keyboard libraries, loaded before winit does, for a plain line
-# when one is missing.
-libloading = "0.8"
 # The records of the file dialog library, read to tell a dialog that could
 # not appear from a cancel; already in the tree through rfd.
 log = "0.4"
@@ -63,18 +61,32 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-fa
 tiny-skia = "0.11"
 toml = "0.8"
 ttf-parser = "0.25"
+# The direction a text reads in, asked the way the shaper asks it, for
+# the runs of a justified line; already in the tree through cosmic-text.
+unicode-bidi = "0.3.18"
 # The combining marks that belong to a word, for the caret, the double
 # click and the case key; already in the tree through resvg.
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 unicode-linebreak = "0.1"
+# The type of a script in the shaper's fallback lists; already in the
+# tree through cosmic-text.
+unicode-script = "0.5"
+# The canonical decompositions, which the face of the missing characters
+# leaves to the shaper.
+unicode-normalization = "0.1"
 ureq = { version = "3.2.1", default-features = false, features = ["native-tls", "gzip"] }
 winit = "0.30"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "rayon"] }
-lopdf = "0.44"
+# Without its default features, which bring three date libraries the
+# tests do not use.
+lopdf = { version = "0.44", default-features = false, features = ["rayon"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+# The reference the reader of a front matter is compared with. Without
+# its default feature, which brings an encoding library.
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [build-dependencies]
 ico = "0.5.0"
@@ -88,6 +100,9 @@ winreg = "0.56.0"
 # are already in the tree through winit, at the same versions. rustix
 # gives the drop thread its wait on two descriptors.
 [target.'cfg(target_os = "linux")'.dependencies]
+# The X11 keyboard libraries, loaded before winit does, for a plain line
+# when one is missing.
+libloading = "0.8"
 rustix = { version = "1.1", features = ["event"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
@@ -97,6 +112,11 @@ wayland-client = "0.31"
 # without it.
 [features]
 input-log = []
+
+# Syntect 5.3.0 with fancy-regex 0.21 under it, until syntect releases a
+# version that has it: `vendor/syntect/ORYX.md`.
+[patch.crates-io]
+syntect = { path = "vendor/syntect" }
 
 [profile.release]
 lto = true

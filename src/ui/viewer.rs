@@ -13,12 +13,15 @@ use crate::paint::painter::Painter;
 use crate::style::fonts::CODE_FAMILY;
 use crate::style::theme::Theme;
 use crate::ui::overlay::{self, Overlay, OverlayResult};
-use crate::ui::search;
+use crate::ui::parts;
 
 /// Room around the picture, in logical units.
 const MARGIN: f32 = 32.0;
 /// The band the caption sits in at the bottom.
 const CAPTION_H: f32 = 44.0;
+/// The caption's text in code, and the room at each side of it.
+const CAPTION_SIZE: f32 = 13.0;
+const CAPTION_PAD: f32 = 14.0;
 /// One wheel notch or zoom key step.
 const ZOOM_STEP: f32 = 1.25;
 /// The most a zoom reaches, eight times natural size.
@@ -383,24 +386,33 @@ impl Overlay for Viewer {
             self.pixels.height(),
             (self.zoom * 100.0).round() as u32
         );
-        let text_w = painter.measure(&caption, CODE_FAMILY, search::COUNTER_SIZE, 400);
-        let pill_w = text_w + 2.0 * search::PAD;
+        let text_w = painter.measure(&caption, CODE_FAMILY, CAPTION_SIZE, 400);
+        let pill_w = text_w + 2.0 * CAPTION_PAD;
         let pill_x = ((window.0 - pill_w) / 2.0).max(MARGIN);
-        let pill_y = window.1 - CAPTION_H + (CAPTION_H - search::BAR_HEIGHT) / 2.0;
-        painter.fill(
-            pill_x,
+        // The caption wears the look of a field at rest, as the bars
+        // over the page draw theirs.
+        let pill_y = window.1 - CAPTION_H + (CAPTION_H - parts::FIELD_H) / 2.0;
+        parts::field_box(
+            painter,
+            theme,
+            (pill_x, pill_y, pill_w, parts::FIELD_H),
+            parts::FIELD_RADIUS,
+            parts::Field::Rest,
+        );
+        let text_top = parts::centered_top_in(
+            painter,
+            CODE_FAMILY,
             pill_y,
-            pill_w,
-            search::BAR_HEIGHT,
-            search::RADIUS,
-            theme.ui.overlay_bg,
+            parts::FIELD_H,
+            CAPTION_SIZE,
+            400,
         );
         painter.text(
-            pill_x + search::PAD,
-            pill_y + 10.0 + search::TEXT_DROP,
+            pill_x + CAPTION_PAD,
+            text_top,
             &caption,
             CODE_FAMILY,
-            search::COUNTER_SIZE,
+            CAPTION_SIZE,
             400,
             theme.ui.overlay_fg,
         );

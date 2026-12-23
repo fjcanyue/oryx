@@ -5,20 +5,21 @@
 //! app's: a tab holds nothing of its document.
 //!
 //! The strip is as high as the sidebar's caption row and wears its
-//! colors, so the two hairlines join into one line across the window.
+//! look, the active tab in full color with an accent underline and the
+//! others at 60%, so the two read as one row of tabs across the window.
 
 use std::path::{Path, PathBuf};
 
 use crate::paint::painter::Painter;
 use crate::style::fonts::BODY_FAMILY;
 use crate::style::theme::Theme;
-use crate::ui::overlay::{dim, guide, hover_fill};
+use crate::ui::overlay::{dim, hover_pill, secondary};
+use crate::ui::parts::fit;
 use crate::ui::scrollbar::STRIP_WIDTH;
-use crate::ui::sidebar::fit;
 
 /// The strip's height in logical units: the sidebar caption row's
-/// (`sidebar::CAPTION_H`), so the two hairlines join.
-pub const HEIGHT: f32 = 34.0;
+/// (`parts::TABS_H`), so the two end on one line.
+pub const HEIGHT: f32 = crate::ui::parts::TABS_H;
 /// Where the first tab starts from the strip's left edge, and the room
 /// between a tab's edge and what it holds.
 const PAD: f32 = 10.0;
@@ -299,7 +300,6 @@ impl Tabs {
     ) -> bool {
         let ui = &theme.ui;
         painter.fill(x0, 0.0, width, HEIGHT, 0.0, ui.sidebar_bg);
-        painter.fill(x0, HEIGHT - 1.0, width, 1.0, 0.0, guide(ui.sidebar_fg));
         self.active = active;
         self.span = (x0, x0 + width);
         self.rects.clear();
@@ -357,6 +357,8 @@ impl Tabs {
             let is_active = Some(index) == active;
             let dot = is_active && dirty;
             let hovered = matches!(hover, Some(hit) if hit.index() == index);
+            // The tab under the pointer wears the sidebar's pointed
+            // pill; its label, like the active tab's, is in full color.
             if hovered && !is_active {
                 painter.fill(
                     from + 2.0,
@@ -364,7 +366,7 @@ impl Tabs {
                     w - 4.0,
                     HEIGHT - 8.0,
                     6.0,
-                    hover_fill(ui.sidebar_fg),
+                    hover_pill(ui.sidebar_fg),
                 );
             }
             let label = fit(
@@ -382,7 +384,7 @@ impl Tabs {
                 if is_active || hovered {
                     ui.sidebar_fg
                 } else {
-                    dim(ui.sidebar_fg)
+                    secondary(ui.sidebar_fg)
                 },
             );
             if dot {
@@ -610,10 +612,10 @@ mod tests {
             bg,
             "no underline under another tab"
         );
-        // The hairline runs under every tab, the open one's underline included.
-        let hairline = rgba(&pixmap, a0 + 30.0, HEIGHT - 0.5);
-        assert_ne!(hairline, bg);
-        assert_eq!(hairline, rgba(&pixmap, 598.0, HEIGHT - 0.5));
+        // No line of the strip's own runs under the tabs: the row ends
+        // as the sidebar's captions do, with the underline alone.
+        assert_eq!(rgba(&pixmap, a0 + 30.0, HEIGHT - 0.5), bg);
+        assert_eq!(rgba(&pixmap, 598.0, HEIGHT - 0.5), bg);
     }
 
     #[test]

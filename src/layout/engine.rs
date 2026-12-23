@@ -10,6 +10,7 @@ use cosmic_text::{Align, Attrs, Buffer, Family, Metrics, Shaping, Style, Weight}
 use crate::style::fonts::line_width;
 
 use super::metrics;
+use crate::doc::frontmatter::{web_address, FrontMatter, Piece as FrontPiece, Row as FrontRow};
 use crate::doc::images::{MediaCache, MermaidState};
 use crate::doc::mermaid;
 use crate::doc::model::{
@@ -51,6 +52,19 @@ pub struct ViewConfig {
     /// nothing moves; a wider need steps the lines right by the
     /// difference. A rendered page ignores it.
     pub gutter: f32,
+    /// The widest the text of a file of lines may be, in pixels, None
+    /// for the page's own width: the "Text width" setting, which the
+    /// app sets on a text file and in the editor of a markdown file.
+    /// A cap narrower than the text centers it (`column_geometry`). A
+    /// rendered page ignores it.
+    pub column: Option<f32>,
+    /// How high a row of text is and how far apart two blocks are. The
+    /// layout keeps them for what reads it afterwards
+    /// (`LayoutDoc::measures`).
+    pub measures: metrics::Measures,
+    /// How the front matter of a markdown file is shown. The layout
+    /// keeps it for what reads a run of the block afterwards.
+    pub front_matter: FrontMatterLook,
 }
 
 impl Default for ViewConfig {
@@ -66,6 +80,9 @@ impl Default for ViewConfig {
             direction: DirectionMode::Auto,
             print: false,
             gutter: 0.0,
+            column: None,
+            measures: metrics::Measures::STANDARD,
+            front_matter: FrontMatterLook::Table,
         }
     }
 }
@@ -91,6 +108,75 @@ impl DirectionMode {
             DirectionMode::Rtl => DirectionMode::Ltr,
             DirectionMode::Ltr => DirectionMode::Auto,
         }
+    }
+}
+
+/// How a page shows the front matter of a markdown file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrontMatterLook {
+    /// A table of the keys and their values.
+    #[default]
+    Table,
+    /// The lines of the file.
+    Text,
+    /// Nothing, for the block that is the first of the file.
+    Hidden,
+}
+
+impl FrontMatterLook {
+    pub const ALL: [FrontMatterLook; 3] = [
+        FrontMatterLook::Table,
+        FrontMatterLook::Text,
+        FrontMatterLook::Hidden,
+    ];
+
+    /// The word of the settings dialog.
+    pub fn label(self) -> &'static str {
+        match self {
+            FrontMatterLook::Table => "Table",
+            FrontMatterLook::Text => "Text",
+            FrontMatterLook::Hidden => "Hidden",
+        }
+    }
+
+    /// The word of the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            FrontMatterLook::Table => "table",
+            FrontMatterLook::Text => "text",
+            FrontMatterLook::Hidden => "hidden",
+        }
+    }
+
+    /// The look a word names.
+    pub fn named(word: &str) -> Option<FrontMatterLook> {
+        FrontMatterLook::ALL
+            .into_iter()
+            .find(|look| look.name() == word)
+    }
+
+    /// The look `by` places after this one, around at each end.
+    pub fn step(self, by: i32) -> FrontMatterLook {
+        let count = FrontMatterLook::ALL.len() as i32;
+        let at = FrontMatterLook::ALL
+            .iter()
+            .position(|look| *look == self)
+            .unwrap_or(0) as i32;
+        FrontMatterLook::ALL[(at + by).rem_euclid(count) as usize]
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FrontMatterLook {
+    /// A word the settings file does not know, or a value that is no
+    /// word, reads as the table. An error here would give each other
+    /// setting of the file its default.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = toml::Value::deserialize(deserializer)?;
+        Ok(value
+            .as_str()
+            .and_then(FrontMatterLook::named)
+            .unwrap_or_default())
     }
 }
 
@@ -133,7 +219,7 @@ pub struct TextRun {
     pub rise: f32,
     /// The height of the run's line box, by which an aligned block tells
     /// one visual line from the next. A marker's and a code line's is
-    /// 1.5 times the run's size.
+    /// the row of the run's size (`Measures::row`).
     pub line_height: f32,
     /// Id into `LayoutDoc::families`.
     pub family: u16,
@@ -166,11 +252,12 @@ fn model_span(doc: &Document, block: usize, span: usize) -> Option<&Span> {
     }
 }
 
-/// The display text a model reference slices: the span's text, or the
-/// code line's for code blocks.
+/// The display text a model reference slices: the span's text, the
+/// code line's for code blocks, or the line's for a front matter.
 fn model_text(doc: &Document, block: usize, span: usize) -> &str {
     match &doc.blocks[block].kind {
         BlockKind::CodeBlock { lines, .. } => lines.line(&doc.source, span),
+        BlockKind::Frontmatter(matter) => matter.line(&doc.source, span),
         _ => model_span(doc, block, span)
             .map(|s| s.text(&doc.source))
             .unwrap_or(""),
@@ -264,8 +351,17 @@ pub struct LayoutDoc {
     /// holds no glyphs for shapes the line's whitespace in it.
     pub code_family: String,
     pub code_size: f32,
+    /// The measures the layout was made with, set by `layout_begin`:
+    /// what takes the height of a row from a run's size reads them
+    /// here. Inside a pass the engine reads the settings instead, since
+    /// a scratch layout has the standard ones.
+    measures: metrics::Measures,
+    /// How the layout shows a front matter, set by `layout_begin`: a
+    /// value of the table can be a link, a line of the text is none.
+    front_matter: FrontMatterLook,
     /// Synthesized display text with no model home: markers, alert
-    /// titles, frontmatter lines, expanded math, placeholder alts.
+    /// titles, the commas of a front matter's list, expanded math,
+    /// placeholder alts.
     /// Append-only; side references slice it.
     pub side: String,
     /// Every placed block's recorded position, whether or not its
@@ -307,6 +403,9 @@ struct BlockEntry {
     height: DocY,
     /// Quote decoration top; NaN when the block paints no quote panel.
     deco_top: DocY,
+    /// The pad under the block's emission that its quote panel covers:
+    /// the last block of a panel has it, the others zero.
+    tail: f32,
     /// Code blocks: the line height every unwrapped line advances by,
     /// and the panel padding above the first line.
     line_height: f32,
@@ -324,9 +423,10 @@ const ENTRY_CODE: u8 = 2;
 const ENTRY_ALERT_TITLE: u8 = 4;
 
 impl BlockEntry {
-    /// The bottom of the block's own emission, decorations included.
+    /// The bottom of the block's own emission, decorations included:
+    /// under the last block of a quote's panel, the panel's pad too.
     fn bottom(&self) -> DocY {
-        self.content_y + self.height
+        self.content_y + self.height + DocY::from(self.tail)
     }
 }
 
@@ -759,11 +859,12 @@ impl BlockTable {
     }
 
     /// Backfills what only the block's tail knows: its shaped height
-    /// and, when quoted, its decoration top.
-    fn finish(&mut self, height: DocY, deco_top: DocY) {
+    /// and, when quoted, its decoration top and the pad under it.
+    fn finish(&mut self, height: DocY, deco_top: DocY, tail: f32) {
         let entry = self.entries.last_mut().expect("a block was placed");
         entry.height = height;
         entry.deco_top = deco_top;
+        entry.tail = tail;
     }
 
     /// Records a code line taller than its block's line height. The
@@ -921,6 +1022,11 @@ impl PosMarks {
 }
 
 impl LayoutDoc {
+    /// The measures the layout was made with.
+    pub fn measures(&self) -> metrics::Measures {
+        self.measures
+    }
+
     /// A run's display text. Every consumer reads through this, so the
     /// run itself is free to reference the model instead of owning a
     /// copy.
@@ -960,6 +1066,14 @@ impl LayoutDoc {
                 .find(|(block, _)| *block == run.block)
                 .map(|(_, target)| target.as_str());
         }
+        if let BlockKind::Frontmatter(matter) = &doc.blocks.get(run.block)?.kind {
+            let TextRef::Model { start, .. } = run.text else {
+                return None;
+            };
+            return (self.front_matter != FrontMatterLook::Text)
+                .then(|| matter.link_at(&doc.source, run.span, start as usize))
+                .flatten();
+        }
         model_span(doc, run.block, run.span)?.link.as_deref()
     }
 
@@ -974,7 +1088,7 @@ impl LayoutDoc {
                 let inside = x >= r.x
                     && x <= r.x + r.width
                     && y >= r.y
-                    && y <= r.y + DocY::from(metrics::LINE_HEIGHT * r.size);
+                    && y <= r.y + DocY::from(self.measures.row(r.size));
                 if !inside {
                     return None;
                 }
@@ -1227,8 +1341,7 @@ impl Buckets {
         if self.spans.len() <= b1 {
             self.spans.resize(b1 + 1, None);
         }
-        for bucket in b0..=b1 {
-            let entry = &mut self.spans[bucket];
+        for entry in &mut self.spans[b0..=b1] {
             *entry = Some(match *entry {
                 Some((first, last)) => (first.min(index), last.max(index)),
                 None => (index, index),
@@ -1266,13 +1379,12 @@ impl Buckets {
 impl LayoutDoc {
     /// Extends the index over elements appended since the last call.
     pub fn index_more(&mut self) {
+        let measures = self.measures;
         let index = &mut self.index;
         for (i, run) in self.runs.iter().enumerate().skip(index.runs.indexed) {
-            index.runs.note(
-                i,
-                run.y,
-                run.y + DocY::from(metrics::LINE_HEIGHT * run.size),
-            );
+            index
+                .runs
+                .note(i, run.y, run.y + DocY::from(measures.row(run.size)));
         }
         index.runs.indexed = self.runs.len();
         for (i, rect) in self.rects.iter().enumerate().skip(index.rects.indexed) {
@@ -1326,7 +1438,7 @@ impl LayoutDoc {
                 let inside = x >= r.x
                     && x <= r.x + r.width
                     && y >= r.y
-                    && y <= r.y + DocY::from(metrics::LINE_HEIGHT * r.size);
+                    && y <= r.y + DocY::from(self.measures.row(r.size));
                 inside.then_some(target)
             });
         run_hit.or_else(|| {
@@ -1371,7 +1483,7 @@ impl LayoutDoc {
                 let BlockKind::Summary { group, .. } = &doc.blocks[r.block].kind else {
                     return None;
                 };
-                let inside = y >= r.y && y <= r.y + DocY::from(metrics::LINE_HEIGHT * r.size);
+                let inside = y >= r.y && y <= r.y + DocY::from(self.measures.row(r.size));
                 inside.then_some(*group)
             })
     }
@@ -1482,12 +1594,55 @@ impl LayoutDoc {
         Some(entry.y..entry.bottom().max(entry.y))
     }
 
+    /// The top of the quote panel that `block` opens, a pad above the
+    /// block's first line. None for a block that goes on with the panel
+    /// of the block before it, outside a quote, and before the pass has
+    /// finished the block.
+    pub fn panel_top(&self, block: usize) -> Option<DocY> {
+        let entry = &self.table.entries[self.block_position(block)?];
+        // A block that opens its panel draws it from its own top; one
+        // that goes on draws it from inside the block before.
+        (entry.deco_top == entry.y).then_some(entry.y)
+    }
+
+    /// The end of the quote panel that `block` ends, a pad under the
+    /// block's last line. None for a block that another block of its
+    /// panel follows, outside a quote, and before the pass has finished
+    /// the block.
+    pub fn panel_end(&self, block: usize) -> Option<DocY> {
+        let entry = &self.table.entries[self.block_position(block)?];
+        (entry.tail > 0.0).then(|| entry.bottom())
+    }
+
     /// Where the first glyph of line `line` of code block `block`
     /// stands, from the block table alone: the caret's seat on a line
     /// the layout holds no glyphs for. None before the pass places the
     /// block, and for a block that is not code.
     pub fn code_line_seat(&self, block: usize, line: usize) -> Option<LineSeat> {
         self.code_seat_at(block, line, 0)
+    }
+
+    /// The rows the lines `lines` of code block `block` take, from the
+    /// top of the first to the top of the line after the last, or to
+    /// the block's end when `lines` reaches the last of its `count`
+    /// lines. None before the pass places the block, for a block that
+    /// is not code, and for no line.
+    pub fn code_rows(
+        &self,
+        block: usize,
+        lines: Range<usize>,
+        count: usize,
+    ) -> Option<Range<DocY>> {
+        if lines.is_empty() || lines.start >= count {
+            return None;
+        }
+        let top = self.code_line_seat(block, lines.start)?.y;
+        let bottom = if lines.end < count {
+            self.code_line_seat(block, lines.end)?.y
+        } else {
+            self.block_span(block)?.end
+        };
+        Some(top..bottom.max(top))
     }
 
     /// `code_line_seat` for a place inside a line: in a line longer
@@ -1509,6 +1664,14 @@ impl LayoutDoc {
             y: self.table.unit_top(position, unit),
             height: entry.line_height,
         })
+    }
+
+    /// Whether the page shows `block`, placed yet or not. A block
+    /// inside a closed details group, and the front matter the hidden
+    /// look took out, are not in the order and get no place.
+    pub fn shows(&self, doc: &Document, block: usize) -> bool {
+        block < doc.blocks.len()
+            && in_order(doc, block, self.front_matter == FrontMatterLook::Hidden)
     }
 
     /// `approx_top` for a place inside a line: in a code line longer
@@ -1620,6 +1783,9 @@ pub struct LayoutPass {
     /// Model blocks considered so far; above the order's length when
     /// folded blocks were skipped.
     covered: usize,
+    /// The front matter that is the first block of the file is not
+    /// shown: the look of the settings the pass started with.
+    hides_front: bool,
     notes_start: usize,
     has_notes: bool,
     cursor: DocY,
@@ -1692,6 +1858,12 @@ impl LayoutPass {
     /// True once every block is placed.
     pub fn is_complete(&self) -> bool {
         self.done
+    }
+
+    /// The blocks of the page in the order the pass places them: the
+    /// blocks that show, then the footnotes by their number.
+    pub fn order(&self) -> &[usize] {
+        &self.order
     }
 
     /// Whether the layout holds the rows of byte `byte` of line `line`
@@ -2065,6 +2237,10 @@ pub fn window_to(
     viewport_h: f32,
     fill_band: bool,
 ) -> bool {
+    debug_assert!(
+        lay.measures == cfg.measures,
+        "a window is filled under the measures its layout began with"
+    );
     if !lay.slides() || lay.table.entries.is_empty() {
         return false;
     }
@@ -2351,30 +2527,48 @@ pub fn layout(
     out
 }
 
+/// The left margin and the width of the text on a page
+/// `viewport_width` wide. `lines` says the page is a file of lines. Such
+/// a file keeps room for its line numbers on the left (`gutter`): the
+/// margin itself while the digits fit it, more when they do not. A
+/// `cap` narrower than its text centers the text: each margin takes
+/// half of what the cap leaves. A rendered page has neither.
+pub fn column_geometry(
+    lines: bool,
+    gutter: f32,
+    cap: Option<f32>,
+    viewport_width: f32,
+) -> (f32, f32) {
+    let right = metrics::MARGIN_RATIO * viewport_width;
+    let margin = if lines { right.max(gutter) } else { right };
+    let width = (viewport_width - margin - right).max(50.0);
+    match cap.filter(|_| lines) {
+        Some(cap) if cap < width => {
+            let cap = cap.max(50.0);
+            (margin + (width - cap) / 2.0, cap)
+        }
+        _ => (margin, width),
+    }
+}
+
 /// Starts a pass: derives the geometry and the block order.
 pub fn layout_begin(
     doc: &Document,
     cfg: &ViewConfig,
     viewport_width: f32,
 ) -> (LayoutDoc, LayoutPass) {
-    let right = metrics::MARGIN_RATIO * viewport_width;
-    // A file of lines keeps room for its line numbers on the left: the
-    // margin itself while the digits fit it, more when they do not.
-    let margin = if doc.code_file || doc.plain_file {
-        right.max(cfg.gutter)
-    } else {
-        right
-    };
+    let lines = doc.code_file || doc.plain_file;
+    let (margin, content_width) = column_geometry(lines, cfg.gutter, cfg.column, viewport_width);
     let vertical_margin = metrics::VERTICAL_MARGIN_EM * cfg.body_size * cfg.zoom;
-    let content_width = (viewport_width - margin - right).max(50.0);
 
     // Footnote definitions collect at the document end under a rule,
     // wherever the source declared them. Model indices stay untouched so
     // selection and copy keep their mapping. Blocks folded inside a
     // closed details group never enter the order; a toggle restarts the
     // pass, so visibility is fixed for its lifetime.
+    let hides_front = cfg.front_matter == FrontMatterLook::Hidden;
     let (body_order, mut note_order): (Vec<usize>, Vec<usize>) = (0..doc.blocks.len())
-        .filter(|&i| doc.block_visible(i))
+        .filter(|&i| in_order(doc, i, hides_front))
         .partition(|&i| !matches!(doc.blocks[i].kind, BlockKind::FootnoteDef { .. }));
     note_order.sort_by_key(|&i| footnote_number(&doc.blocks[i]));
     let notes_start = body_order.len();
@@ -2385,6 +2579,7 @@ pub fn layout_begin(
         order,
         position: 0,
         covered: doc.blocks.len(),
+        hides_front,
         notes_start,
         has_notes,
         cursor: 0.0,
@@ -2415,7 +2610,23 @@ pub fn layout_begin(
     let (family, size) = code_face(doc.plain_file, cfg);
     out.code_family = family.to_string();
     out.code_size = size * cfg.zoom;
+    out.measures = cfg.measures;
+    out.front_matter = cfg.front_matter;
     (out, pass)
+}
+
+/// Whether a block is the front matter the "hidden" look takes out of
+/// the page (`FrontMatter::hides`). A block between two fences further
+/// down stays, and a first block that is no list of keys too.
+fn leading_front(block: &Block) -> bool {
+    matches!(&block.kind, BlockKind::Frontmatter(matter) if matter.hides())
+}
+
+/// Whether the page shows block `index`: each details group around it
+/// is open, and it is not the front matter the hidden look takes out.
+/// The order of a pass holds these blocks and no other.
+fn in_order(doc: &Document, index: usize, hides_front: bool) -> bool {
+    doc.block_visible(index) && !(hides_front && leading_front(&doc.blocks[index]))
 }
 
 /// Extends a pass over a document that grew by appending blocks, the
@@ -2432,10 +2643,23 @@ pub fn layout_extend(doc: &Document, pass: &mut LayoutPass) -> bool {
     if doc.blocks.len() <= covered {
         return true;
     }
+    let hides_front = pass.hides_front;
     let (body, mut notes): (Vec<usize>, Vec<usize>) = (covered..doc.blocks.len())
-        .filter(|&i| doc.block_visible(i))
+        .filter(|&i| in_order(doc, i, hides_front))
         .partition(|&i| !matches!(doc.blocks[i].kind, BlockKind::FootnoteDef { .. }));
     notes.sort_by_key(|&i| footnote_number(&doc.blocks[i]));
+    // A pass that placed its last block in a quote closed the panel
+    // there, with the pad under it. An appended block that goes on
+    // with that panel cannot follow it: the caller restarts.
+    let closed = pass.open.is_none() && next_emitting(doc, &pass.order[pass.position..]).is_none();
+    if closed {
+        let appended: Vec<usize> = body.iter().chain(&notes).copied().collect();
+        let joins = next_emitting(doc, &appended)
+            .is_some_and(|next| joins_panel(pass.prev_quote_depth, pass.prev_alert, next));
+        if joins {
+            return false;
+        }
+    }
     pass.covered = doc.blocks.len();
     pass.order.extend(body);
     pass.notes_start = pass.order.len();
@@ -2458,6 +2682,10 @@ pub fn layout_more(
     pass: &mut LayoutPass,
     deadline: Option<Instant>,
 ) -> bool {
+    debug_assert!(
+        out.measures == cfg.measures,
+        "a pass is given the measures its layout began with"
+    );
     // A comic's pass is one loop over its page blocks: geometry comes
     // from stored header dimensions, nothing shapes and nothing decodes,
     // so it always completes inside any slice.
@@ -2515,6 +2743,7 @@ fn layout_comic(
                     content_y: cursor,
                     height: 0.0,
                     deco_top: DocY::NAN,
+                    tail: 0.0,
                     line_height: 0.0,
                     pad: 0.0,
                     x0: 0.0,
@@ -2587,6 +2816,7 @@ fn layout_comic(
                     }
                 },
                 deco_top: DocY::NAN,
+                tail: 0.0,
                 line_height: 0.0,
                 pad: 0.0,
                 x0: 0.0,
@@ -2745,7 +2975,7 @@ fn pool_top_up(doc: &Document, out: &mut LayoutDoc, pass: &mut LayoutPass) {
                     piece: unit.piece,
                     x0: x_base + pad,
                     size,
-                    line_height: metrics::LINE_HEIGHT * size,
+                    line_height: ctx.cfg.measures.row(size),
                     wrap_width: (avail - 2.0 * pad).max(40.0),
                     prose: doc.plain_file,
                 },
@@ -2804,21 +3034,47 @@ fn poolable(block: &Block) -> bool {
     }
 }
 
+/// Whether a block emits anything: a styled kind with no spans does
+/// not, and the pass leaves its state as it was for it.
+fn block_emits(block: &Block) -> bool {
+    match &block.kind {
+        BlockKind::Heading { spans, .. }
+        | BlockKind::Paragraph { spans }
+        | BlockKind::ListItem { spans, .. } => !spans.is_empty(),
+        _ => true,
+    }
+}
+
+/// Whether `block` goes on with the panel of the block placed before
+/// it, which was `depth` deep in a quote with the alert `alert`: both
+/// are in a quote, with the same alert. One rule for the two ends of a
+/// panel: a block opens one when it does not go on with the block
+/// before, and ends one when the block after does not go on with it.
+fn joins_panel(depth: u8, alert: Option<AlertKind>, block: &Block) -> bool {
+    depth > 0 && block.quote_depth > 0 && alert == block.alert
+}
+
+/// The block the pass places next among `order` that emits something.
+fn next_emitting<'a>(doc: &'a Document, order: &[usize]) -> Option<&'a Block> {
+    order
+        .iter()
+        .map(|&index| &doc.blocks[index])
+        .find(|block| block_emits(block))
+}
+
 /// The block's own metrics: heading level, list flag, base size. None
-/// when the block emits nothing, a styled kind with no spans.
+/// when the block emits nothing.
 fn block_metrics(block: &Block, cfg: &ViewConfig, plain: bool) -> Option<(Option<u8>, bool, f32)> {
+    if !block_emits(block) {
+        return None;
+    }
     let heading = match &block.kind {
         BlockKind::Heading { level, .. } => Some(*level),
         _ => None,
     };
     let is_list = matches!(block.kind, BlockKind::ListItem { .. });
     let base_size = match &block.kind {
-        BlockKind::Heading { spans, .. }
-        | BlockKind::Paragraph { spans }
-        | BlockKind::ListItem { spans, .. } => {
-            if spans.is_empty() {
-                return None;
-            }
+        BlockKind::Heading { .. } | BlockKind::Paragraph { .. } | BlockKind::ListItem { .. } => {
             cfg.body_size * heading.map(metrics::heading_scale).unwrap_or(1.0) * cfg.zoom
         }
         // A summary row renders its chevron even with no text.
@@ -2829,7 +3085,7 @@ fn block_metrics(block: &Block, cfg: &ViewConfig, plain: bool) -> Option<(Option
         | BlockKind::Image { .. }
         | BlockKind::MathBlock { .. }
         | BlockKind::Mermaid { .. }
-        | BlockKind::Frontmatter { .. }
+        | BlockKind::Frontmatter(_)
         | BlockKind::ChapterBreak { .. }
         | BlockKind::PageBreak => cfg.body_size * cfg.zoom,
         BlockKind::FootnoteDef { .. } => 0.85 * cfg.body_size * cfg.zoom,
@@ -2882,6 +3138,13 @@ fn block_geometry(
     };
     let avail = (content_width - quote_indent - 2.0 * quote_pad).max(40.0);
     (x_base, avail)
+}
+
+/// The pad above the first line of a quote's panel and under its last,
+/// from the body size alone: a heading that opens a quote gets the pad
+/// of a paragraph, and no line spacing moves it.
+fn quote_pad(cfg: &ViewConfig) -> f32 {
+    metrics::QUOTE_PAD * cfg.body_size * cfg.zoom
 }
 
 /// Places one step: a whole block, or one line of an open code block.
@@ -2940,7 +3203,7 @@ fn place_block(
 
     if pass.has_notes && position == pass.notes_start && !pass.first {
         let size = cfg.body_size * cfg.zoom;
-        pass.cursor += DocY::from(metrics::space_above(None, size));
+        pass.cursor += DocY::from(cfg.measures.space_above(None, size));
         out.rects.push(DecoRect::fill(
             pass.margin,
             pass.cursor,
@@ -2960,6 +3223,7 @@ fn place_block(
                 content_y: pass.cursor,
                 height: 0.0,
                 deco_top: DocY::NAN,
+                tail: 0.0,
                 line_height: 0.0,
                 pad: 0.0,
                 x0: 0.0,
@@ -2977,10 +3241,10 @@ fn place_block(
         // A plain file's rows are uniform: blank lines are real rows
         // inside the blocks, so blocks meet with no added gap.
     } else if is_list && pass.prev_is_list {
-        gap = 0.25 * base_size;
+        gap = cfg.measures.small_gap(base_size);
         pass.cursor += DocY::from(gap);
     } else {
-        gap = metrics::space_above(heading, base_size);
+        gap = cfg.measures.space_above(heading, base_size);
         pass.cursor += DocY::from(gap);
     }
     if let BlockKind::Heading { anchor, .. } = &block.kind {
@@ -3000,6 +3264,11 @@ fn place_block(
     let alert_start =
         block.alert.is_some() && (pass.prev_quote_depth == 0 || pass.prev_alert != block.alert);
     let region_top = pass.cursor;
+    // A block that opens a panel leaves the panel's pad above its
+    // lines, and above the title of an alert.
+    if block.quote_depth > 0 && !joins_panel(pass.prev_quote_depth, pass.prev_alert, block) {
+        pass.cursor += DocY::from(quote_pad(cfg));
+    }
     let mut scratch = std::mem::take(&mut pass.scratch);
     if alert_start {
         let kind = block.alert.expect("alert start has a kind");
@@ -3015,7 +3284,7 @@ fn place_block(
             &mut scratch,
         );
         out.splice(&mut scratch, pass.cursor);
-        pass.cursor += title_h + DocY::from(0.25 * base_size);
+        pass.cursor += title_h + DocY::from(cfg.measures.small_gap(base_size));
     }
     let lines = Marks {
         rects: out.rects.len(),
@@ -3050,11 +3319,8 @@ fn place_block(
             content_y: pass.cursor,
             height: 0.0,
             deco_top: DocY::NAN,
-            line_height: if is_code {
-                metrics::LINE_HEIGHT * size
-            } else {
-                0.0
-            },
+            tail: 0.0,
+            line_height: if is_code { cfg.measures.row(size) } else { 0.0 },
             pad,
             x0: x_base + pad,
             flags: if is_code { ENTRY_CODE } else { 0 }
@@ -3097,16 +3363,7 @@ fn place_block(
         pass.scratch = scratch;
         let mut ready = shaped.scratch;
         out.splice(&mut ready, pass.cursor);
-        finish_block(
-            theme,
-            cfg,
-            block,
-            frame,
-            shaped.height,
-            out,
-            pass,
-            &doc.source,
-        );
+        finish_block(theme, cfg, block, frame, shaped.height, out, pass, doc);
         settle_retention(out, pass, &counts, 0..0);
         return;
     }
@@ -3131,7 +3388,7 @@ fn place_block(
     );
     out.splice(&mut scratch, pass.cursor);
     pass.scratch = scratch;
-    finish_block(theme, cfg, block, frame, height, out, pass, &doc.source);
+    finish_block(theme, cfg, block, frame, height, out, pass, doc);
     settle_retention(out, pass, &counts, 0..0);
 }
 
@@ -3225,12 +3482,12 @@ pub(crate) fn shape_kind(
         }
         // The chapter seam: one blank body line, nothing drawn; the
         // block spacing on both sides completes the larger gap.
-        BlockKind::ChapterBreak { .. } => DocY::from(metrics::LINE_HEIGHT * base_size),
+        BlockKind::ChapterBreak { .. } => DocY::from(cfg.measures.row(base_size)),
         // A page break takes the seam's blank line. On screen a dashed
         // hairline in the rule color shows where the page ends; the
         // export draws nothing, the break itself is the paginator's.
         BlockKind::PageBreak => {
-            let height = metrics::LINE_HEIGHT * base_size;
+            let height = cfg.measures.row(base_size);
             if !cfg.print {
                 let thickness = (1.0 * cfg.zoom).max(1.0);
                 let dash = 8.0 * cfg.zoom;
@@ -3296,12 +3553,12 @@ pub(crate) fn shape_kind(
             avail,
             scratch,
         ),
-        BlockKind::Frontmatter { entries } => layout_frontmatter(
+        BlockKind::Frontmatter(matter) => layout_frontmatter(
             fonts,
             theme,
             cfg,
             source,
-            entries,
+            matter,
             block_index,
             x_base,
             0.0,
@@ -3945,7 +4202,8 @@ fn replay_position(
             avail,
             &mut scratch,
         );
-        out.splice(&mut scratch, entry.y);
+        // The title opens its panel, a pad under the panel's top.
+        out.splice(&mut scratch, entry.y + DocY::from(quote_pad(cfg)));
     }
     // The block's own lines start here, after the title of an alert it
     // opens: the alignment moves them and leaves the title.
@@ -4118,7 +4376,7 @@ fn finish_block(
     height: DocY,
     out: &mut LayoutDoc,
     pass: &mut LayoutPass,
-    source: &str,
+    doc: &Document,
 ) {
     if let Some(factor) = block.align_factor() {
         align_lines(
@@ -4138,8 +4396,9 @@ fn finish_block(
     // consecutive quoted blocks read as one. Inserted at the block's rect
     // mark to paint under the block's own rects (pills, strikes, panels).
     let mut deco_top = DocY::NAN;
+    let mut tail = 0.0;
     if block.quote_depth > 0 {
-        let continues = pass.prev_quote_depth > 0 && pass.prev_alert == block.alert;
+        let continues = joins_panel(pass.prev_quote_depth, pass.prev_alert, block);
         // The previous block's trailing space belongs to the region
         // too, plus one pixel of overlap into its panel: rasterization
         // rounds abutting edges independently and a shared fractional
@@ -4150,6 +4409,15 @@ fn finish_block(
             frame.region_top
         };
         deco_top = top;
+        // The last block of a panel has the panel's pad under its
+        // lines: the block the pass places next does not go on with
+        // the panel, or the page ends here. The pass's position is
+        // already that next block's.
+        let goes_on = next_emitting(doc, &pass.order[pass.position..])
+            .is_some_and(|next| joins_panel(block.quote_depth, block.alert, next));
+        if !goes_on {
+            tail = quote_pad(cfg);
+        }
         let decoration = quote_decoration(
             theme,
             cfg,
@@ -4157,20 +4425,20 @@ fn finish_block(
             pass.margin,
             pass.content_width,
             top,
-            pass.cursor + height,
-            source,
+            pass.cursor + height + DocY::from(tail),
+            &doc.source,
         );
         out.rects
             .splice(frame.marks.rects..frame.marks.rects, decoration);
     }
-    out.table.finish(height, deco_top);
+    out.table.finish(height, deco_top, tail);
 
     let below = if pass.plain {
         0.0
     } else {
-        metrics::space_below(frame.base_size)
+        cfg.measures.space_below(frame.base_size)
     };
-    pass.cursor += height + DocY::from(below);
+    pass.cursor += height + DocY::from(tail) + DocY::from(below);
     pass.prev_quote_depth = block.quote_depth;
     pass.prev_alert = block.alert;
     pass.prev_is_list = frame.is_list;
@@ -4294,7 +4562,7 @@ fn open_code(
     pass: &LayoutPass,
 ) -> OpenCode {
     let size = code_face(plain, cfg).1 * cfg.zoom;
-    let line_height = metrics::LINE_HEIGHT * size;
+    let line_height = cfg.measures.row(size);
     let pad = if framed {
         metrics::CODE_PAD * cfg.zoom
     } else {
@@ -4371,16 +4639,7 @@ fn place_code_line(
     let units = out.table.unit_of(open.position, lines.len());
     if open.unit >= units {
         let height = open.line_top() - open.y0 + DocY::from(open.pad);
-        finish_block(
-            theme,
-            cfg,
-            block,
-            open.frame,
-            height,
-            out,
-            pass,
-            &doc.source,
-        );
+        finish_block(theme, cfg, block, open.frame, height, out, pass, doc);
         let kept = open.kept.unwrap_or(0..0);
         settle_retention(out, pass, &open.counts, kept);
         return;
@@ -4722,7 +4981,7 @@ fn shape_block_lines(
     first_line_only: bool,
     out: &mut LayoutDoc,
 ) -> DocY {
-    let line_height = metrics::LINE_HEIGHT * base.size;
+    let line_height = cfg.measures.row(base.size);
     // Spans expand into pieces at this point only. Math literals expand
     // into sup/sub script segments with synthesized text (the model
     // keeps the raw TeX, so the pieces are non-model and land in the
@@ -5302,7 +5561,7 @@ fn layout_summary(
     scratch: &mut LayoutDoc,
 ) -> DocY {
     let size = cfg.body_size * cfg.zoom;
-    let line_height = metrics::LINE_HEIGHT * size;
+    let line_height = cfg.measures.row(size);
     let indent = metrics::INDENT * cfg.zoom;
     let text_x = x0 + indent;
     let text_w = (avail - indent).max(40.0);
@@ -5343,7 +5602,7 @@ fn layout_list_item(
     out: &mut LayoutDoc,
 ) -> DocY {
     let size = cfg.body_size * cfg.zoom;
-    let line_height = metrics::LINE_HEIGHT * size;
+    let line_height = cfg.measures.row(size);
     let indent = metrics::INDENT * cfg.zoom * (depth as f32 + 1.0);
     // An RTL item mirrors: the text column keeps the left edge and
     // steps its right edge in, and the marker sits in the right gutter.
@@ -5477,9 +5736,9 @@ fn layout_table(
     };
     let cfg = &cell_cfg;
     let size = cfg.body_size * cfg.zoom;
-    let line_height = metrics::LINE_HEIGHT * size;
+    let line_height = cfg.measures.row(size);
     let pad = 8.0 * cfg.zoom;
-    let vpad = 6.0 * cfg.zoom;
+    let vpad = cfg.measures.cell_pad(cfg.zoom);
     let ncols = header
         .len()
         .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
@@ -6332,14 +6591,23 @@ pub(crate) fn alert_color(theme: &Theme, kind: AlertKind) -> Rgba {
     }
 }
 
-/// Frontmatter panel: dim key-value lines on `frontmatter_bg`.
+/// The key column of a front matter's table: 40% of the panel at most.
+const FRONT_KEY_SHARE: f32 = 0.4;
+/// The space between the two columns of the table, in ems of its text.
+const FRONT_GAP_EM: f32 = 1.5;
+/// How far a nested key is set in from the key it is under, in ems.
+const FRONT_INDENT_EM: f32 = 1.25;
+
+/// The front matter's panel on `frontmatter_bg`: a table of the keys
+/// and their values, or the lines of the file when the look is the
+/// text or when the block is not a list of keys.
 #[allow(clippy::too_many_arguments)]
 fn layout_frontmatter(
     fonts: &mut FontStore,
     theme: &Theme,
     cfg: &ViewConfig,
     source: &str,
-    entries: &[(String, String)],
+    matter: &FrontMatter,
     block_index: usize,
     x0: f32,
     y0: DocY,
@@ -6348,41 +6616,41 @@ fn layout_frontmatter(
 ) -> DocY {
     let pad = 12.0 * cfg.zoom;
     let radius = metrics::CORNER_RADIUS * cfg.zoom;
-    let mut spans = Vec::new();
-    for (index, (key, value)) in entries.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::plain("\n"));
-        }
-        spans.push(Span::plain(format!("{key}: {value}")));
-    }
-    let base = BlockStyle {
-        size: 0.85 * cfg.body_size * cfg.zoom,
-        color: theme.blocks.frontmatter_fg,
-        bold: false,
-        block_index,
-        justify: false,
-        align: None,
-    };
-    let runs_mark = out.runs.len();
     let rects_mark = out.rects.len();
-    let text_h = shape_block(
-        fonts,
-        theme,
-        cfg,
-        source,
-        &spans,
-        false,
-        &base,
-        x0 + pad,
-        y0 + DocY::from(pad),
-        avail - 2.0 * pad,
-        out,
-    );
-    // Selection addresses frontmatter by entry; the synthesized list
-    // interleaves newline spans, so the entry is half the span index.
-    for run in &mut out.runs[runs_mark..] {
-        run.span /= 2;
-    }
+    // The hidden look takes the first block of a file out of the page;
+    // a block further down is shown as the table.
+    let rows = match cfg.front_matter {
+        FrontMatterLook::Text => None,
+        FrontMatterLook::Table | FrontMatterLook::Hidden => matter.rows(),
+    };
+    let (x, y, width) = (x0 + pad, y0 + DocY::from(pad), avail - 2.0 * pad);
+    let text_h = match rows {
+        Some(rows) => front_table(
+            fonts,
+            theme,
+            cfg,
+            source,
+            matter,
+            rows,
+            block_index,
+            x,
+            y,
+            width,
+            out,
+        ),
+        None => front_lines(
+            fonts,
+            theme,
+            cfg,
+            source,
+            matter,
+            block_index,
+            x,
+            y,
+            width,
+            out,
+        ),
+    };
     let box_h = text_h + DocY::from(2.0 * pad);
     out.rects.splice(
         rects_mark..rects_mark,
@@ -6397,37 +6665,293 @@ fn layout_frontmatter(
     box_h
 }
 
+/// The style of a front matter's text, in `color`.
+fn front_style(cfg: &ViewConfig, color: Rgba, block_index: usize) -> BlockStyle {
+    BlockStyle {
+        size: 0.85 * cfg.body_size * cfg.zoom,
+        color,
+        bold: false,
+        block_index,
+        justify: false,
+        align: None,
+    }
+}
+
+/// The lines of a front matter as the file has them, in the faint
+/// color. A run is a slice of its line.
+#[allow(clippy::too_many_arguments)]
+fn front_lines(
+    fonts: &mut FontStore,
+    theme: &Theme,
+    cfg: &ViewConfig,
+    source: &str,
+    matter: &FrontMatter,
+    block_index: usize,
+    x: f32,
+    y: DocY,
+    width: f32,
+    out: &mut LayoutDoc,
+) -> DocY {
+    let mut spans = Vec::new();
+    for index in 0..matter.len() {
+        if index > 0 {
+            spans.push(Span::plain("\n"));
+        }
+        spans.push(Span::plain(matter.line(source, index)));
+    }
+    let base = front_style(cfg, theme.blocks.frontmatter_fg, block_index);
+    let mark = out.runs.len();
+    let height = shape_block(
+        fonts, theme, cfg, source, &spans, true, &base, x, y, width, out,
+    );
+    // The spans are a line then a break, in turn: a run's line is half
+    // the number of its span.
+    for run in &mut out.runs[mark..] {
+        run.span /= 2;
+    }
+    height
+}
+
+/// A front matter as a table: a row per key, the key in the faint
+/// color at the left, its value in the text color at the right, a
+/// nested key set in under its key. Returns the height.
+#[allow(clippy::too_many_arguments)]
+fn front_table(
+    fonts: &mut FontStore,
+    theme: &Theme,
+    cfg: &ViewConfig,
+    source: &str,
+    matter: &FrontMatter,
+    rows: &[FrontRow],
+    block_index: usize,
+    x: f32,
+    y: DocY,
+    width: f32,
+    out: &mut LayoutDoc,
+) -> DocY {
+    // The keys are at the left whatever direction the file forces, as
+    // the columns of a table keep their order.
+    let cell_cfg = ViewConfig {
+        direction: DirectionMode::Auto,
+        ..cfg.clone()
+    };
+    let cfg = &cell_cfg;
+    let key_style = front_style(cfg, theme.blocks.frontmatter_fg, block_index);
+    let value_style = front_style(cfg, theme.text.body, block_index);
+    let size = key_style.size;
+    let step = FRONT_INDENT_EM * size;
+    let inset = |row: &FrontRow| f32::from(row.depth) * step;
+    let mut widest = 0.0f32;
+    for row in rows {
+        let mut alone = LayoutDoc::default();
+        front_cell(
+            fonts,
+            theme,
+            cfg,
+            source,
+            matter,
+            std::slice::from_ref(&row.key),
+            false,
+            false,
+            &key_style,
+            0.0,
+            0.0,
+            100_000.0,
+            &mut alone,
+        );
+        widest = widest.max(cell_right_edge(&alone) + inset(row));
+    }
+    // One pixel of slack, as a table's column has: a key shaped alone
+    // and a key shaped in its column can differ by a font's fallback.
+    let key_w = (widest.ceil() + 1.0).min(FRONT_KEY_SHARE * width);
+    let value_x = key_w + FRONT_GAP_EM * size;
+    let value_w = (width - value_x).max(20.0);
+    let between = DocY::from(cfg.measures.small_gap(size));
+    let line = DocY::from(cfg.measures.row(size));
+    let mut top = y;
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            top += between;
+        }
+        let key_h = front_cell(
+            fonts,
+            theme,
+            cfg,
+            source,
+            matter,
+            std::slice::from_ref(&row.key),
+            false,
+            false,
+            &key_style,
+            x + inset(row),
+            top,
+            (key_w - inset(row)).max(20.0),
+            out,
+        );
+        let value_h = front_cell(
+            fonts,
+            theme,
+            cfg,
+            source,
+            matter,
+            &row.value,
+            row.stacked(),
+            !row.stacked(),
+            &value_style,
+            x + value_x,
+            top,
+            value_w,
+            out,
+        );
+        let height = key_h.max(value_h).max(line);
+        // A page break of the export does not cut a row that fits a
+        // page, as it does not cut a table's.
+        out.table_rows.push(TableRow {
+            block: block_index,
+            top,
+            bottom: top + height,
+        });
+        top += height;
+    }
+    top - y
+}
+
+/// Shapes pieces of a front matter's lines as one cell at (`x`, `y`):
+/// one under the other when `stacked`, else on one line with a comma
+/// between two of them. A run of a piece is a slice of its line in the
+/// file, addressed as the lines of the block are, so a place in the
+/// table is a place in the file. A comma is the layout's own text.
+/// With `links`, a piece that is a web address is in the link's color
+/// (`LayoutDoc::run_link` answers it). Returns the height.
+#[allow(clippy::too_many_arguments)]
+fn front_cell(
+    fonts: &mut FontStore,
+    theme: &Theme,
+    cfg: &ViewConfig,
+    source: &str,
+    matter: &FrontMatter,
+    pieces: &[FrontPiece],
+    stacked: bool,
+    links: bool,
+    base: &BlockStyle,
+    x: f32,
+    y: DocY,
+    width: f32,
+    out: &mut LayoutDoc,
+) -> DocY {
+    if pieces.is_empty() {
+        return 0.0;
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    // The piece each span shows, none for a break or a comma.
+    let mut shown: Vec<Option<&FrontPiece>> = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::plain(if stacked { "\n" } else { ", " }));
+            shown.push(None);
+        }
+        let text = matter.text(source, piece);
+        let mut span = Span::plain(text);
+        if links && web_address(text) {
+            span.link = Some(text.to_string());
+        }
+        spans.push(span);
+        shown.push(Some(piece));
+    }
+    let mark = out.runs.len();
+    let height = shape_block(
+        fonts, theme, cfg, source, &spans, true, base, x, y, width, out,
+    );
+    for index in mark..out.runs.len() {
+        let span = out.runs[index].span;
+        let TextRef::Model { start, len } = out.runs[index].text else {
+            continue;
+        };
+        match shown.get(span).copied().flatten() {
+            Some(piece) => {
+                out.runs[index].text = TextRef::Model {
+                    start: start + piece.range.start,
+                    len,
+                };
+                out.runs[index].span = piece.line as usize;
+            }
+            None => {
+                let comma = &spans[span].text(source)[start as usize..(start + len) as usize];
+                out.runs[index].text = out.side_ref(comma);
+                out.runs[index].span = usize::MAX;
+            }
+        }
+    }
+    height
+}
+
 /// Block math: the literal centered in a flush panel on the code
 /// background, scripts rendered like inline math.
 #[allow(clippy::too_many_arguments)]
 /// noad's font handle: the embedded STIX face answers every metric and
-/// glyph question, and the code face's fixed advance measures the literal
-/// boxes the engine renders itself as fallback runs.
-struct OryxMathFont {
+/// glyph question, and the layout's shaper measures the literals the
+/// engine renders itself as runs, each in the family of its kind and
+/// its script (`literal_family`). A literal so takes the width it is
+/// drawn at, whichever face the family or the system gives its
+/// characters.
+struct OryxMathFont<'a> {
     stix: noad::font::TtfMathFont<'static>,
-    /// The code face's advance as a fraction of its em; Courier Prime is
-    /// monospace, so one number measures any literal.
-    literal_em: f32,
+    fonts: std::cell::RefCell<&'a mut FontStore>,
+    cfg: &'a ViewConfig,
+    /// The literals as the shaper placed them when they were measured.
+    /// `emit_math_layout` makes their runs from these, so a literal is
+    /// shaped once: shaping a text of the system's fonts is the cost
+    /// of a formula that holds one.
+    shaped: std::cell::RefCell<ShapedLiterals>,
 }
 
-impl OryxMathFont {
-    fn new() -> OryxMathFont {
+/// The lines of the literals of one formula, by kind, size and text.
+type ShapedLiterals =
+    std::collections::HashMap<(noad::font::LiteralKind, u32, String), Vec<SideLine>>;
+
+impl<'a> OryxMathFont<'a> {
+    fn new(fonts: &'a mut FontStore, cfg: &'a ViewConfig) -> OryxMathFont<'a> {
         let stix = noad::font::TtfMathFont::from_bytes(crate::style::fonts::MATH_FONT)
             .expect("the embedded math face parses and carries MATH");
-        let face = ttf_parser::Face::parse(crate::style::fonts::CODE_REGULAR, 0)
-            .expect("the embedded code face parses");
-        let advance = face
-            .glyph_index('x')
-            .and_then(|g| face.glyph_hor_advance(g))
-            .unwrap_or(600);
         OryxMathFont {
             stix,
-            literal_em: f32::from(advance) / f32::from(face.units_per_em()),
+            fonts: std::cell::RefCell::new(fonts),
+            cfg,
+            shaped: std::cell::RefCell::default(),
         }
     }
 }
 
-impl noad::MathFont for OryxMathFont {
+/// Lays out a formula, and answers with it the literals as the shaper
+/// placed them, for `emit_math_layout`.
+fn layout_formula(
+    fonts: &mut FontStore,
+    cfg: &ViewConfig,
+    tex: &str,
+    style: noad::layout::MathStyle,
+    size: f32,
+) -> (noad::layout::MathLayout, ShapedLiterals) {
+    let font = OryxMathFont::new(fonts, cfg);
+    let m = noad::layout::layout(tex, style, size, &font);
+    (m, font.shaped.into_inner())
+}
+
+/// The family a literal of a formula is drawn in. TeX shown as written
+/// is in the code family. Text the math font lacks is the formula's own
+/// text: Arabic and Hebrew in their designated faces, as on the page,
+/// any other text in the body family, the document's font. A literal is
+/// one run in one family, so a text that holds both scripts takes the
+/// face of the first.
+fn literal_family<'a>(cfg: &'a ViewConfig, kind: noad::font::LiteralKind, text: &str) -> &'a str {
+    match kind {
+        noad::font::LiteralKind::Source => &cfg.code_family,
+        noad::font::LiteralKind::Text => {
+            crate::style::fonts::script_family(text).unwrap_or(&cfg.body_family)
+        }
+    }
+}
+
+impl noad::MathFont for OryxMathFont<'_> {
     fn units_per_em(&self) -> f32 {
         self.stix.units_per_em()
     }
@@ -6464,21 +6988,32 @@ impl noad::MathFont for OryxMathFont {
     fn kern(&self, glyph: noad::font::GlyphId, corner: noad::font::Corner, height: f32) -> f32 {
         self.stix.kern(glyph, corner, height)
     }
-    fn measure_literal(&self, text: &str, size: f32) -> f32 {
-        text.chars().count() as f32 * self.literal_em * size
+    fn measure_literal(&self, text: &str, kind: noad::font::LiteralKind, size: f32) -> f32 {
+        let mut shaped = self.shaped.borrow_mut();
+        let lines = shaped
+            .entry((kind, size.to_bits(), text.to_string()))
+            .or_insert_with(|| {
+                let mut fonts = self.fonts.borrow_mut();
+                let family = literal_family(self.cfg, kind, text);
+                side_text_lines(&mut fonts, self.cfg, family, text, size)
+            });
+        widest(lines)
     }
 }
 
-/// Emits a laid-out equation into the document at `x` with its baseline at
-/// `baseline`: glyphs into the math vector in their color or the foreground ink, rules as
-/// filled rects, and literal fallbacks as code-family runs in the theme's
-/// math color, which is that role's job under rendered math.
+/// Emits a laid-out equation into the document at `x` with its baseline
+/// at `baseline`: glyphs into the math vector in their color or the
+/// foreground ink, rules as filled rects, and literals as runs in their
+/// family (`literal_family`). TeX shown as written is in the theme's
+/// math color, which is that role's job under rendered math. Text the
+/// math font lacks is in the ink, or in the color the formula gave it.
 #[allow(clippy::too_many_arguments)]
 fn emit_math_layout(
     fonts: &mut FontStore,
     theme: &Theme,
     cfg: &ViewConfig,
     m: &noad::layout::MathLayout,
+    shaped: &ShapedLiterals,
     x: f32,
     baseline: DocY,
     block_index: usize,
@@ -6525,15 +7060,18 @@ fn emit_math_layout(
         );
     }
     for lit in &m.literals {
-        let (runs, _) = shape_side_text(
-            fonts,
-            cfg,
-            &cfg.code_family.clone(),
-            &lit.text,
-            lit.size,
-            theme.text.math,
-            out,
-        );
+        let ink = match lit.kind {
+            noad::font::LiteralKind::Source => theme.text.math,
+            noad::font::LiteralKind::Text => color(lit.color),
+        };
+        let family = literal_family(cfg, lit.kind, &lit.text);
+        // The lines the measure shaped. A formula reduced to its column
+        // has its literals at another size: those are shaped again.
+        let key = (lit.kind, lit.size.to_bits(), lit.text.clone());
+        let (runs, _) = match shaped.get(&key) {
+            Some(lines) => side_text_runs(lines, cfg, family, &lit.text, lit.size, ink, out),
+            None => shape_side_text(fonts, cfg, family, &lit.text, lit.size, ink, out),
+        };
         for mut run in runs {
             let dy = (baseline + DocY::from(lit.y)) - run.baseline;
             run.x += x + lit.x;
@@ -6557,9 +7095,9 @@ fn layout_math_block(
     avail: f32,
     out: &mut LayoutDoc,
 ) -> DocY {
-    let font = OryxMathFont::new();
     let size = cfg.body_size * cfg.zoom;
-    let mut m = noad::layout::layout(tex.trim(), noad::layout::MathStyle::Display, size, &font);
+    let display = noad::layout::MathStyle::Display;
+    let (mut m, shaped) = layout_formula(fonts, cfg, tex.trim(), display, size);
     // A display equation wider than the column shrinks uniformly to fit,
     // down to the half-size floor; past the floor it overflows and the
     // surface edge clips it.
@@ -6569,8 +7107,18 @@ fn layout_math_block(
     }
     let x = x0 + ((avail - m.width) / 2.0).max(0.0);
     let baseline = y0 + DocY::from(m.ascent);
-    emit_math_layout(fonts, theme, cfg, &m, x, baseline, block_index, out);
-    DocY::from((m.ascent + m.descent).max(metrics::LINE_HEIGHT * size))
+    emit_math_layout(
+        fonts,
+        theme,
+        cfg,
+        &m,
+        &shaped,
+        x,
+        baseline,
+        block_index,
+        out,
+    );
+    DocY::from((m.ascent + m.descent).max(cfg.measures.row(size)))
 }
 
 /// Scales flat math geometry uniformly. Layout is linear in the em size,
@@ -6713,7 +7261,7 @@ fn layout_footnote_def(
             out,
         )
     };
-    text_h.max(DocY::from(metrics::LINE_HEIGHT * base_size))
+    text_h.max(DocY::from(cfg.measures.row(base_size)))
 }
 
 /// Chooses between plain shaping and mixed text-and-image flow.
@@ -6811,21 +7359,22 @@ fn chunk_metrics(runs: &[TextRun], x0: f32, y: DocY) -> (DocY, f32, DocY) {
     (last_top, end_x, last_base)
 }
 
-/// Lays out the text chunk after an equation on an open line. The chunk
-/// is shaped in the room left, first visual line only, and that line
-/// joins the open line as shaped, so a justified paragraph stretches it
-/// to the margin. The remainder is shaped again at the full width, from
+/// Lays out the text chunk after a box, an equation or a picture, on an
+/// open line with a baseline. The chunk holds no hard break. It is
+/// shaped in the room left, first visual line only, and that line joins
+/// the open line as shaped, so a justified paragraph stretches it to
+/// the margin. The remainder is shaped again at the full width, from
 /// the first word after the cut, the model offsets of the cut span
 /// shifted by the bytes skipped, so selection and copy stay exact. The
 /// chunk starts a new line whole, from its first word, when no word
 /// fits, when the first word fits only without the blank before it,
 /// when the first line would end inside a word, or when the chunk reads
 /// right to left: shaped alone, such a line is laid out right to left
-/// and lands over the text before the equation. Answers the
+/// and lands over the text before the box. Answers the
 /// remainder's marks and height; marks at the end of the runs mean the
 /// whole chunk joined the line.
 #[allow(clippy::too_many_arguments)]
-fn split_after_equation(
+fn split_after_box(
     fonts: &mut FontStore,
     theme: &Theme,
     cfg: &ViewConfig,
@@ -6997,11 +7546,12 @@ fn cut_at_a_break(
 }
 
 /// Closes the flow's open line: a row of its own, whose height the flow
-/// books when the line closes, moves the pen below it.
-fn close_line(line: &mut Option<FlowLine>, y: &mut DocY, size: f32) {
+/// books when the line closes, moves the pen below it, `under` further
+/// (`Measures::small_gap`).
+fn close_line(line: &mut Option<FlowLine>, y: &mut DocY, under: f32) {
     if let Some(l) = line.take() {
         if l.row {
-            *y = l.top + l.height + DocY::from(0.25 * size);
+            *y = l.top + l.height + DocY::from(under);
         }
     }
 }
@@ -7011,12 +7561,12 @@ fn close_line(line: &mut Option<FlowLine>, y: &mut DocY, size: f32) {
 fn hard_break(
     line: &mut Option<FlowLine>,
     y: &mut DocY,
-    size: f32,
+    under: f32,
     line_height: f32,
     broke: &mut bool,
 ) {
     if line.is_some() {
-        close_line(line, y, size);
+        close_line(line, y, under);
     } else if *broke {
         *y += DocY::from(line_height);
     }
@@ -7035,9 +7585,11 @@ fn align_factor(align: Option<Align>) -> f32 {
 
 /// Text with inline images or equations. Text shapes normally; an image
 /// or equation joins the last text line when it fits there, otherwise it
-/// opens its own row. A one-line text chunk that follows an equation on an
-/// open line merges back onto that line, so a sentence flows around its
-/// math; longer continuations start below.
+/// opens its own row. The text that follows a box on an open line with a
+/// baseline goes on from the box, so a sentence flows around its math and
+/// its small pictures: the words that fit join the line and the rest
+/// starts below (`split_after_box`). A picture alone on its row has no
+/// baseline, and the text after it starts a line under it.
 #[allow(clippy::too_many_arguments)]
 fn layout_flow(
     fonts: &mut FontStore,
@@ -7052,8 +7604,10 @@ fn layout_flow(
     avail: f32,
     out: &mut LayoutDoc,
 ) -> DocY {
-    let line_height = metrics::LINE_HEIGHT * base.size;
+    let line_height = cfg.measures.row(base.size);
     let gap = 8.0 * cfg.zoom;
+    // The space under a row of its own, a formula's or a picture's.
+    let under = cfg.measures.small_gap(base.size);
     let mut y = y0;
     let mut line: Option<FlowLine> = None;
     // The last thing the flow met was a hard break: the next one in a
@@ -7069,14 +7623,23 @@ fn layout_flow(
             // A hard break that opens a piece of text is the flow's own:
             // it closes the open line, so the text after it starts a line
             // below at the margin and is no part of a formula's line.
-            hard_break(&mut line, &mut y, base.size, line_height, &mut broke);
+            hard_break(&mut line, &mut y, under, line_height, &mut broke);
             i += 1;
         } else if spans[i].image.is_none() && !spans[i].math {
             // The text chunk up to the next image or equation, masked into
             // a full-length span list so run span indices keep mapping to
             // the model.
             let start = i;
-            while i < spans.len() && spans[i].image.is_none() && !spans[i].math {
+            // An open line with a baseline is the line of the box before
+            // the chunk. The chunk then ends at its first hard break,
+            // which the flow takes itself: the split skips the blanks
+            // after its cut, and a break is a blank for it.
+            let on_line = line.as_ref().is_some_and(|l| l.baseline.is_some());
+            while i < spans.len()
+                && spans[i].image.is_none()
+                && !spans[i].math
+                && !(on_line && is_break(&spans[i]))
+            {
                 i += 1;
             }
             // A hard break closes the open line: the next box starts a
@@ -7088,7 +7651,7 @@ fn layout_flow(
             {
                 let breaks = spans[start..i].iter().filter(|s| is_break(s)).count();
                 for _ in 0..breaks {
-                    hard_break(&mut line, &mut y, base.size, line_height, &mut broke);
+                    hard_break(&mut line, &mut y, under, line_height, &mut broke);
                 }
                 if breaks > 0 {
                 } else if let Some(l) = line.as_mut() {
@@ -7114,121 +7677,88 @@ fn layout_flow(
                 .collect();
             let runs_mark = out.runs.len();
             let rects_mark = out.rects.len();
-            // After an equation on an open text line, the split lays the
-            // chunk out: the words that fit join the line, and the rest
-            // flows below from its first word.
-            let after_equation = start > 0
-                && spans[start - 1].math
-                && line.as_ref().is_some_and(|l| l.baseline.is_some());
-            let (h, runs_mark, rects_mark, merged) = if after_equation {
+            // After a box on an open line with a baseline, the split lays
+            // the chunk out: the words that fit join the line, and the
+            // rest flows below from its first word. Under a picture alone
+            // on its row, which has no baseline, the chunk starts a line.
+            let (h, runs_mark, rects_mark) = if on_line {
                 let l = line.as_mut().expect("an open line with a baseline");
-                let (rm, rcm, rh) = split_after_equation(
+                let (rm, rcm, rh) = split_after_box(
                     fonts, theme, cfg, source, &masked, start, i, l, base, x0, y, avail, runs_mark,
                     rects_mark, out,
                 );
                 if out.runs.len() == rm {
-                    // The whole chunk joined the line, which stays open
-                    // unless the chunk ended with a hard break.
+                    // The whole chunk joined the line, which stays open.
                     broke = false;
-                    if ends_with_break {
-                        hard_break(&mut line, &mut y, base.size, line_height, &mut broke);
-                    }
                     continue;
                 }
-                (rh, rm, rcm, false)
+                (rh, rm, rcm)
             } else {
                 let h = shape_block(
                     fonts, theme, cfg, source, &masked, true, base, x0, y, avail, out,
                 );
-                let (_, end_x, last_base) = chunk_metrics(&out.runs[runs_mark..], x0, y);
-                let single_line = h <= DocY::from(1.5 * line_height);
-                let merged = if let Some(l) = line.as_mut() {
-                    let fits = l.end_x + (end_x - x0) <= x0 + avail;
-                    match l.baseline {
-                        Some(lb) if single_line && fits => {
-                            let dx = l.end_x - x0;
-                            let dy = lb - last_base;
-                            for run in &mut out.runs[runs_mark..] {
-                                run.x += dx;
-                                run.y += dy;
-                                run.baseline += dy;
-                            }
-                            for rect in &mut out.rects[rects_mark..] {
-                                rect.x += dx;
-                                rect.y += dy;
-                            }
-                            l.end_x += end_x - x0;
-                            true
-                        }
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                (h, runs_mark, rects_mark, merged)
+                (h, runs_mark, rects_mark)
             };
             let (mut last_top, end_x, mut last_base) = chunk_metrics(&out.runs[runs_mark..], x0, y);
-            if !merged {
-                if let Some(l) = line.take() {
-                    if l.row {
-                        let below = l.top + l.height + DocY::from(0.25 * base.size);
-                        if below > y {
-                            // The chunk shaped over the open row; it moves
-                            // below, and the line metrics move with it so
-                            // the next box joins the real line, not a stale
-                            // baseline over the row.
-                            let dy = below - y;
-                            for run in &mut out.runs[runs_mark..] {
-                                run.y += dy;
-                                run.baseline += dy;
-                            }
-                            for rect in &mut out.rects[rects_mark..] {
-                                rect.y += dy;
-                            }
-                            last_top += dy;
-                            last_base += dy;
-                            y = below;
+            if let Some(l) = line.take() {
+                if l.row {
+                    let below = l.top + l.height + DocY::from(under);
+                    if below > y {
+                        // The chunk shaped over the open row; it moves
+                        // below, and the line metrics move with it so
+                        // the next box joins the real line, not a stale
+                        // baseline over the row.
+                        let dy = below - y;
+                        for run in &mut out.runs[runs_mark..] {
+                            run.y += dy;
+                            run.baseline += dy;
                         }
+                        for rect in &mut out.rects[rects_mark..] {
+                            rect.y += dy;
+                        }
+                        last_top += dy;
+                        last_base += dy;
+                        y = below;
                     }
                 }
-                y += h;
-                // The open line is the chunk's last visual line; raised
-                // marks like footnote references sit within half a size
-                // of its top.
-                let line_runs = (runs_mark..out.runs.len())
-                    .find(|&r| out.runs[r].y >= last_top - DocY::from(0.5 * base.size))
-                    .unwrap_or(runs_mark);
-                let line_rects = (rects_mark..out.rects.len())
-                    .find(|&r| out.rects[r].y >= last_top - DocY::from(0.5 * base.size))
-                    .unwrap_or(out.rects.len());
-                line = Some(FlowLine {
-                    top: last_top,
-                    height: DocY::from(line_height),
-                    end_x,
-                    baseline: Some(last_base),
-                    row: false,
-                    marks: LineMarks {
-                        runs: line_runs,
-                        rects: line_rects,
-                        images: out.images.len(),
-                        math: out.math_glyphs.len(),
-                    },
-                });
             }
+            y += h;
+            // The open line is the chunk's last visual line; raised
+            // marks like footnote references sit within half a size
+            // of its top.
+            let line_runs = (runs_mark..out.runs.len())
+                .find(|&r| out.runs[r].y >= last_top - DocY::from(0.5 * base.size))
+                .unwrap_or(runs_mark);
+            let line_rects = (rects_mark..out.rects.len())
+                .find(|&r| out.rects[r].y >= last_top - DocY::from(0.5 * base.size))
+                .unwrap_or(out.rects.len());
+            line = Some(FlowLine {
+                top: last_top,
+                height: DocY::from(line_height),
+                end_x,
+                baseline: Some(last_base),
+                row: false,
+                marks: LineMarks {
+                    runs: line_runs,
+                    rects: line_rects,
+                    images: out.images.len(),
+                    math: out.math_glyphs.len(),
+                },
+            });
             broke = false;
             if ends_with_break {
-                hard_break(&mut line, &mut y, base.size, line_height, &mut broke);
+                hard_break(&mut line, &mut y, under, line_height, &mut broke);
             }
         } else if spans[i].math {
             broke = false;
             let span = &spans[i];
-            let font = OryxMathFont::new();
             let style = if span.display {
                 noad::layout::MathStyle::Display
             } else {
                 noad::layout::MathStyle::Text
             };
-            let mut m = noad::layout::layout(span.text(source).trim(), style, base.size, &font);
+            let tex = span.text(source).trim();
+            let (mut m, shaped) = layout_formula(fonts, cfg, tex, style, base.size);
             // A formula wider than the width at hand (a table cell, a
             // narrow column) shrinks into it, down to the half-size floor,
             // as a display block wider than the column does; past the
@@ -7263,7 +7793,17 @@ fn layout_flow(
                 }
                 let lb = lb + dy;
                 l.end_x += space;
-                emit_math_layout(fonts, theme, cfg, &m, l.end_x, lb, base.block_index, out);
+                emit_math_layout(
+                    fonts,
+                    theme,
+                    cfg,
+                    &m,
+                    &shaped,
+                    l.end_x,
+                    lb,
+                    base.block_index,
+                    out,
+                );
                 l.end_x += w;
                 // Ink deeper than the line box pushes what follows below.
                 if l.row {
@@ -7271,12 +7811,12 @@ fn layout_flow(
                         .height
                         .max((lb - l.top) + DocY::from(m.descent.max(0.25 * line_height)));
                 } else {
-                    y = y.max(lb + DocY::from(m.descent) + DocY::from(0.25 * base.size));
+                    y = y.max(lb + DocY::from(m.descent) + DocY::from(under));
                 }
             } else {
                 if let Some(l) = line.take() {
                     if l.row {
-                        y = l.top + l.height + DocY::from(0.25 * base.size);
+                        y = l.top + l.height + DocY::from(under);
                     }
                 }
                 let marks = LineMarks {
@@ -7289,7 +7829,17 @@ fn layout_flow(
                 // A row of its own follows the block's alignment, as the
                 // text lines do: centered or at the right under a mark.
                 let x = x0 + (avail - w).max(0.0) * align_factor(base.align);
-                emit_math_layout(fonts, theme, cfg, &m, x, baseline, base.block_index, out);
+                emit_math_layout(
+                    fonts,
+                    theme,
+                    cfg,
+                    &m,
+                    &shaped,
+                    x,
+                    baseline,
+                    base.block_index,
+                    out,
+                );
                 let height = (baseline - y) + DocY::from(m.descent.max(0.25 * line_height));
                 line = Some(FlowLine {
                     top: y,
@@ -7338,7 +7888,7 @@ fn layout_flow(
             } else {
                 if let Some(l) = line.take() {
                     if l.row {
-                        y = l.top + l.height + DocY::from(0.25 * base.size);
+                        y = l.top + l.height + DocY::from(under);
                     }
                 }
                 let marks = LineMarks {
@@ -7428,7 +7978,7 @@ fn image_size(
             let pad = metrics::PLACEHOLDER_PAD * cfg.zoom;
             (
                 (text_w + 2.0 * pad).max(120.0 * scale).min(avail),
-                metrics::LINE_HEIGHT * size,
+                cfg.measures.row(size),
             )
         }
     };
@@ -7500,7 +8050,7 @@ fn place_image(
     for run in &mut runs {
         run.italic = true;
     }
-    let line_height = metrics::LINE_HEIGHT * cfg.body_size * cfg.zoom;
+    let line_height = cfg.measures.row(cfg.body_size) * cfg.zoom;
     let text_x = x + pad + (inner - width).max(0.0) / 2.0;
     let text_y = y + DocY::from((h - line_height) / 2.0);
     place_marker(runs, text_x, text_y, block_index, out);
@@ -7646,10 +8196,37 @@ fn shape_marker(
 /// The width side text takes in the body family at `size`, with no run
 /// made: the measure behind a box sized to its label.
 fn side_text_width(fonts: &mut FontStore, cfg: &ViewConfig, text: &str, size: f32) -> f32 {
-    let line_height = metrics::LINE_HEIGHT * cfg.body_size * cfg.zoom;
+    widest(&side_text_lines(fonts, cfg, &cfg.body_family, text, size))
+}
+
+/// A line of side text as the shaper placed it at origin: its top, its
+/// baseline and its width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SideLine {
+    top: f32,
+    baseline: f32,
+    width: f32,
+}
+
+/// The width of side text: its widest line.
+fn widest(lines: &[SideLine]) -> f32 {
+    lines.iter().map(|line| line.width).fold(0.0, f32::max)
+}
+
+/// Shapes side text in a given family at `size`, and answers its lines
+/// with no run made: the one shaping behind a measure and behind the
+/// runs (`side_text_runs`). An empty line is left out.
+fn side_text_lines(
+    fonts: &mut FontStore,
+    cfg: &ViewConfig,
+    family_name: &str,
+    text: &str,
+    size: f32,
+) -> Vec<SideLine> {
+    let line_height = cfg.measures.row(cfg.body_size) * cfg.zoom;
     let mut buffer = Buffer::new(&mut fonts.font_system, Metrics::new(size, line_height));
     buffer.set_size(&mut fonts.font_system, None, None);
-    let attrs = Attrs::new().family(Family::Name(&cfg.body_family));
+    let attrs = Attrs::new().family(Family::Name(family_name));
     buffer.set_text(
         &mut fonts.font_system,
         &crate::style::fonts::shapable(text),
@@ -7660,8 +8237,13 @@ fn side_text_width(fonts: &mut FontStore, cfg: &ViewConfig, text: &str, size: f3
     buffer.shape_until_scroll(&mut fonts.font_system, false);
     buffer
         .layout_runs()
-        .map(|run| line_width(run.glyphs))
-        .fold(0.0, f32::max)
+        .filter(|run| !run.glyphs.is_empty())
+        .map(|run| SideLine {
+            top: run.line_top,
+            baseline: run.line_y,
+            width: line_width(run.glyphs),
+        })
+        .collect()
 }
 
 /// Shapes synthesized side text in a given family at origin; the caller
@@ -7675,37 +8257,35 @@ fn shape_side_text(
     color: Rgba,
     out: &mut LayoutDoc,
 ) -> (Vec<TextRun>, f32) {
-    let line_height = metrics::LINE_HEIGHT * cfg.body_size * cfg.zoom;
-    let mut buffer = Buffer::new(&mut fonts.font_system, Metrics::new(size, line_height));
-    buffer.set_size(&mut fonts.font_system, None, None);
-    let attrs = Attrs::new().family(Family::Name(family_name));
-    buffer.set_text(
-        &mut fonts.font_system,
-        &crate::style::fonts::shapable(text),
-        &attrs,
-        Shaping::Advanced,
-        None,
-    );
-    buffer.shape_until_scroll(&mut fonts.font_system, false);
+    let lines = side_text_lines(fonts, cfg, family_name, text, size);
+    side_text_runs(&lines, cfg, family_name, text, size, color, out)
+}
+
+/// The runs of side text from its shaped lines, at origin, with the
+/// total width: `lines` is what `side_text_lines` answered for the
+/// same family, text and size.
+fn side_text_runs(
+    lines: &[SideLine],
+    cfg: &ViewConfig,
+    family_name: &str,
+    text: &str,
+    size: f32,
+    color: Rgba,
+    out: &mut LayoutDoc,
+) -> (Vec<TextRun>, f32) {
     let mut runs = Vec::new();
-    let mut width = 0.0f32;
-    for run in buffer.layout_runs() {
-        if run.glyphs.is_empty() {
-            continue;
-        }
-        let run_width = line_width(run.glyphs);
-        width = width.max(run_width);
+    for line in lines {
         let text = out.side_ref(text);
         let family = out.family_id(family_name);
         runs.push(TextRun {
             text,
             x: 0.0,
-            y: DocY::from(run.line_top),
-            baseline: DocY::from(run.line_y),
-            width: run_width,
+            y: DocY::from(line.top),
+            baseline: DocY::from(line.baseline),
+            width: line.width,
             size,
             rise: 0.0,
-            line_height: metrics::LINE_HEIGHT * size,
+            line_height: cfg.measures.row(size),
             family,
             weight: Weight::NORMAL.0,
             italic: false,
@@ -7714,7 +8294,7 @@ fn shape_side_text(
             span: usize::MAX,
         });
     }
-    (runs, width)
+    (runs, widest(lines))
 }
 
 /// Marker runs use span `usize::MAX`: synthetic, excluded from selection.
@@ -7914,19 +8494,36 @@ pub fn recolor_batch(
 /// that file takes 10 s, whatever the edit's size.
 pub const KEY_SHAPE_BYTES: usize = 1024 * 1024;
 
+/// What `edit_code_lines` did with an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySplice {
+    /// The layout did not take the edit: the caller starts the pass
+    /// again.
+    Declined,
+    /// The table took the edit and the window was cleared: the next
+    /// frame's refill shapes the band again from the corrected table.
+    Cleared,
+    /// The edit moved no row: its lines were shaped again in the
+    /// window, where they stood, and no other line was.
+    InPlace,
+}
+
 /// Splices an edit into a placed code block, the keystroke fast path:
-/// the touched lines shape once to learn their heights, the block's
-/// tall exceptions and every height shift arithmetically, and the
+/// the touched lines shape once to learn their heights. When the edit
+/// keeps the number of its lines, each a whole line of the height it
+/// had, no row moves: the lines are shaped again where they stand, as
+/// a recolor shapes them, and the window stays. Any other edit shifts
+/// the block's tall exceptions and every height arithmetically, and the
 /// window clears so the standing per-frame refill re-materializes the
 /// band from the corrected table. Nothing else in the document
 /// re-measures: of a line longer than `LONG_LINE`, the pieces the edit
 /// changed alone. The document must already carry the edit, and `edit`
-/// is the new text's bytes in its source. Answers
-/// false when the layout is not windowed, when the block is not placed
-/// as a code entry, or when the units to shape hold more than
-/// `KEY_SHAPE_BYTES`: the caller's cue to restart the pass instead. A
-/// false answer can leave the long lines of the table cut again, and
-/// the layout is then to be dropped whole.
+/// is the new text's bytes in its source. Declines when the layout is
+/// not windowed, when the block is not placed as a code entry, or when
+/// the units to shape hold more than `KEY_SHAPE_BYTES`: the caller's
+/// cue to restart the pass instead. A declined edit can leave the long
+/// lines of the table cut again, and the layout is then to be dropped
+/// whole.
 #[allow(clippy::too_many_arguments)]
 pub fn edit_code_lines(
     lay: &mut LayoutDoc,
@@ -7938,24 +8535,24 @@ pub fn edit_code_lines(
     old_lines: Range<usize>,
     new_lines: Range<usize>,
     edit: Range<usize>,
-) -> bool {
+) -> KeySplice {
     if lay.window.is_none() {
-        return false;
+        return KeySplice::Declined;
     }
     let position = match lay.table.position_of_block.get(block) {
         Some(&p) if p != u32::MAX => p as usize,
-        _ => return false,
+        _ => return KeySplice::Declined,
     };
     let entry = &lay.table.entries[position];
     if entry.flags & ENTRY_CODE == 0 {
-        return false;
+        return KeySplice::Declined;
     }
     let (line_height, pad) = (entry.line_height, entry.pad);
     let Some(BlockKind::CodeBlock {
         lines, highlights, ..
     }) = doc.blocks.get(block).map(|b| &b.kind)
     else {
-        return false;
+        return KeySplice::Declined;
     };
 
     // The units of the touched lines before the edit and after it,
@@ -7987,7 +8584,7 @@ pub fn edit_code_lines(
             None => lines.line_len(place.line),
         };
         if to_shape > KEY_SHAPE_BYTES {
-            return false;
+            return KeySplice::Declined;
         }
     }
 
@@ -8018,8 +8615,10 @@ pub fn edit_code_lines(
     let mut scratch = LayoutDoc::default();
     let mut new_h: DocY = 0.0;
     let mut new_tall: Vec<(u32, u32, f32)> = Vec::new();
+    let mut whole = true;
     for line in new_units.clone() {
         let unit = unit_text(&lay.table, position, line, lines, highlights, &doc.source);
+        whole &= unit.piece.is_none() && !unit.text.is_empty();
         let advance = if unit.text.is_empty() {
             line_height
         } else {
@@ -8059,6 +8658,41 @@ pub fn edit_code_lines(
         tall.partition_point(|&(tp, tl, _)| tp < p || (tp == p && (tl as usize) < old_units.start));
     let hi =
         tall.partition_point(|&(tp, tl, _)| tp < p || (tp == p && (tl as usize) < old_units.end));
+
+    // The same lines, each whole, with text, and of the height it had:
+    // the table already says where each row stands, and no row moves.
+    // The lines take their new text where they stand, through the
+    // recolor's splice of the runs, and the window keeps every other
+    // line. Each line must have its record in the window: an empty
+    // line has none, nor has a line outside the window, and a record
+    // of a line that became empty is one a fill would not make. Those
+    // edits clear the window below.
+    let same =
+        whole && old_lines == new_lines && old_units == new_units && tall[lo..hi] == new_tall[..];
+    let first = lay
+        .code_lines
+        .partition_point(|c| (c.block, c.line) < (block, new_lines.start));
+    let last = lay
+        .code_lines
+        .partition_point(|c| (c.block, c.line) < (block, new_lines.end));
+    let held =
+        last - first == new_lines.len() && lay.code_lines[first..last].iter().all(|c| !c.piece);
+    if same && held {
+        recolor_batch(
+            lay,
+            doc,
+            theme,
+            fonts,
+            cfg,
+            &[(block, new_lines.clone())],
+            None,
+        );
+        for record in &mut lay.code_lines[first..last] {
+            record.bytes = 0..lines.line_len(record.line);
+        }
+        return KeySplice::InPlace;
+    }
+    let tall = &mut lay.table.tall;
     let pos_end = tall.partition_point(|&(tp, _, _)| tp <= p);
     for t in &mut tall[hi..pos_end] {
         t.1 = t.1.wrapping_add_signed(line_delta as i32);
@@ -8088,7 +8722,7 @@ pub fn edit_code_lines(
     }
     lay.height += dy;
     lay.window_clear(position);
-    true
+    KeySplice::Cleared
 }
 
 /// Recolors the laid-out lines `lines` of code block `block`: the
@@ -8332,7 +8966,7 @@ fn shape_code_chunk(
                 width: group.width,
                 size,
                 rise: 0.0,
-                line_height: metrics::LINE_HEIGHT * size,
+                line_height: cfg.measures.row(size),
                 family,
                 weight: if bold {
                     bold_weight.0
@@ -8451,7 +9085,9 @@ struct GlyphGroup {
 /// justified line must hold no stretched space inside a group: paint
 /// re-shapes runs naturally, so every word paints at its own recorded
 /// x, and the space stays with the word before it to keep byte ranges
-/// contiguous.
+/// contiguous. A word that paint would draw away from its x with its
+/// space in its group is given without it, the space as a group of its
+/// own (`word_and_space`).
 fn glyph_groups<'a>(
     glyphs: &'a [cosmic_text::LayoutGlyph],
     line_text: &'a str,
@@ -8459,7 +9095,12 @@ fn glyph_groups<'a>(
     as_written: &'a [bool],
 ) -> impl Iterator<Item = GlyphGroup> + 'a {
     let mut g = 0;
+    // The second half of a group cut in two.
+    let mut held: Option<GlyphGroup> = None;
     std::iter::from_fn(move || {
+        if let Some(group) = held.take() {
+            return Some(group);
+        }
         if g >= glyphs.len() {
             return None;
         }
@@ -8475,35 +9116,97 @@ fn glyph_groups<'a>(
         {
             end += 1;
         }
-        let start = glyphs[g..end]
-            .iter()
-            .map(|gl| gl.start)
-            .min()
-            .expect("a glyph");
-        let stop = glyphs[g..end]
-            .iter()
-            .map(|gl| gl.end)
-            .max()
-            .expect("a glyph");
-        // Glyphs arrive in logical order; on an RTL line their x runs
-        // right to left, so the extent comes from min and max, never
-        // from the first and last of the walk.
-        let left = glyphs[g..end]
-            .iter()
-            .map(|gl| gl.x)
-            .fold(f32::MAX, f32::min);
-        let right = glyphs[g..end]
-            .iter()
-            .map(|gl| gl.x + gl.w)
-            .fold(f32::MIN, f32::max);
-        let group = GlyphGroup {
-            meta,
-            bytes: start..stop,
-            x: left,
-            width: right - left,
-        };
+        let all = &glyphs[g..end];
         g = end;
-        Some(group)
+        let whole = group_of(meta, all);
+        if cut_spaces {
+            if let Some((first, second)) = word_and_space(all, line_text, &whole) {
+                held = Some(second);
+                return Some(first);
+            }
+        }
+        Some(whole)
+    })
+}
+
+/// The group of some glyphs of one segment: their byte span and their
+/// x extent. Glyphs arrive in logical order; on an RTL line their x
+/// runs right to left, so the extent comes from min and max, never from
+/// the first and last of the walk.
+fn group_of(meta: usize, glyphs: &[cosmic_text::LayoutGlyph]) -> GlyphGroup {
+    let start = glyphs.iter().map(|gl| gl.start).min().expect("a glyph");
+    let stop = glyphs.iter().map(|gl| gl.end).max().expect("a glyph");
+    let left = glyphs.iter().map(|gl| gl.x).fold(f32::MAX, f32::min);
+    GlyphGroup {
+        meta,
+        bytes: start..stop,
+        x: left,
+        width: right_edge(glyphs) - left,
+    }
+}
+
+/// The right edge of some glyphs: the farthest end of one of them.
+fn right_edge(glyphs: &[cosmic_text::LayoutGlyph]) -> f32 {
+    glyphs.iter().map(|gl| gl.x + gl.w).fold(f32::MIN, f32::max)
+}
+
+/// Whether a text shaped alone reads right to left: its first letter
+/// decides, as the shaper decides it for the readers of a run (the
+/// base direction of the bidi rules, left to right with no letter).
+fn reads_right_to_left(text: &str) -> bool {
+    unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl
+}
+
+/// A justified group of a word and its space as two groups, in the
+/// order of the text, when a reader of the runs would draw the word
+/// away from where the line put it. None for a group to keep whole.
+///
+/// A reader (paint, the selection, the caret, the export) shapes a
+/// run's text alone and places it in the run's box by the direction the
+/// text reads in: from the box's left edge, or up to its right edge.
+/// That is the line's own place when the space is written after the
+/// word and the word is at that edge. It is not for a group with no
+/// letter in a right-to-left line, a dash and its space: alone it reads
+/// left to right, and the line put the dash at the right of the box.
+/// Nor is it for a word whose space is written before it, a Latin word
+/// inside a right-to-left line, which a reader draws after a space of
+/// the natural width. Cut in two, each group has its exact box.
+///
+/// The direction a group reads in is asked of the bidi library as the
+/// shaper asks it (`reads_right_to_left`): a digit or a mark of an
+/// Arabic block is not a letter, and alone with its space it reads left
+/// to right.
+fn word_and_space(
+    glyphs: &[cosmic_text::LayoutGlyph],
+    line_text: &str,
+    whole: &GlyphGroup,
+) -> Option<(GlyphGroup, GlyphGroup)> {
+    // A group ends after its spaces, so they are the last of its walk.
+    let ink = glyphs
+        .iter()
+        .take_while(|gl| !glyph_is_space(line_text, gl))
+        .count();
+    if ink == 0 || ink == glyphs.len() {
+        return None;
+    }
+    let word = group_of(whole.meta, &glyphs[..ink]);
+    let space_first = glyphs[ink].start < word.bytes.start;
+    // Each edge is one glyph's own figure on both sides, so the two
+    // compare exactly. An edge rebuilt from an extent's start and its
+    // width can differ from it in its last place.
+    let in_place = if reads_right_to_left(&line_text[whole.bytes.clone()]) {
+        right_edge(&glyphs[..ink]) == right_edge(glyphs)
+    } else {
+        word.x == whole.x
+    };
+    if in_place && !space_first {
+        return None;
+    }
+    let space = group_of(whole.meta, &glyphs[ink..]);
+    Some(if space_first {
+        (space, word)
+    } else {
+        (word, space)
     })
 }
 
@@ -8557,6 +9260,14 @@ mod tests {
     use crate::style::theme::Theme;
     use std::path::PathBuf;
 
+    /// A big page has an entry per block: the pad under a quote's panel
+    /// is kept in the room the entry already had, and a page of 200,000
+    /// blocks is not a megabyte and a half heavier for it.
+    #[test]
+    fn an_entry_of_the_block_table_is_56_bytes() {
+        assert_eq!(std::mem::size_of::<BlockEntry>(), 56);
+    }
+
     /// A code position of `lines` lines where every other line wrapped
     /// into a row more, as a playlist of long lines does.
     fn table_of_wrapped_lines(lines: u32) -> BlockTable {
@@ -8569,6 +9280,7 @@ mod tests {
                 content_y: 12.5,
                 height: 0.0,
                 deco_top: DocY::NAN,
+                tail: 0.0,
                 line_height: 30.3,
                 pad: 14.0,
                 x0: 0.0,
@@ -8614,6 +9326,7 @@ mod tests {
                 content_y: 44.0,
                 height: 0.0,
                 deco_top: DocY::NAN,
+                tail: 0.0,
                 line_height,
                 pad: 0.0,
                 x0: 0.0,
@@ -8746,6 +9459,89 @@ mod tests {
         );
         assert_eq!(shaped, line, "the shaped runs give the same width");
         assert_eq!(runs[0].width, line);
+    }
+
+    /// A literal of a formula is measured before its runs are made: the
+    /// two give one width, in each family and at a size with a fraction.
+    #[test]
+    fn the_width_measured_for_a_literal_is_the_width_of_its_runs() {
+        let mut fonts = FontStore::new();
+        let cfg = ViewConfig::default();
+        let white = Rgba {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        for kind in [
+            noad::font::LiteralKind::Source,
+            noad::font::LiteralKind::Text,
+        ] {
+            for text in [
+                "\\foobar",
+                "测试 内容",
+                "مقدمة ابن خلدون",
+                "שלום, עולם",
+                "if שלום then 12",
+                "x\u{036F}",
+            ] {
+                let family = literal_family(&cfg, kind, text).to_string();
+                for size in [22.0, 15.4, 7.7] {
+                    let lines = side_text_lines(&mut fonts, &cfg, &family, text, size);
+                    let measured = widest(&lines);
+                    let mut out = LayoutDoc::default();
+                    let (runs, shaped) =
+                        shape_side_text(&mut fonts, &cfg, &family, text, size, white, &mut out);
+                    assert_eq!(measured, shaped, "{text:?} in {family} at {size}");
+                    assert_eq!(runs.len(), 1, "{text:?} is one run");
+                    assert!(measured > 0.0);
+                    // The runs made from the measure's lines are the
+                    // runs of a shaping of their own.
+                    let mut kept = LayoutDoc::default();
+                    let (from_lines, _) =
+                        side_text_runs(&lines, &cfg, &family, text, size, white, &mut kept);
+                    assert_eq!(from_lines, runs, "{text:?} in {family} at {size}");
+                }
+            }
+        }
+    }
+
+    /// Arabic and Hebrew in a formula are drawn in the faces the page
+    /// gives these scripts, the word in the paragraph and the same word
+    /// in the formula in one family. A text with both takes the face of
+    /// the first, its Latin words with it. Any other text the math font
+    /// lacks stays in the body family, and TeX shown as written in the
+    /// code family.
+    #[test]
+    fn arabic_and_hebrew_in_a_formula_take_the_page_s_faces() {
+        use crate::style::fonts::{ARABIC_FAMILY, BODY_FAMILY, CODE_FAMILY, HEBREW_FAMILY};
+        let cases = [
+            ("مقدمة $\\text{مقدمة}$", "مقدمة", 2, ARABIC_FAMILY),
+            ("שלום $\\text{שלום}$", "שלום", 2, HEBREW_FAMILY),
+            ("$$\\text{سنة 808 هـ}$$", "سنة 808 هـ", 1, ARABIC_FAMILY),
+            (
+                "$$\\text{if שלום then مرحبا}$$",
+                "if שלום then مرحبا",
+                1,
+                HEBREW_FAMILY,
+            ),
+            ("$$x + م$$", "م", 1, ARABIC_FAMILY),
+            ("$$\\text{测试}$$", "测试", 1, BODY_FAMILY),
+            ("$$\\foobar$$", "\\foobar", 1, CODE_FAMILY),
+        ];
+        for (source, text, count, family) in cases {
+            let doc = markdown::parse(source);
+            let lay = lay_of(&doc);
+            let runs: Vec<&TextRun> = lay
+                .runs
+                .iter()
+                .filter(|r| lay.run_text(&doc, r).trim() == text)
+                .collect();
+            assert_eq!(runs.len(), count, "{source:?}");
+            for run in runs {
+                assert_eq!(lay.run_family(run), family, "{source:?}");
+            }
+        }
     }
 
     /// A paragraph separator inside a paragraph's text splits the
@@ -10104,5 +10900,805 @@ mod tests {
         );
         assert!(printed.rects.is_empty(), "the export draws no dashes");
         assert_eq!(printed.runs.len(), l.runs.len(), "the text is the same");
+    }
+
+    /// Justified lines of one piece: right-to-left text with marks
+    /// between spaces, with Latin words and with numbers, and the mirror.
+    const JUSTIFIED_LINES: [(&str, &str); 13] = [
+        ("a dash and a slash", "هذا نص عربي — طويل يستخدم لاختبار محاذاة / الفقرات في الكتاب عند ضبط السطور هذا نص عربي — طويل يستخدم لاختبار محاذاة / الفقرات في الكتاب عند ضبط السطور"),
+        ("a dash between thin spaces", "هذا نص عربي\u{2009}—\u{2009}طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي\u{2009}—\u{2009}طويل يستخدم لاختبار محاذاة"),
+        ("brackets and marks", "هذا نص عربي ( طويل ) يستخدم ?! لاختبار … محاذاة « الفقرات » في الكتاب عند ضبط السطور هذا نص عربي ( طويل ) يستخدم لاختبار محاذاة"),
+        ("Hebrew", "זהו טקסט עברי — ארוך המשמש לבדיקת יישור / הפסקאות בספר בעת 2024 יישור השורות זהו טקסט עברי — ארוך המשמש לבדיקת יישור הפסקאות"),
+        ("Latin words", "هذا نص عربي hello big world طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي hello big world طويل يستخدم لاختبار"),
+        ("Latin words and a dash", "هذا نص عربي hello - world طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي hello - world طويل يستخدم لاختبار"),
+        ("Arabic words in a Latin line", "This is a long line of text with عربي — طويل and نص 2024 عربي words inside it, to see where the dash goes when the line is justified here."),
+        ("numbers", "هذا نص عربي عام 2024 طويل يستخدم لاختبار ١٥ محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي عام ٢٠٢٤ طويل يستخدم لاختبار محاذاة الفقرات"),
+        ("Latin alone", "The quick brown fox jumps over the lazy dog and runs 12 miles - or more - before it stops, then it sleeps for a day ( or two ) and starts again."),
+        ("a lone Arabic-Indic digit", "هذا نص عربي ٣ طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي ٥ طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور"),
+        ("a lone Persian digit", "هذا نص عربي ۳ طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي ۵ طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور"),
+        ("Arabic marks alone", "هذا نص عربي ، طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي ؟ طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور"),
+        ("an Arabic mark and a digit in a Latin line", "This is a long line of text with a mark ؟ alone and a digit ٣ alone inside it, to see where each goes when the line is justified here."),
+    ];
+
+    /// The text size of the justified line tests.
+    const JUSTIFIED_SIZE: f32 = 16.0;
+
+    /// A paragraph justified at a width and a text size: the text and
+    /// the glyphs of each of its visual lines.
+    fn justified_lines(
+        fonts: &mut FontStore,
+        text: &str,
+        width: f32,
+        size: f32,
+    ) -> Vec<(String, Vec<cosmic_text::LayoutGlyph>)> {
+        let mut buffer = Buffer::new(
+            &mut fonts.font_system,
+            Metrics::new(size, metrics::LINE_HEIGHT * size),
+        );
+        buffer.set_size(&mut fonts.font_system, Some(width), None);
+        let attrs = Attrs::new().family(Family::Name(BODY_FAMILY)).metadata(0);
+        buffer.set_text(
+            &mut fonts.font_system,
+            text,
+            &attrs,
+            Shaping::Advanced,
+            None,
+        );
+        for line in buffer.lines.iter_mut() {
+            line.set_align(Some(Align::Justified));
+        }
+        buffer.shape_until_scroll(&mut fonts.font_system, false);
+        buffer
+            .layout_runs()
+            .map(|run| {
+                (
+                    buffer.lines[run.line_i].text().to_string(),
+                    run.glyphs.to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    /// The left and right edges of the glyphs that draw something, the
+    /// spaces left out. None when there is none.
+    fn ink_extent<'g>(
+        glyphs: impl Iterator<Item = &'g cosmic_text::LayoutGlyph>,
+        text: &str,
+    ) -> Option<(f32, f32)> {
+        glyphs
+            .filter(|gl| !glyph_is_space(text, gl))
+            .fold(None, |edges, gl| {
+                let (left, right) = edges.unwrap_or((f32::MAX, f32::MIN));
+                Some((left.min(gl.x), right.max(gl.x + gl.w)))
+            })
+    }
+
+    /// The runs of a justified paragraph of one piece that a reader of
+    /// the runs draws away from where the line put them, each with its
+    /// distance. A reader shapes a run's text again, alone, and places
+    /// it in the run's box: from the left edge when the text reads left
+    /// to right, up to the right edge otherwise (`draw_run` in paint,
+    /// `boundary` in the selection, `x_of` for the caret, the pool for
+    /// the export).
+    fn runs_drawn_off(fonts: &mut FontStore, text: &str, width: f32) -> Vec<(String, f32)> {
+        let size = JUSTIFIED_SIZE;
+        let lines = justified_lines(fonts, text, width, size);
+        let mut off = Vec::new();
+        for (line_text, glyphs) in &lines {
+            let glyphs = trim_trailing_spaces(glyphs, line_text);
+            for group in glyph_groups(glyphs, line_text, true, &[]) {
+                let own = glyphs
+                    .iter()
+                    .filter(|gl| gl.start >= group.bytes.start && gl.end <= group.bytes.end);
+                let Some(placed) = ink_extent(own, line_text) else {
+                    continue;
+                };
+                let group_text = &line_text[group.bytes.clone()];
+                let alone = crate::ui::selection::shape_text(
+                    fonts,
+                    size,
+                    Weight::NORMAL.0,
+                    false,
+                    group_text,
+                    BODY_FAMILY,
+                );
+                let line = alone.layout_runs().next().expect("a shaped run");
+                let anchor = if line.rtl {
+                    group.width - line.line_w
+                } else {
+                    0.0
+                };
+                let drawn = ink_extent(line.glyphs.iter(), group_text).expect("the same ink");
+                let distance = (group.x + anchor + drawn.0 - placed.0)
+                    .abs()
+                    .max((group.x + anchor + drawn.1 - placed.1).abs());
+                if distance > 0.5 {
+                    off.push((group_text.to_string(), distance));
+                }
+            }
+        }
+        off
+    }
+
+    #[test]
+    fn a_justified_run_is_drawn_where_the_line_put_it() {
+        // A dash between two spaces of a right-to-left line was drawn
+        // against the next word, the whole gap on its other side: its
+        // run, the dash and its space, has no letter to read a direction
+        // from, so a reader drew it from the box's left edge.
+        let mut fonts = FontStore::new();
+        for (name, text) in JUSTIFIED_LINES {
+            for width in [560.0, 640.0, 700.0] {
+                let off = runs_drawn_off(&mut fonts, text, width);
+                assert!(off.is_empty(), "{name}, {width} wide: {off:?}");
+            }
+        }
+    }
+
+    /// A word that paint draws in place stays one group with its space,
+    /// at each width: the two right edges are the same glyph's sum, where
+    /// an edge rebuilt from an extent's start and its width can differ
+    /// from it in its last place.
+    #[test]
+    fn a_word_in_place_is_not_cut_from_its_space() {
+        let mut fonts = FontStore::new();
+        let text = "هذا نص عربي طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي طويل يستخدم لاختبار محاذاة الفقرات في الكتاب";
+        let words = text.split_whitespace().count();
+        let mut cut = Vec::new();
+        for size in [16.0, 22.0] {
+            for width in 300..=900 {
+                let groups: usize = justified_lines(&mut fonts, text, width as f32, size)
+                    .iter()
+                    .map(|(line_text, glyphs)| {
+                        let glyphs = trim_trailing_spaces(glyphs, line_text);
+                        glyph_groups(glyphs, line_text, true, &[]).count()
+                    })
+                    .sum();
+                if groups != words {
+                    cut.push((size, width, groups));
+                }
+            }
+        }
+        assert!(
+            cut.is_empty(),
+            "{words} words, the size, the width and the groups: {cut:?}"
+        );
+    }
+
+    /// Random justified paragraphs of one piece: the words of one
+    /// right-to-left script, Arabic or Hebrew, mixed with Latin words,
+    /// numbers, marks with no letter, lone digits and marks of the Arabic
+    /// blocks and several kinds of space, under either direction. Each run is drawn where the line put it
+    /// (`runs_drawn_off`). Arabic and Hebrew are not mixed: the shaper
+    /// gives an Arabic word other letter forms after a Hebrew word and
+    /// a thin space than a reader gets from the word alone.
+    #[test]
+    #[ignore]
+    fn fuzz_justified_runs() {
+        use proptest::prelude::*;
+        const ARABIC: [&str; 8] = [
+            "هذا",
+            "نص",
+            "عربي",
+            "طويل",
+            "يستخدم",
+            "الفقرات",
+            "في",
+            "الكتاب",
+        ];
+        const HEBREW: [&str; 8] = [
+            "זהו",
+            "טקסט",
+            "עברי",
+            "ארוך",
+            "המשמש",
+            "לבדיקת",
+            "יישור",
+            "בספר",
+        ];
+        const LATIN: [&str; 8] = ["hello", "big", "world", "of", "text", "a", "This", "lines"];
+        const NUMBERS: [&str; 8] = ["2024", "15", "٢٠٢٤", "3.5", "10%", "1/2", "7", "1,000"];
+        const MARKS: [&str; 8] = ["—", "/", "-", "(", ")", "?!", "…", "«"];
+        // Digits and marks of the Arabic blocks, each alone between two
+        // spaces: none is a letter, and two of the marks read right to
+        // left all the same.
+        const ALONE: [&str; 8] = ["٣", "۳", "،", "؟", "٥", "۵", "؛", "٪"];
+        let config = ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        // Half of the words in the right-to-left script, the rest shared.
+        let kind = prop::sample::select(vec![0usize, 0, 0, 0, 1, 1, 2, 3, 4]);
+        let space = prop::sample::select(vec![
+            " ", " ", " ", " ", " ", "  ", "\u{2009}", "\u{200a}", "\u{a0}", "\u{2003}", "\u{3000}",
+        ]);
+        let fonts = std::cell::RefCell::new(FontStore::new());
+        proptest!(config, |(
+            hebrew in any::<bool>(),
+            latin_first in any::<bool>(),
+            words in prop::collection::vec((space, kind, 0usize..8), 15..50),
+            width in 380.0f32..820.0,
+        )| {
+            let script = if hebrew { HEBREW } else { ARABIC };
+            let mut text = if latin_first { "This" } else { script[0] }.to_string();
+            for (space, kind, at) in &words {
+                text.push_str(space);
+                text.push_str(match kind {
+                    0 => script[*at],
+                    1 => LATIN[*at],
+                    2 => NUMBERS[*at],
+                    3 => MARKS[*at],
+                    // With Hebrew words they would mix two scripts.
+                    _ if hebrew => MARKS[*at],
+                    _ => ALONE[*at],
+                });
+            }
+            let off = runs_drawn_off(&mut fonts.borrow_mut(), &text, width);
+            prop_assert!(off.is_empty(), "{width} wide, {text:?}: {off:?}");
+        });
+    }
+
+    /// The left margin and the width of the text as `layout_begin`
+    /// computed them before the cap: what `column_geometry` answers
+    /// where no cap applies.
+    fn margins_with_no_cap(lines: bool, gutter: f32, viewport_width: f32) -> (f32, f32) {
+        let right = metrics::MARGIN_RATIO * viewport_width;
+        let margin = if lines { right.max(gutter) } else { right };
+        (margin, (viewport_width - margin - right).max(50.0))
+    }
+
+    #[test]
+    fn with_no_cap_the_margins_are_those_of_before_to_the_bit() {
+        let bits = |(margin, width): (f32, f32)| (margin.to_bits(), width.to_bits());
+        let widths = (0..=4000).map(|w| w as f32).chain([333.3, 1037.5, 7680.0]);
+        for viewport in widths {
+            for gutter in [0.0, 12.5, 60.0, 83.0, 400.0] {
+                for lines in [false, true] {
+                    let before = margins_with_no_cap(lines, gutter, viewport);
+                    let at = format!("{viewport} wide, a room of {gutter}, lines {lines}");
+                    assert_eq!(
+                        bits(column_geometry(lines, gutter, None, viewport)),
+                        bits(before),
+                        "{at}"
+                    );
+                    // A cap that the text already fits changes nothing.
+                    for cap in [before.1, before.1 + 0.5, 1e9] {
+                        assert_eq!(
+                            bits(column_geometry(lines, gutter, Some(cap), viewport)),
+                            bits(before),
+                            "{at}, a cap of {cap}"
+                        );
+                    }
+                    if !lines {
+                        assert_eq!(
+                            bits(column_geometry(false, gutter, Some(60.0), viewport)),
+                            bits(before),
+                            "{at}: a rendered page has no cap"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cap_narrower_than_the_text_centers_it() {
+        // A page 1000 wide has margins of 80 and a text of 840.
+        assert_eq!(
+            column_geometry(true, 0.0, Some(600.0), 1000.0),
+            (200.0, 600.0)
+        );
+        // Line numbers that need 120: the text is 800, and each side
+        // takes half of the 200 the cap leaves.
+        assert_eq!(
+            column_geometry(true, 120.0, Some(600.0), 1000.0),
+            (220.0, 600.0)
+        );
+        // The text is never under the 50 pixels of a page with no cap.
+        assert_eq!(
+            column_geometry(true, 0.0, Some(10.0), 1000.0),
+            (475.0, 50.0)
+        );
+    }
+
+    /// The rows each line of a file of lines takes, from the tops of the
+    /// lines: the last line is left out, having no line under it.
+    fn rows_of_lines(lay: &LayoutDoc, lines: usize) -> Vec<usize> {
+        let seats: Vec<LineSeat> = (0..lines)
+            .map(|line| lay.code_line_seat(0, line).unwrap())
+            .collect();
+        seats
+            .windows(2)
+            .map(|pair| {
+                (crate::layout::length_f32(pair[1].y - pair[0].y) / pair[0].height).round() as usize
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_column_of_n_characters_holds_n_characters_on_a_row() {
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::new(PathBuf::from("."));
+        let theme = Theme::default();
+        let faces = [
+            (Some("md"), false, "x"),
+            (None, true, "x"),
+            (Some("md"), false, "W"),
+        ];
+        for (size, zoom) in [
+            (20.0, 1.0),
+            (17.0, 1.25),
+            (17.0, 1.1),
+            (13.0, 0.9),
+            (20.0, 2.3),
+        ] {
+            for chars in [40_usize, 70, 85, 120] {
+                for (language, plain, letter) in faces {
+                    let text = format!(
+                        "{}\n{}\n{}\nend\n",
+                        letter.repeat(chars),
+                        letter.repeat(chars + 1),
+                        "word ".repeat(chars),
+                    );
+                    let doc = if plain {
+                        load::text_document(&text)
+                    } else {
+                        load::code_document(language, &text)
+                    };
+                    let mut cfg = ViewConfig {
+                        body_family: CODE_FAMILY.to_string(),
+                        body_size: size,
+                        code_size: size,
+                        zoom,
+                        ..ViewConfig::default()
+                    };
+                    let (face, face_size) = line_face(&doc, &cfg);
+                    let character = crate::layout::average_char(&mut fonts, face, face_size);
+                    let cap = chars as f32 * character + crate::layout::COLUMN_SLACK;
+                    cfg.column = Some(cap);
+                    let viewport = 6000.0;
+                    let lay = layout(&doc, &theme, &mut fonts, &mut media, &cfg, viewport);
+                    let at = format!("{chars} characters at {size} and {zoom}, {letter}");
+                    assert_eq!(
+                        rows_of_lines(&lay, 4)[..2],
+                        [1, 2],
+                        "{at}: a line of the column's width is one row, a character more is two"
+                    );
+                    // Five characters a word: the words of a row hold
+                    // the column's count at most.
+                    let widest = lay
+                        .runs
+                        .iter()
+                        .map(|run| run.x + run.width)
+                        .fold(0.0, f32::max);
+                    let left = lay.code_line_seat(0, 0).unwrap().x;
+                    assert!(widest <= left + cap, "{at}: a row ends at {widest}");
+                    assert!(
+                        (viewport - left - cap - left).abs() < 0.01,
+                        "{at}: the text starts at {left}, as far from the left as it ends from the right"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rendered_page_keeps_its_width_whatever_the_cap() {
+        let doc = markdown::parse("# Title\n\nSome text of a page.\n\n```rust\nlet a = 1;\n```\n");
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::new(PathBuf::from("."));
+        let theme = Theme::default();
+        let without = layout(
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &ViewConfig::default(),
+            1000.0,
+        );
+        let cfg = ViewConfig {
+            column: Some(300.0),
+            ..ViewConfig::default()
+        };
+        let with = layout(&doc, &theme, &mut fonts, &mut media, &cfg, 1000.0);
+        assert_eq!(without.runs, with.runs);
+        assert_eq!(without.rects, with.rects);
+    }
+
+    /// Measures other than the standard ones: a row twice as high as
+    /// its text, and each gap doubled.
+    const LOOSE: metrics::Measures = metrics::Measures {
+        line: 2.0,
+        gap: 2.0,
+    };
+
+    fn loose() -> ViewConfig {
+        ViewConfig {
+            measures: LOOSE,
+            ..ViewConfig::default()
+        }
+    }
+
+    fn lay_with(doc: &Document, cfg: &ViewConfig) -> LayoutDoc {
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let mut lay = layout(
+            doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            cfg,
+            800.0,
+        );
+        lay.index_more();
+        lay
+    }
+
+    fn near(found: DocY, expected: f32, what: &str) {
+        assert!(
+            (found - DocY::from(expected)).abs() < 0.01,
+            "{what}: {found} against {expected}"
+        );
+    }
+
+    #[test]
+    fn a_layout_follows_the_measures_of_its_settings() {
+        let cfg = loose();
+        let size = cfg.body_size;
+
+        // The rows of a paragraph, and the space between two blocks.
+        let text = format!("{}\n\nSecond.\n\n# Title\n", "word ".repeat(80));
+        let doc = markdown::parse(text.as_str());
+        let l = lay_with(&doc, &cfg);
+        assert_eq!(l.measures(), LOOSE);
+        let mut rows: Vec<DocY> = l
+            .runs
+            .iter()
+            .filter(|r| r.block == 0)
+            .map(|r| r.y)
+            .collect();
+        rows.dedup();
+        assert!(rows.len() > 2, "the paragraph wraps");
+        for pair in rows.windows(2) {
+            near(pair[1] - pair[0], 2.0 * size, "a row of a paragraph");
+        }
+        let second = run_y(&l, &doc, "Second.");
+        near(
+            second - rows[rows.len() - 1],
+            (2.0 + 2.0 * 0.35 + 2.0 * 0.75) * size,
+            "from a paragraph to the next",
+        );
+        near(
+            run_y(&l, &doc, "Title") - second,
+            (2.0 + 2.0 * 0.35) * size + 2.0 * 1.5 * (2.0 * size),
+            "from a paragraph to a first level heading",
+        );
+
+        // A block as high as one row, and the box of a missing picture.
+        let doc = markdown::parse(
+            "$$\nx\n$$\n\n<div style=\"page-break-after: always\"></div>\n\nText ![gone](gone.png) after.\n",
+        );
+        let l = lay_with(&doc, &cfg);
+        let mut one_row = 0;
+        for (index, block) in doc.blocks.iter().enumerate() {
+            if matches!(
+                block.kind,
+                BlockKind::MathBlock { .. } | BlockKind::PageBreak
+            ) {
+                let span = l.block_span(index).expect("a placed block");
+                near(span.end - span.start, 2.0 * size, "a block of one row");
+                one_row += 1;
+            }
+        }
+        assert_eq!(one_row, 2, "a formula and a page break");
+        let image = &l.images[0];
+        near(
+            DocY::from(image.height),
+            2.0 * size,
+            "the box of a missing picture",
+        );
+        let label = l
+            .runs
+            .iter()
+            .find(|r| l.run_text(&doc, r) == "gone")
+            .expect("the label of the box");
+        near(label.y - image.y, 0.0, "the label in its box");
+        near(
+            DocY::from(label.line_height),
+            2.0 * size,
+            "the line box of a side text",
+        );
+
+        // The box of a task, in the middle of its row.
+        let doc = markdown::parse("- [ ] A task\n");
+        let l = lay_with(&doc, &cfg);
+        let top = run_y(&l, &doc, "A task");
+        let hit = |y: f32| (0..400).any(|x| l.checkbox_at(x as f32, top + DocY::from(y)).is_some());
+        assert!(
+            hit(1.4 * size),
+            "the box reaches low in a row of twice the size"
+        );
+        assert!(!hit(0.3 * size), "and starts lower than in a standard row");
+
+        // The rule above the notes.
+        let doc = markdown::parse("Body[^a].\n\n[^a]: The note.\n");
+        let l = lay_with(&doc, &cfg);
+        let body = l
+            .runs
+            .iter()
+            .find(|r| r.block == 0 && r.rise == 0.0)
+            .expect("the body's text")
+            .y;
+        let rule = l
+            .rects
+            .iter()
+            .find(|r| r.height == 1.0)
+            .expect("the rule above the notes");
+        near(
+            rule.y - body,
+            (2.0 + 2.0 * 0.35 + 2.0 * 0.75) * size,
+            "from the text to the rule above the notes",
+        );
+
+        // The rows of a file of lines.
+        let doc = lines_file("measures.rs", 30, 0);
+        let l = lay_with(&doc, &cfg);
+        let code = cfg.code_size;
+        let first = l.code_line_seat(0, 0).expect("the first line");
+        let second = l.code_line_seat(0, 1).expect("the second line");
+        near(second.y - first.y, 2.0 * code, "a row of a code file");
+        near(
+            DocY::from(first.height),
+            2.0 * code,
+            "the height of a line's seat",
+        );
+        assert!(
+            l.runs.iter().all(|r| r.line_height == 2.0 * r.size),
+            "the line box of each run of a code file"
+        );
+    }
+
+    /// The small spaces of a page follow the factor of the gaps, as the
+    /// space around a block does: between two list items, under the
+    /// title of an alert, under a row of a formula or of a picture
+    /// inside a paragraph, and above and under the text of a table's
+    /// row.
+    #[test]
+    fn the_small_gaps_and_the_rows_of_a_table_follow_the_gap() {
+        let cfg = loose();
+        let size = cfg.body_size;
+
+        // From a list item to the next: a row, the space under a block
+        // and the small gap.
+        let doc = markdown::parse("- First\n- Second\n");
+        let l = lay_with(&doc, &cfg);
+        near(
+            run_y(&l, &doc, "Second") - run_y(&l, &doc, "First"),
+            (2.0 + 2.0 * 0.35 + 2.0 * 0.25) * size,
+            "from a list item to the next",
+        );
+
+        // From the title of an alert to its text: a row and the small
+        // gap.
+        let doc = markdown::parse("> [!NOTE]\n> Inside.\n");
+        let l = lay_with(&doc, &cfg);
+        near(
+            run_y(&l, &doc, "Inside.") - run_y(&l, &doc, "Note"),
+            (2.0 + 2.0 * 0.25) * size,
+            "from the title of an alert to its text",
+        );
+
+        // A row of a table: a row of text, with its pad above and
+        // under it.
+        let doc = markdown::parse("| a | b |\n|---|---|\n| c | d |\n");
+        let l = lay_with(&doc, &cfg);
+        assert_eq!(l.table_rows.len(), 2, "a header and a row");
+        for row in &l.table_rows {
+            near(
+                row.bottom - row.top,
+                2.0 * size + 2.0 * (2.0 * 6.0),
+                "a row of a table",
+            );
+        }
+        near(
+            run_y(&l, &doc, "c") - l.table_rows[1].top,
+            2.0 * 6.0,
+            "the text of a row under its pad",
+        );
+
+        // Inside a paragraph, what follows a row of a formula or of a
+        // picture is one small gap lower when the factor is 2 than
+        // when it is 1, the rows being the same.
+        let firm = ViewConfig {
+            measures: metrics::Measures {
+                line: 2.0,
+                gap: 1.0,
+            },
+            ..ViewConfig::default()
+        };
+        let lowest = |l: &LayoutDoc| {
+            let runs = l.runs.iter().map(|r| r.y);
+            let images = l.images.iter().map(|i| i.y);
+            runs.chain(images).fold(DocY::MIN, DocY::max)
+        };
+        // A formula too wide for the line it follows takes a row of
+        // its own, as wide as the column, and the text after it goes
+        // under it.
+        let formula = format!("Sum ${}c$ and more.\n", "a+b+".repeat(20));
+        for (what, text) in [
+            ("the text after a formula's row", formula.as_str()),
+            (
+                "the text after a picture's row",
+                "<img src=\"gone.png\" width=\"700\"> and more.\n",
+            ),
+            (
+                "a picture's row after a picture's row",
+                "<img src=\"gone.png\" width=\"700\"> <img src=\"lost.png\" width=\"700\">\n",
+            ),
+        ] {
+            let doc = markdown::parse(text);
+            let one = lowest(&lay_with(&doc, &firm));
+            let two = lowest(&lay_with(&doc, &cfg));
+            near(two - one, 0.25 * size, what);
+        }
+    }
+
+    /// The first lines of a pass are shaped by the pool's workers, which
+    /// are given the row's height with each line.
+    #[test]
+    fn the_pool_s_workers_shape_in_the_rows_of_the_settings() {
+        let cfg = loose();
+        let doc = lines_file("measures-pool.rs", 200, 0);
+        let serial = lay_with(&doc, &cfg);
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let pool = std::sync::Arc::new(crate::layout::pool::ShapePool::new(2, &fonts.seed()));
+        let (mut pooled, mut pass) = layout_begin(&doc, &cfg, 800.0);
+        pass.attach_pool(std::sync::Arc::clone(&pool));
+        // A slice that has ended seeds the workers and places nothing.
+        layout_more(
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &cfg,
+            &mut pooled,
+            &mut pass,
+            Some(Instant::now()),
+        );
+        let seeded = 4 * pool.width();
+        let waited = Instant::now();
+        while pool.completed() < seeded {
+            assert!(
+                waited.elapsed() < Duration::from_secs(30),
+                "the workers shape"
+            );
+            std::thread::yield_now();
+        }
+        layout_more(
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &cfg,
+            &mut pooled,
+            &mut pass,
+            None,
+        );
+        assert_eq!(serial.runs, pooled.runs);
+        assert_eq!(serial.height, pooled.height);
+    }
+
+    #[test]
+    fn the_pointer_reads_a_row_at_the_layout_s_height() {
+        let cfg = loose();
+        let doc = markdown::parse(
+            "A [link](https://example.com) and HTML.\n\n*[HTML]: Hyper Text Markup Language\n\n<details>\n<summary>More</summary>\n\nHidden.\n\n</details>\n",
+        );
+        let l = lay_with(&doc, &cfg);
+        let run_of = |text: &str| {
+            l.runs
+                .iter()
+                .find(|r| l.run_text(&doc, r) == text)
+                .unwrap_or_else(|| panic!("no run shows {text:?}"))
+        };
+        // Low in the row, under where a standard row ends.
+        let low = DocY::from(1.8 * cfg.body_size);
+        let link = run_of("link");
+        assert_eq!(
+            l.link_at(&doc, link.x + 2.0, link.y + low),
+            Some("https://example.com")
+        );
+        let word = run_of("HTML");
+        assert_eq!(
+            l.abbr_at(&doc, word.x + 2.0, word.y + low),
+            Some("Hyper Text Markup Language")
+        );
+        let summary = run_of("More");
+        assert!(l
+            .summary_at(&doc, summary.x + 2.0, summary.y + low)
+            .is_some());
+    }
+
+    #[test]
+    fn the_index_holds_a_run_over_the_whole_of_its_row() {
+        let doc = lines_file("measures-index.rs", 600, 0);
+        let l = lay_with(&doc, &loose());
+        for (index, run) in l.runs.iter().enumerate() {
+            let y = run.y + DocY::from(1.9 * run.size);
+            let (head, tail) = l.runs_in(y, y);
+            assert!(
+                head.contains(&index) || tail.contains(&index),
+                "the run at {} is not found at {y}",
+                run.y
+            );
+        }
+    }
+
+    /// A buffer that shapes one line to read its advances and its
+    /// direction is given the standard row, whatever the measures of the
+    /// layout (`shape_text_data` in the pool, `shape_text` in the
+    /// selection, `reserve` in the line numbers): the height of a row
+    /// changes none of what such a buffer answers.
+    #[test]
+    fn the_height_of_a_row_changes_no_advance() {
+        let mut fonts = FontStore::new();
+        let texts = [
+            "A plain line, with a tab\tin it.",
+            "مرحبا بالعالم 123 abc",
+            "שלום עולם and English",
+            "fi ffi é \u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467} 12.5",
+        ];
+        for family in [BODY_FAMILY, CODE_FAMILY] {
+            for text in texts {
+                for size in [9.0_f32, 20.0, 27.5] {
+                    let mut shaped = |row: f32| {
+                        let mut buffer =
+                            Buffer::new(&mut fonts.font_system, Metrics::new(size, row));
+                        buffer.set_size(&mut fonts.font_system, None, None);
+                        let attrs = Attrs::new().family(Family::Name(family));
+                        buffer.set_text(
+                            &mut fonts.font_system,
+                            &crate::style::fonts::shapable(text),
+                            &attrs,
+                            Shaping::Advanced,
+                            None,
+                        );
+                        buffer.shape_until_scroll(&mut fonts.font_system, false);
+                        buffer
+                            .layout_runs()
+                            .map(|line| {
+                                let glyphs: Vec<_> = line
+                                    .glyphs
+                                    .iter()
+                                    .map(|g| {
+                                        (
+                                            g.glyph_id,
+                                            g.font_id,
+                                            g.x.to_bits(),
+                                            g.w.to_bits(),
+                                            g.start,
+                                            g.end,
+                                            g.level,
+                                        )
+                                    })
+                                    .collect();
+                                (line.rtl, line.line_w.to_bits(), glyphs)
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let standard = shaped(metrics::Measures::STANDARD.row(size));
+                    assert!(!standard.is_empty(), "{text:?} is shaped");
+                    for line in [0.8, 2.0, 3.0] {
+                        assert_eq!(
+                            standard,
+                            shaped(line * size),
+                            "{text:?} in {family} at {size}, in a row of {line}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

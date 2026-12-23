@@ -7,6 +7,7 @@
 - The files you open line up in a strip above the page, each under its file's name, with the open file underlined and the same height as the sidebar's own caption row. A click on a tab goes back to its file at the place you left it.
 - `Ctrl+W`, a middle click on a tab or the cross on it closes the tab and opens the one beside it. With the last tab closed, the welcome page comes back, and `Alt+Left` opens the file again.
 - A file with unsaved edits asks before it is left, as it does when another file opens; its tab carries a mark meanwhile. Tabs narrow and their names are cut when they do not fit, and past that the strip scrolls with the wheel.
+- The strip wears the look upstream v1.5.0 gave the sidebar's captions: the open tab in full color with an accent underline, the others at 60%, and the tab under the pointer in the sidebar's pill. It stands over the page's margin and above the status bar.
 
 ### Image viewer
 
@@ -21,6 +22,7 @@ Workspace search in the sidebar's Files tab, built on ripgrep's own search crate
 - Press `/` in the Files tab (or click the magnifier in the caption) and type: files match fuzzily across their whole path, ranked best first with the matched characters highlighted, smart about case like every Oryx search.
 - `Enter` opens the selection, `Up`/`Down` move it, `PageUp`/`PageDown` page, `Esc` returns to the tree; the mouse clicks, drags and scrolls the list. The tree's own selection and scroll come back exactly as they were left.
 - The walk respects `.gitignore` and `.ignore` and skips hidden folders, the way `fd` does, and a changed folder re-indexes behind the results rather than in front of them.
+- With the new sidebar of upstream v1.5.0, the query row stands where the tree's pinned row does and the magnifier sits at the right end of the Files caption. The results have the sidebar's thin scrollbar, shown while the mouse is over the list and for a second after a scroll, and its thumb can be dragged.
 
 ### Search in files
 
@@ -31,6 +33,169 @@ Workspace search in the sidebar's Files tab, built on ripgrep's own search crate
 ### Input method
 
 - The input method of the system works in the editor and in the text fields, as upstream v1.4.0 brought it: the letters show at the caret, underlined, and the candidates open beside them. In this fork the `Input method` setting starts on, since the input method was always on here before; upstream's setting starts off. The setting (`Ctrl+,`) turns it off, and the choice is kept.
+
+## v1.5.0
+
+This is a major release for writers and journalists. It also ships a new modern UI (yes, I know, the old one came from the 90s). New in this release: a focus mode that dims the text around the lines you write, a typewriter mode that keeps your line in the middle of the window, and a status bar. You can now choose the width of the text and the space between the lines, and show the front matter of a Markdown file as a table, or even hide it. Oryx is also faster: a key in the editor takes about 7 ms of work instead of 26, and code gets its colors three to four times sooner. The text you copy from a PDF is now right, and two crashes were fixed. Thanks to all those who reported issues or proposed improvements.
+
+### New features
+
+#### Editor
+
+- **Focus mode:** You can now write with the text around your line dimmed. Press `F8` in the editor, or choose a number of lines in `Focus mode`, in the General tab of the settings: the line you write and the lines around it stay in full color. You choose 1, 3, 5, 7 or 9 lines. The status bar shows a figure sitting cross-legged while the mode is on.
+- In focus mode a click moves the lines in full color to the line you clicked. When you scroll or select with the mouse, the text is in full color again, and it is dimmed again when you type or click.
+- **Typewriter mode:** The line you write now stays in the middle of the window, and the text scrolls. Press `F9` in the editor, or turn on `Typewriter mode` in the General tab of the settings. At the end of a file the last line is in the middle too, with an empty space under it. Before, the line you wrote at the end of a file was at the bottom of the window. The status bar shows a typewriter while the mode is on.
+- In typewriter mode the mouse does not move the page. You can click, select and scroll with the wheel, and the next key brings the line back to the middle. A key costs the same with the mode on, in an 8 MB file too.
+- **Text width:** You can now choose the most characters on a line, with `Text width` in the Text tab: `Max`, or a number from 40 up. The text is then a centered column, in text files and in markdown files while you edit them. Before, a line was as wide as the page.
+- **Faster typing:** A key in the editor now costs about 7 ms of work at the pace of fast typing, in a file such as `FEATURES.md`. Before, it cost 26 ms. Oryx now paints only the line you typed in, where it painted five screens.
+- With the sidebar open, a key now costs 0.2 to 0.4 ms more than with it closed. Before, it cost 1.9 ms more.
+
+#### Display
+
+- **Line spacing:** You can now choose the vertical space between the lines, with `Markdown spacing` and `Plain text spacing` in the Text tab: from 40% to 200% of the standard space, in steps of 10%. The size of the text does not change. Before, the space between the lines was fixed.
+- `Markdown spacing` applies to markdown pages while you read them, to books and to the help page, with the space between paragraphs, between list items and in the rows of a table. `Plain text spacing` applies to code files, to text files, and to markdown files while you edit them.
+- **Front matter as a table:** The front matter at the top of a markdown file is now shown as a table: a row per key, with the key at the left and its value at the right. A list is on one line, a nested key is under its key, and a value that is a web address is a link. Before, it was a panel of faint lines.
+- You can choose how the front matter of a markdown file is shown, with `Front matter` in the Text tab: `Table`, `Text` or `Hidden`. The PDF export has a separate `Front matter` setting, in the PDF tab.
+- You can now select the text of the front matter to the character, and the search highlights a match on its own letters. Before, a selection or a match took the whole line.
+- The text of a quote or of an alert now has room above its first line and under its last one, on the page and in the PDF. Before, it was close to the edges of its panel.
+- The page now has a small margin at the top and at the bottom of the window. Before, the first or the last line of text could look cut by the edge of the window or by the status bar. A comic has no margin.
+- A notice now has a dot before its text: green when Oryx did what you asked, red when it could not, blue for information. It shows for two seconds, then goes. Before, the notices looked the same, and each faded out.
+- The question about unsaved changes has a new look. It is in the middle of the window, `Discard changes` is in red, and the keys are shown in small frames at the bottom. Before, it was higher in the window.
+- The progress of a PDF export has the look of the dialogs, with `Esc` in a small frame.
+
+#### Status bar
+
+- You can now turn on a status bar in the settings (`Ctrl+,`). It is a row at the bottom of the window with the path of the file, the line and the column of the caret, the zoom, and the words, characters, lines and reading time. Icons show what has the keys, the mode, unsaved changes and the direction you set. A new install starts with it on. Before, the settings had a word count alone, in the bottom right corner.
+- The status bar shows the size of the file after its path, such as `12 KB` or `8.2 MB`. It is the size on the disk: it changes when you save, not while you type. In a narrow window the size stays and the path is hidden.
+- The `F1` page lists the icons of the status bar, what each one means, and the key that changes it.
+- The sign that Oryx is busy is now a small diamond, at the right end of the status bar or in the bottom right corner. Before, it was a dot, which the status bar now uses for unsaved changes.
+
+#### Syntax colors
+
+- **Faster colors:** Oryx now colors code three to four times faster, with the same colors. A Rust file of 50 MB has all its colors after 36 s. Before, it took 138 s.
+- After `Ctrl+E`, Oryx now colors the source of an 8 MB Markdown file in 3 s. Before, it took 79 s.
+
+#### Settings
+
+- **Tabs:** The settings dialog (`Ctrl+,`) now has three tabs, General, Text and PDF. `Tab` goes to the next tab and `Shift+Tab` to the previous one. Before, it was one list of ten rows.
+- **New look:** The rows are closer together, the values are aligned at the right, and a setting that is on or off has a switch. The keys are shown in small frames at the bottom.
+- **PDF tab:** The export settings are now the PDF tab of the settings dialog: theme, fonts, sizes, page size, orientation and page numbers. `Ctrl+P` exports with them. Before, they were in a separate dialog, opened with `Ctrl+Shift+P`. That key now exports, as `Ctrl+P` does.
+- The PDF now has its own `Justify` setting in the PDF tab, for markdown files and books. It is on by default. Before, the PDF followed `Ctrl+J`, and a markdown file was not justified in the PDF unless you had justified it on the screen.
+- The PDF export has a separate setting, `Line spacing`, in the PDF tab, from 40% to 200% too. It does not follow the two settings of the Text tab. Before, the space between the lines of a PDF was fixed.
+- **Copy on right click:** You can now copy with a right click. Turn on `Copy on right click` in the General tab: a right click anywhere on the page then copies the selection, as `Ctrl+C` does, and a notice says `Copied`. It is off by default. Before, the right button did nothing.
+- A line under the rows now says what the selected row applies to. For `Body size` it says "Markdown pages, books and text files". Before, nothing said that the body size does not apply to a code file.
+- The row under the mouse is now highlighted in the settings dialog. Before, nothing showed which row the mouse was on.
+- The lists of the settings (the theme of the PDF, the fonts) have the new look too. A dot marks the name in use, the row under the mouse is highlighted, and the list opens with the name in use in the middle. Before, it opened with that name at the top.
+- The lists of the settings now have a scrollbar, the thin one of the sidebar, and you can drag it. Before, they had none.
+- The `Theme` setting of the PDF now shows the colors of the theme before its name.
+
+#### Themes
+
+- **New list:** In the list of themes (`Ctrl+T`), each theme shows its colors in a small chip, the light themes and the dark themes are in two groups, each under its name, and the keys are shown in small frames at the bottom. Before, each theme had two colored squares.
+- **New editor:** The theme editor now opens at the right side of the window and is narrower, so more of the page stays in view. The color picker is above the list of colors, the colors are in groups, each under its name, and the keys are shown in small frames at the bottom. Before, it opened in the middle of the window, with the picker beside the list.
+- In the theme editor, a small square now shows the color before your change beside the color now. A click on its left half puts the color back as it was.
+- A dot now marks the theme you use, wherever you are in the list. Before, nothing marked it once you moved to another theme.
+- The icons that edit, duplicate and delete a theme now show on the selected theme and on the theme under the mouse. Before, they were on each row.
+- The icon that deletes a custom theme is now a bin. The first click turns it red and the second click deletes the theme, as before. When the mouse leaves the theme, the bin is no longer red. Before, the icon stayed red until you selected another theme.
+
+#### Sidebar
+
+- **New look:** The tabs are plain words, the icons are lighter and drawn in one style, and the row under the mouse is highlighted.
+- Two icons on the `..` line locate the open file and show your home folder.
+- The scrollbars of the page and of the sidebar are now thin. They show while the mouse is over the page or the list, and for a second after you scroll, and they get wider when the mouse comes near. Before, they were always shown, and the sidebar's covered the end of the rows.
+- The `..` line now stays at the top of the files tab while the list scrolls. Before, it scrolled away with the list.
+
+#### Search
+
+- **New look:** Each field is in a box, with an icon that stays while you type, and the field you type in has a colored outline. `.*` is tinted when regular expressions are on, and `Ctrl+Enter` is shown in a small frame. Before, the two fields were two lines of one rounded bar.
+- **Faster regular expressions:** Regular expressions with a word boundary are now several times faster in a big file. On an 8 MB Markdown page, `\bthe\b` takes 55 ms and `\w+ing\b` 144 ms. Before, they took 230 ms and 962 ms.
+- A lookbehind can now have any length, as in `(?<=a+)b`. Before, it was an invalid pattern.
+- When a pattern is not valid, the search field alone is outlined in red. Before, the whole bar was.
+- The go to line field (`Ctrl+G`) has the same look.
+
+### Fixes
+
+#### PDF export
+
+The text you copy from a PDF is now the text of the page. Before, a letter could be copied with an accent or a vowel mark that it did not have, in Latin, Arabic and Hebrew. Text in Bengali, Tamil, Hindi, Thai and other scripts with joined letters is now copied as it is written, in the readers that support it, such as Okular. Before, the letters were repeated or in another order. The export takes about 5% longer.
+
+You can now use a font such as Cantarell in a PDF. Before, the export failed. Chinese, Japanese and Korean text in the variable Noto Sans CJK font (its TrueType form) is now in the PDF. Before, it was missing, with no notice.
+
+A table row of several lines now stays on one page. Before, it could be cut in two. Tabs, thin spaces and the words around a soft hyphen are now at their place. Before, in a code block that starts with a tab, each space was as wide as a tab.
+
+Oryx no longer cancels a PDF export when you press `Ctrl+,` or `Ctrl+T`. Before, the export stopped with no notice.
+
+#### Search
+
+Oryx no longer crashes on a pattern where a group refers to itself, such as `(?:(\1|a)b){2}`. A pattern such as `\bhttps?://\S+` now works in an 8 MB file. Before, the search bar called it invalid. A flag set inside a group now ends with the group: `X(a(?i)b)c` no longer finds `XaBC`.
+
+A search now starts from the place you are reading in three more cases: below a closed `<details>` section, on a page with footnotes, and after you reload a big file. Before, the page could stay where it was, or jump to a footnote or near the top of the file.
+
+When you replace a match, Oryx now shows the next one, even when it is far away. Before, the next `Enter` could replace a match you could not see. When the next match is inside a closed `<details>` section, the page now goes to it. Before, the section opened and the page did not move.
+
+#### Editor and dialogs
+
+A double click on a file in the sidebar no longer answers the question about unsaved changes. Before, the second click could press `Discard changes`, and your edits were lost. In that question, a long file name is now cut with an ellipsis, and a button is no longer highlighted once the mouse leaves the window.
+
+Oryx no longer crashes when a dialog is open in a very small window, under 80 px wide or under 36 px high.
+
+When you zoom in with the caret on the last line of the window, that line now stays in view. Before, at some zoom levels, it was hidden until the next key.
+
+A theme can no longer be renamed to the name of another theme of the list. Before, a theme renamed `nord` hid the `nord` that comes with Oryx. When you rename the theme that the PDF uses, the PDF now keeps it. In the theme editor, the dot after the theme's name now goes when the colors are back as they were. Before, it stayed until you saved.
+
+A pasted picture is now named with a number, for example `notes-1796308453.png`. Before, the name had the date and the minute. The pictures already pasted are not renamed. Oryx no longer uses the date library, which is not maintained any more.
+
+#### Big files
+
+While Oryx is still laying out a big file, the page now stays at the same place when you zoom or resize the window: after you type, after you leave the editor and after you reload the file. Before, it could go back near the top of the file, or to lines far away. `Ctrl+E` now opens the editor on the lines the window shows. Before, the caret went near the top of the file, and the first letter you typed took the page there.
+
+Far down a big page, a zoom step, a resize, the sidebar and the justification no longer show another place for a moment. Before, it lasted more than a second at the end of an 8 MB page.
+
+With line numbers on, in a narrow window, Oryx no longer measures a file of 100,000 lines or more again when you leave the `F1` page. On 120,000 lines, opening and closing the page costs 0.2 s of work. Before, it cost 3.5 s.
+
+#### Markdown pages
+
+Oryx now opens a file with characters that no installed font has in about a second, and shows each of them as a box. Before, a file of rare Chinese characters took 14 s and 830 MB on a computer with 850 fonts.
+
+The text after a small picture in a line, such as an icon or a badge, now goes on after the picture. Before, a long text went to the next line, and the picture stayed alone. Two line breaks in a row now leave an empty line in a paragraph that has an inline formula. Before, the empty line could be missing.
+
+A list written on several lines in the front matter is now shown with its items, and a nested key under its key. Before, a line with no colon was dropped.
+
+The text, the pictures and the backgrounds no longer move by one pixel when you stop dragging the scrollbar or a selection.
+
+The tooltip of an abbreviation now goes away when the page moves under a still mouse, and when you press `Ctrl+E`. Before, it stayed on screen until the mouse moved. It no longer follows the mouse while you select text, and it now shows when a selection ends on an abbreviation.
+
+#### Math
+
+Chinese, Japanese and Korean text in a formula now has the room it needs, inside `\text{...}` and outside it. Before, the characters overlapped each other and the text after them.
+
+In a formula, a character that the math font does not have is now drawn in the body font, in the color of the formula. Arabic and Hebrew use Amiri and David Libre, as in a paragraph. Before, the whole `\text{...}` was drawn in the code font, in the color of an unknown command.
+
+Thanks to `@CoazMoxuan` for reporting both.
+
+#### Arabic and Hebrew
+
+In a justified line of Arabic or Hebrew text, a dash, a slash, a bracket or a quotation mark between two spaces now has a space on each side. Before, it touched the next word. A digit alone, such as `٣`, and an Arabic comma had the same fault in Arabic and Persian text.
+
+In a justified line that mixes Arabic or Hebrew words with Latin words, the words are now evenly spaced. Before, some words were a few pixels off.
+
+#### Sidebar and settings
+
+The sidebar now shows the open file when it opens, and when you open another file. Before, the file could be further down the list, out of view. A click in the small gap above or under the list now does nothing. Before, it opened the file of a hidden row.
+
+`Left` now scrolls the sidebar to the selected line. Before, only the status bar showed that the keys had moved. In the outline, the arrow keys now start from the heading you are reading. Before, they started from the first heading of the file.
+
+The tab that is not open, the deeper headings of the outline and the names of hidden files are now dimmed. In a light theme whose accent color is hard to read, such as `ayu-light`, the name of the open file is now in the normal text color.
+
+When you step the interface scale or the zoom up and back down, the value now comes back exactly. Before, a size could end one pixel smaller. A step that changes nothing, such as a size already at its end, no longer lays the page out again. In a window 400 px wide, the names of the settings no longer cover the left arrow of their value.
+
+#### Windows, macOS and Linux
+
+On Windows, the Task Manager now shows Oryx as `Oryx Editor`. Before, it showed `Fast editor for markdown and code, reader for ebooks and comics`.
+
+On a Mac, the list of fonts no longer shows the hidden fonts of the system, whose names start with a dot. Before, picking one, such as LastResort, could show each character as a placeholder.
+
+On Linux with X11, Oryx no longer asks the display for the size of the window at each move of the mouse, wheel step and key. Ten wheel steps now make 11 such requests, one per frame. Before, they made 70.
 
 ## v1.4.0
 

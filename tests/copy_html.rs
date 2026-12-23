@@ -472,6 +472,56 @@ fn frontmatter_becomes_a_small_table() {
     assert_eq!(html.texts("p"), ["Body."]);
 }
 
+/// The table of the copy has the rows of the page's table: a list on
+/// one line, a nested key under its key, a value kept as written.
+#[test]
+fn a_frontmatter_with_a_list_and_nested_keys_is_copied_whole() {
+    let html = html_of_markdown(
+        "---\ntags:\n  - a\n  - b\nauthor:\n  name: Me\nodd: {x: 1}\n---\n\nBody.\n",
+    );
+    assert_eq!(
+        html.texts("td"),
+        ["tags", "a, b", "author", "", "name", "Me", "odd", "{x: 1}"]
+    );
+    // A block that is no list of keys is copied as its lines.
+    let html = html_of_markdown("---\n- a\n- b\n---\n\nBody.\n");
+    assert_eq!(html.texts("pre"), ["- a\n- b"]);
+}
+
+/// A value of the table that is a web address is a link in the copy,
+/// as it is on the page: a plain value and an item of a list. A line
+/// of a text under `|` is none.
+#[test]
+fn a_web_address_of_a_frontmatter_is_a_link_in_the_copy() {
+    let html = html_of_markdown(
+        "---\nsite: https://example.org/a?b=1&c=2\nsee:\n  - https://example.org/x\n  - a note\ntext: |\n  https://example.org/line\n---\n\nBody.\n",
+    );
+    let links: Vec<(String, String)> = html
+        .elements("a")
+        .iter()
+        .map(|a| (text_of(a), attr(a, "href").unwrap_or_default()))
+        .collect();
+    let link = |address: &str| (address.to_string(), address.to_string());
+    assert_eq!(
+        links,
+        [
+            link("https://example.org/a?b=1&c=2"),
+            link("https://example.org/x"),
+        ]
+    );
+    assert_eq!(
+        html.texts("td"),
+        [
+            "site",
+            "https://example.org/a?b=1&c=2",
+            "see",
+            "https://example.org/x, a note",
+            "text",
+            "https://example.org/line",
+        ]
+    );
+}
+
 struct OnePixel;
 
 impl Pictures for OnePixel {
@@ -990,4 +1040,37 @@ fn footnote_references_that_touch_are_parted_in_the_copy() {
         html.contains("<sup>1</sup><sup>,</sup><sup>2</sup>"),
         "{html}"
     );
+}
+
+#[test]
+fn the_picture_of_a_formula_does_not_follow_a_line_spacing() {
+    // Task 499: the copy is an export, and a reading setting does not
+    // reach it. One formula gives one picture, whatever the space
+    // between the lines of the page it is copied from.
+    use oryx::layout::metrics::Measures;
+    let theme = Theme::default_dark();
+    for (tex, display) in [
+        ("x^2 + y^2", false),
+        ("\\sum_{n=1}^{\\infty} n", false),
+        ("\\sum_{n=1}^{\\infty} n", true),
+        ("\\frac{a}{b}", false),
+    ] {
+        let mut answers = Vec::new();
+        for percent in [100, 40, 70, 200] {
+            let cfg = oryx::layout::ViewConfig {
+                measures: Measures::spaced(percent),
+                ..oryx::layout::ViewConfig::default()
+            };
+            let mut fonts = oryx::style::fonts::FontStore::new();
+            let mut media = oryx::doc::images::MediaCache::offline("tests/fixtures".into());
+            let mut pictures = page_pictures(&theme, &cfg, &mut fonts, &mut media);
+            let picture = pictures.math(tex, display).expect("a picture");
+            answers.push((percent, picture.width, picture.height, picture.bytes));
+        }
+        let (_, width, height, bytes) = &answers[0];
+        for (percent, w, h, b) in &answers[1..] {
+            assert_eq!((w, h), (width, height), "{tex:?} at {percent}%: the size");
+            assert!(b == bytes, "{tex:?} at {percent}%: the pixels");
+        }
+    }
 }

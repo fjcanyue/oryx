@@ -568,6 +568,21 @@ pub fn relayout_after_resize(laid_width: f32, avail: Option<f32>) -> bool {
     avail.is_some_and(|avail| avail != laid_width)
 }
 
+/// How far outside its rows the ink of a line can stand, for a patch
+/// of `rows`: `reach`, the tallest line of the view, on a page. In a
+/// file of lines each row has one height and no line is a heading, so
+/// the ink of a line stands within one row of it. One row is then the
+/// bound, and the strip of a key is half as tall.
+fn patch_reach(layout: &LayoutDoc, doc: &Document, rows: &Range<DocY>, reach: f32) -> f32 {
+    if !super::gutter::numbered(doc) {
+        return reach;
+    }
+    crate::layout::code_lines_in(layout, doc, rows.clone())
+        .into_iter()
+        .find_map(|(block, lines)| layout.code_line_seat(block, lines.start))
+        .map_or(reach, |seat| reach.min(seat.height))
+}
+
 /// Painted pixels for `[y_top, y_top + height)` at full window width,
 /// covering the viewport plus two viewport heights above and below.
 pub struct BandCache {
@@ -580,12 +595,19 @@ pub struct BandCache {
     /// was inside a code block, so lines of the band may be missing,
     /// and the line numbers under the top of the block are.
     pub partial: bool,
+    /// Painted with no rectangle over the document, a selection's or a
+    /// search's. `patch` paints the document alone, so it leaves a band
+    /// that holds such rectangles to be painted whole.
+    pub plain: bool,
 }
 
 impl BandCache {
     /// Paints a band recentered on `scroll_y`: five viewport heights,
     /// clamped so it never starts above the document top. `numbers` is
-    /// the line numbers' color, None when they are off.
+    /// the line numbers' color, None when they are off. `tail` is the
+    /// empty space the view can show under the end of the page, zero
+    /// but in typewriter mode: the band reaches that far down, so that
+    /// it holds a view there.
     #[allow(clippy::too_many_arguments)]
     pub fn repaint(
         layout: &LayoutDoc,
@@ -598,10 +620,11 @@ impl BandCache {
         scroll_y: DocY,
         width: u32,
         viewport_h: u32,
+        tail: DocY,
     ) -> BandCache {
         let height = viewport_h * 5;
         let doc_height = layout.height;
-        let y_top = BandCache::top(scroll_y, viewport_h, doc_height);
+        let y_top = BandCache::top(scroll_y, viewport_h, doc_height + tail);
         let pixels = super::band_numbered(
             layout, doc, theme, fonts, media, extra, numbers, y_top, width, height,
         );
@@ -612,6 +635,80 @@ impl BandCache {
             height,
             doc_height,
             partial: !layout.slides(),
+            plain: extra.is_empty(),
+        }
+    }
+
+    /// Paints the rows `rows` of the document again, in place: what a
+    /// key or a recolor changed when no row moved. `reach` is how far
+    /// the ink of a line can stand outside its rows, the tallest line
+    /// of the view. The rows are copied a reach wider than asked, and
+    /// painted a reach wider than copied, so that the ink of the lines
+    /// around them is in the copy as a whole paint has it. Answers
+    /// false when the band cannot take it, and the band is then to be
+    /// dropped: a band with rectangles over the document, one painted
+    /// in part, a document whose height changed, a layout that holds
+    /// its window and cannot slide it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch(
+        &mut self,
+        layout: &LayoutDoc,
+        doc: &crate::doc::model::Document,
+        theme: &Theme,
+        fonts: &mut FontStore,
+        media: &mut MediaCache,
+        numbers: Option<crate::style::theme::Rgba>,
+        rows: Range<DocY>,
+        reach: f32,
+    ) -> bool {
+        // `partial` says something of a layout that holds a window
+        // only: one that keeps each row cannot slide, and misses none.
+        let windowed = layout.window_span().is_some();
+        if !self.plain
+            || layout.height != self.doc_height
+            || (windowed && (self.partial || !layout.slides()))
+        {
+            return false;
+        }
+        let reach = DocY::from(patch_reach(layout, doc, &rows, reach).max(0.0).ceil());
+        let band_bottom = self.y_top + DocY::from(self.height);
+        let first = (rows.start.floor() - reach).max(self.y_top);
+        let last = (rows.end.ceil() + reach).min(band_bottom);
+        if first >= last {
+            // The rows are outside the band.
+            return true;
+        }
+        // Whole pixels from the band's own top, which is whole: the
+        // strip is drawn on the pixels a whole paint gives its rows.
+        // That holds for a line the band's top cuts, since the painter
+        // takes the floor of a place.
+        let top = (first - reach).max(0.0);
+        let height = (last + reach - top) as u32;
+        let strip = super::band_numbered(
+            layout,
+            doc,
+            theme,
+            fonts,
+            media,
+            &[],
+            numbers,
+            top,
+            self.width,
+            height,
+        );
+        let width = self.width as usize;
+        let from = (first - top) as usize * width;
+        let to = (first - self.y_top) as usize * width;
+        let len = (last - first) as usize * width;
+        match (
+            strip.get(from..from + len),
+            self.pixels.get_mut(to..to + len),
+        ) {
+            (Some(new), Some(old)) => {
+                old.copy_from_slice(new);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1378,6 +1475,7 @@ mod tests {
             height,
             doc_height,
             partial: false,
+            plain: true,
         }
     }
 
@@ -1417,6 +1515,7 @@ mod tests {
             height: rows,
             doc_height: 1000.0,
             partial: false,
+            plain: true,
         };
         let view = b.view(103.0, 2);
         assert_eq!(view.len(), 8);
@@ -1427,6 +1526,742 @@ mod tests {
     /// The edge a pointer is at or past, and the pixels past it: the
     /// edge's own pixel row counts, so a maximized window scrolls too;
     /// a row inside does not.
+    /// A file of lines with its colors, as the editor holds it.
+    fn colored(token: &str, text: &str) -> Document {
+        let mut doc = load::code_document(Some(token), text);
+        let source = std::sync::Arc::clone(&doc.source);
+        if let BlockKind::CodeBlock {
+            language,
+            lines,
+            highlights,
+            exact,
+        } = &mut doc.blocks[0].kind
+        {
+            *highlights = crate::style::highlight::spans(&source, lines, language.as_deref());
+            *exact = highlights.len();
+        }
+        doc
+    }
+
+    /// The two paints of an edit, each beside the band painted whole:
+    /// the key, where the rows of `lines` are painted again with their
+    /// new text and colors while the other lines keep the colors they
+    /// had, then the recolor, where the worker's colors for the lines
+    /// below arrive and their rows are painted again. None when the
+    /// edit moved a row or changed the count of lines, which a patch
+    /// does not take. The second pair is left out when the new colors
+    /// move a row.
+    #[allow(clippy::too_many_arguments)]
+    fn patched_and_whole(
+        token: &str,
+        before: &str,
+        after: &str,
+        lines: std::ops::Range<usize>,
+        zoom: f32,
+        numbers: bool,
+        scroll: DocY,
+        size: (u32, u32),
+        windowed: bool,
+        fonts: &mut FontStore,
+    ) -> Option<Vec<(Vec<u32>, Vec<u32>)>> {
+        let theme = Theme::default_dark();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let cfg = ViewConfig {
+            zoom,
+            ..ViewConfig::default()
+        };
+        let numbers = numbers.then_some(theme.syntax.comment);
+        let (width, viewport) = size;
+        let count = after.lines().count();
+        if before.lines().count() != count {
+            return None;
+        }
+        let rows_of = |doc: &Document| match &doc.blocks[0].kind {
+            BlockKind::CodeBlock { highlights, .. } => highlights.clone(),
+            _ => Vec::new(),
+        };
+        let (old, full) = (colored(token, before), colored(token, after));
+        // At the key the edit's lines have their colors, the others
+        // the colors of before.
+        let mut new = full.clone();
+        let (old_rows, full_rows) = (rows_of(&old), rows_of(&full));
+        if let BlockKind::CodeBlock { highlights, .. } = &mut new.blocks[0].kind {
+            for (line, row) in highlights.iter_mut().enumerate() {
+                if !lines.contains(&line) {
+                    // A row of before covers its own line's bytes: it
+                    // fits a line of the same text.
+                    row.clone_from(&old_rows[line]);
+                }
+            }
+        }
+        let mut lay = |doc: &Document| {
+            if !windowed {
+                return layout(doc, &theme, fonts, &mut media, &cfg, width as f32);
+            }
+            held_around(
+                doc,
+                &theme,
+                fonts,
+                &mut media,
+                &cfg,
+                width as f32,
+                scroll,
+                viewport as f32,
+            )
+        };
+        let (lay_old, lay_new, lay_full) = (lay(&old), lay(&new), lay(&full));
+        let rows = lay_new.code_rows(0, lines.clone(), count)?;
+        if lay_old.height != lay_new.height || lay_old.code_rows(0, lines.clone(), count)? != rows {
+            return None;
+        }
+        let mut band = BandCache::repaint(
+            &lay_old,
+            &old,
+            &theme,
+            fonts,
+            &mut media,
+            &[],
+            numbers,
+            scroll,
+            width,
+            viewport,
+            0.0,
+        );
+        let reach = cfg
+            .measures
+            .tallest_line(cfg.body_size, cfg.code_size, cfg.zoom);
+        if !band.patch(
+            &lay_new, &new, &theme, fonts, &mut media, numbers, rows, reach,
+        ) {
+            // Rows at the band's top: the band would be painted whole.
+            return None;
+        }
+        let whole = BandCache::repaint(
+            &lay_new,
+            &new,
+            &theme,
+            fonts,
+            &mut media,
+            &[],
+            numbers,
+            scroll,
+            width,
+            viewport,
+            0.0,
+        );
+        let mut pairs = vec![(band.pixels.clone(), whole.pixels)];
+        // The recolor: each line whose colors changed, its rows.
+        let same_rows = lay_full.height == lay_new.height
+            && (0..count).all(|l| lay_full.code_line_seat(0, l) == lay_new.code_line_seat(0, l));
+        if same_rows {
+            let mut taken = true;
+            for line in (0..count).filter(|l| !lines.contains(l) && old_rows[*l] != full_rows[*l]) {
+                let rows = lay_full.code_rows(0, line..line + 1, count)?;
+                taken &= band.patch(
+                    &lay_full, &full, &theme, fonts, &mut media, numbers, rows, reach,
+                );
+            }
+            if taken {
+                let whole = BandCache::repaint(
+                    &lay_full,
+                    &full,
+                    &theme,
+                    fonts,
+                    &mut media,
+                    &[],
+                    numbers,
+                    scroll,
+                    width,
+                    viewport,
+                    0.0,
+                );
+                pairs.push((band.pixels, whole.pixels));
+            }
+        }
+        Some(pairs)
+    }
+
+    /// The layout as the window holds it: measured whole, its rows kept
+    /// around the view alone, the band's rows brought in.
+    #[allow(clippy::too_many_arguments)]
+    fn held_around(
+        doc: &Document,
+        theme: &Theme,
+        fonts: &mut FontStore,
+        media: &mut MediaCache,
+        cfg: &ViewConfig,
+        width: f32,
+        scroll: DocY,
+        viewport: f32,
+    ) -> LayoutDoc {
+        use crate::layout::{layout_begin, layout_more, window_to};
+        let (mut lay, mut pass) = layout_begin(doc, cfg, width);
+        pass.retain_around(0.0, viewport);
+        layout_more(doc, theme, fonts, media, cfg, &mut lay, &mut pass, None);
+        let scroll = scroll.min((lay.height - DocY::from(viewport)).max(0.0));
+        window_to(
+            doc, theme, fonts, media, cfg, &mut lay, None, scroll, viewport, true,
+        );
+        lay.index_more();
+        lay
+    }
+
+    /// Lines of Rust, some long enough to take several rows.
+    fn rust_lines(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| match i % 5 {
+                0 => format!("fn item_{i}(value: usize) -> Option<usize> {{"),
+                1 => format!("    let text_{i} = \"a string with words, long enough to wrap in a narrow window {i}\"; // and a comment after it"),
+                2 => format!("    // gÿ Ålpha {i}: a comment with tall and deep letters"),
+                3 => format!("    Some(value + {i})"),
+                _ => "}".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_patched_band_equals_a_band_painted_whole() {
+        let lines = rust_lines(120);
+        let before = lines.join("\n") + "\n";
+        let mut fonts = FontStore::new();
+        // A letter typed in a line of each kind, at the band's top, in
+        // its middle and at its end; the view is 100 pixels, the band 500.
+        for (line, zoom, numbers, scroll) in [
+            (0usize, 1.0f32, false, 0.0),
+            (1, 1.0, true, 0.0),
+            (2, 1.25, false, 0.0),
+            (22, 1.0, false, 300.0),
+            (31, 1.25, true, 430.6),
+            (33, 1.5, true, 500.0),
+            (118, 1.0, true, 100_000.0),
+            (119, 1.25, false, 100_000.0),
+        ] {
+            let mut edited = lines.clone();
+            // A letter for another, so that no row moves: a keyword
+            // that comes or goes, a tall letter, another bracket.
+            edited[line] = match line % 5 {
+                0 => edited[line].replacen("fn item", "if item", 1),
+                1 => edited[line].replacen("a string", "Å string", 1),
+                2 => edited[line].replacen("comment", "cÉmment", 1),
+                3 => edited[line].replacen("Some", "None", 1),
+                _ => edited[line].replacen('}', ")", 1),
+            };
+            assert_ne!(edited[line], lines[line]);
+            let after = edited.join("\n") + "\n";
+            for windowed in [true, false] {
+                let Some(pairs) = patched_and_whole(
+                    "rust",
+                    &before,
+                    &after,
+                    line..line + 1,
+                    zoom,
+                    numbers,
+                    scroll,
+                    (420, 100),
+                    windowed,
+                    &mut fonts,
+                ) else {
+                    panic!("the edit of line {line} moved a row: the case tests nothing");
+                };
+                for (step, (patched, whole)) in pairs.iter().enumerate() {
+                    let differing = patched.iter().zip(whole).filter(|(a, b)| a != b).count();
+                    assert_eq!(
+                        differing, 0,
+                        "line {line}, zoom {zoom}, numbers {numbers}, scroll {scroll}, windowed {windowed}, step {step}: pixels differ"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_patched_band_of_markdown_source_equals_a_band_painted_whole() {
+        let lines: Vec<String> = (0..80)
+            .map(|i| match i % 4 {
+                0 => format!("## Heading {i}"),
+                1 => format!("A paragraph with **bold words {i}**, *italic ones* and `code`, long enough to take more than one row of the window."),
+                2 => format!("- an item with a [link {i}](https://example.com/{i})"),
+                _ => String::new(),
+            })
+            .collect();
+        let before = lines.join("\n") + "\n";
+        let mut fonts = FontStore::new();
+        let mut compared = 0;
+        for (line, zoom, scroll) in [
+            (0usize, 1.0f32, 0.0),
+            (1, 1.25, 0.0),
+            (41, 1.0, 600.0),
+            (42, 1.25, 610.4),
+        ] {
+            let mut edited = lines.clone();
+            // The line becomes bold, or stops being a heading: the face changes.
+            edited[line] = match line % 4 {
+                0 => edited[line].replacen("## ", "#x ", 1),
+                1 => edited[line].replacen("bold words", "bold wordz", 1),
+                _ => edited[line].replacen("an item", "an **it**", 1),
+            };
+            let after = edited.join("\n") + "\n";
+            let Some(pairs) = patched_and_whole(
+                "md",
+                &before,
+                &after,
+                line..line + 1,
+                zoom,
+                true,
+                scroll,
+                (460, 120),
+                true,
+                &mut fonts,
+            ) else {
+                continue;
+            };
+            compared += 1;
+            for (step, (patched, whole)) in pairs.iter().enumerate() {
+                assert!(
+                    patched == whole,
+                    "line {line}, zoom {zoom}, scroll {scroll}, step {step}: pixels differ"
+                );
+            }
+        }
+        assert!(
+            compared >= 3,
+            "{compared} cases moved no row: the test compares too few"
+        );
+    }
+
+    /// Random lines of code or of markdown source, one line replaced
+    /// by another: where no row moves, the band with that line's rows
+    /// painted again is the band painted whole, at any zoom, width and
+    /// place of the view, with the line numbers or without.
+    #[test]
+    #[ignore]
+    fn fuzz_band_patch() {
+        use proptest::prelude::*;
+        const WORDS: [&str; 24] = [
+            "fn", "let", "if", "value", "Ålpha", "gÿp", "\"text\"", "// note", "42", "0x1F", "{",
+            "}", "(", ")", "**bold**", "*it*", "`code`", "# Head", "- item", "[a](b)", "\t", "=>",
+            "É", "",
+        ];
+        let config = ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        let word = || prop::sample::select(WORDS.to_vec());
+        let line = || prop::collection::vec(word(), 0..14);
+        let fonts = std::cell::RefCell::new(FontStore::new());
+        let compared = std::cell::Cell::new(0usize);
+        proptest!(config, |(
+            lines in prop::collection::vec(line(), 12..70),
+            at in any::<prop::sample::Index>(),
+            swap in any::<prop::sample::Index>(),
+            with in word(),
+            whole_line in prop::option::weighted(0.25, line()),
+            markdown in any::<bool>(),
+            zoom in prop::sample::select(vec![1.0f32, 1.1, 1.25, 1.5, 2.0]),
+            numbers in any::<bool>(),
+            scroll in 0.0f64..4000.0,
+            width in 260u32..700,
+            viewport in 60u32..180,
+            windowed in any::<bool>(),
+        )| {
+            let at = at.index(lines.len());
+            let mut edited = lines.clone();
+            match whole_line {
+                Some(other) => edited[at] = other,
+                None if edited[at].is_empty() => edited[at].push(with),
+                None => {
+                    let which = swap.index(edited[at].len());
+                    edited[at][which] = with;
+                }
+            }
+            let text = |lines: &[Vec<&str>]| {
+                lines.iter().map(|l| l.join(" ")).collect::<Vec<_>>().join("\n") + "\n"
+            };
+            let (before, after) = (text(&lines), text(&edited));
+            let token = if markdown { "md" } else { "rust" };
+            let got = patched_and_whole(
+                token, &before, &after, at..at + 1, zoom, numbers, scroll, (width, viewport), windowed,
+                &mut fonts.borrow_mut(),
+            );
+            if let Some(pairs) = got {
+                compared.set(compared.get() + 1);
+                for (step, (patched, whole)) in pairs.iter().enumerate() {
+                    let differing = patched.iter().zip(whole).filter(|(a, b)| a != b).count();
+                    prop_assert_eq!(
+                        differing, 0,
+                        "step {} line {} of {:?}\nbecame {:?}\n{} zoom {} numbers {} scroll {} width {} viewport {} windowed {}",
+                        step, at, before, edited[at], token, zoom, numbers, scroll, width, viewport, windowed
+                    );
+                }
+            }
+        });
+        assert!(
+            compared.get() >= 60,
+            "{} cases moved no row: the fuzz compares too few",
+            compared.get()
+        );
+    }
+
+    #[test]
+    fn a_band_with_rectangles_over_it_or_painted_in_part_refuses_a_patch() {
+        let text = rust_lines(40).join("\n") + "\n";
+        let doc = colored("rust", &text);
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let lay = layout(
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &ViewConfig::default(),
+            420.0,
+        );
+        let rows = lay.code_rows(0, 3..4, 40).expect("a placed line");
+        let mark = DecoRect::fill(10.0, 10.0, 50.0, 12.0, theme.ui.selection_bg);
+        let mut marked = BandCache::repaint(
+            &lay,
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &[mark],
+            None,
+            0.0,
+            420,
+            100,
+            0.0,
+        );
+        assert!(!marked.patch(
+            &lay,
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            None,
+            rows.clone(),
+            20.0
+        ));
+        // A band painted in part, of a layout that holds a window.
+        let cfg = ViewConfig::default();
+        let held = held_around(
+            &doc, &theme, &mut fonts, &mut media, &cfg, 420.0, 0.0, 100.0,
+        );
+        let mut plain = BandCache::repaint(
+            &held,
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &[],
+            None,
+            0.0,
+            420,
+            100,
+            0.0,
+        );
+        assert!(!plain.partial, "the pass has ended: the band has each row");
+        assert!(plain.patch(
+            &held,
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            None,
+            rows.clone(),
+            20.0
+        ));
+        plain.partial = true;
+        assert!(!plain.patch(
+            &held,
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            None,
+            rows.clone(),
+            20.0
+        ));
+        plain.partial = false;
+        plain.doc_height += 1.0;
+        assert!(
+            !plain.patch(&held, &doc, &theme, &mut fonts, &mut media, None, rows, 20.0),
+            "a document that changed its height has moved rows"
+        );
+    }
+
+    /// A line that the top of a band cuts, the band beginning inside
+    /// the document: its rows are painted again as any others, and the
+    /// band equals the band painted whole. The band's top is put above
+    /// the line, inside it and under it, at zooms where a row is not a
+    /// whole number of pixels. `fuzz_band_patch` does it at random.
+    #[test]
+    fn a_patch_at_the_band_s_top_equals_a_band_painted_whole() {
+        let lines = rust_lines(120);
+        let before = lines.join("\n") + "\n";
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let mut compared = 0;
+        for (line, zoom, numbers) in [(22usize, 1.1f32, false), (23, 1.25, true), (27, 1.5, false)]
+        {
+            let mut edited = lines.clone();
+            edited[line] = match line % 5 {
+                2 => edited[line].replacen("comment", "cÉmment", 1),
+                3 => edited[line].replacen("Some", "None", 1),
+                _ => edited[line].replacen('}', ")", 1),
+            };
+            assert_ne!(edited[line], lines[line]);
+            let after = edited.join("\n") + "\n";
+            let cfg = ViewConfig {
+                zoom,
+                ..ViewConfig::default()
+            };
+            let doc = colored("rust", &before);
+            let lay = layout(&doc, &theme, &mut fonts, &mut media, &cfg, 420.0);
+            let rows = lay
+                .code_rows(0, line..line + 1, 120)
+                .expect("a placed line");
+            // The view is 100 pixels: the band begins two views above it.
+            let (first, last) = (rows.start.floor(), rows.end.floor());
+            let tops = [
+                first - 3.0,
+                first + 1.0,
+                ((first + last) / 2.0).floor(),
+                last - 1.0,
+                last + 2.0,
+            ];
+            for (index, top) in tops.into_iter().enumerate() {
+                let windowed = index % 2 == 0;
+                let Some(pairs) = patched_and_whole(
+                    "rust",
+                    &before,
+                    &after,
+                    line..line + 1,
+                    zoom,
+                    numbers,
+                    top + 200.0,
+                    (420, 100),
+                    windowed,
+                    &mut fonts,
+                ) else {
+                    panic!("line {line}, zoom {zoom}, the band's top at {top}: the patch was not taken");
+                };
+                for (step, (patched, whole)) in pairs.iter().enumerate() {
+                    assert!(
+                        patched == whole,
+                        "line {line}, zoom {zoom}, numbers {numbers}, the band's top at {top}, windowed {windowed}, step {step}: pixels differ"
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 15, "each case compared");
+    }
+
+    /// The reach of a patch: one row in a file of lines, where the
+    /// view's tallest line is a heading's on a page, and never more
+    /// than the reach given.
+    #[test]
+    fn the_reach_of_a_patch_is_one_row_in_a_file_of_lines() {
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let code = colored("rust", &(rust_lines(40).join("\n") + "\n"));
+        let text = load::text_document(&"A line of a text file.\n".repeat(40));
+        let mut page = String::from("# Title\n\n```rust\n");
+        for i in 0..40 {
+            page.push_str(&format!("let value_{i} = {i};\n"));
+        }
+        page.push_str("```\n");
+        let page = crate::doc::markdown::parse(page);
+        let block = page
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::CodeBlock { .. }))
+            .expect("a code block");
+        for zoom in [1.0f32, 1.5] {
+            let cfg = ViewConfig {
+                zoom,
+                ..ViewConfig::default()
+            };
+            let tallest = cfg
+                .measures
+                .tallest_line(cfg.body_size, cfg.code_size, zoom);
+            for (name, doc) in [("a code file", &code), ("a text file", &text)] {
+                let lay = layout(doc, &theme, &mut fonts, &mut media, &cfg, 420.0);
+                let rows = lay.code_rows(0, 3..4, 40).expect("a placed line");
+                let row = lay.code_line_seat(0, 3).expect("a placed line").height;
+                assert!(row < tallest, "{name}, zoom {zoom}: a row is {row}");
+                assert_eq!(patch_reach(&lay, doc, &rows, tallest), row, "{name}");
+                assert_eq!(patch_reach(&lay, doc, &rows, 5.0), 5.0, "{name}");
+            }
+            let lay = layout(&page, &theme, &mut fonts, &mut media, &cfg, 420.0);
+            let rows = lay.code_rows(block, 3..4, 40).expect("a placed line");
+            assert_eq!(
+                patch_reach(&lay, &page, &rows, tallest),
+                tallest,
+                "a page, zoom {zoom}"
+            );
+        }
+    }
+
+    /// On a page, the strip of a patch can begin under the top of a
+    /// plain box: the last lines of a long code block inside a quote,
+    /// under the top of the quote's panel and of its bar. The panel
+    /// and the bar end on the rows a whole paint gives them. The round
+    /// corners of the code panel can differ by a few levels of a
+    /// channel between a strip and a whole paint, never by a pixel.
+    #[test]
+    fn a_patch_under_the_top_of_a_quote_equals_a_band_painted_whole() {
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let mut page = String::from("Intro.\n\n> Quote.\n>\n> ```rust\n");
+        for i in 0..30 {
+            page.push_str(&format!("> let value_{i} = {i};\n"));
+        }
+        page.push_str("> ```\n\nAfter.\n");
+        let doc = crate::doc::markdown::parse(page);
+        let block = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::CodeBlock { .. }))
+            .expect("a code block");
+        for zoom in [1.0f32, 1.1, 1.25, 1.5, 2.0] {
+            let cfg = ViewConfig {
+                zoom,
+                ..ViewConfig::default()
+            };
+            let lay = layout(&doc, &theme, &mut fonts, &mut media, &cfg, 600.0);
+            let rows = lay.code_rows(block, 28..30, 30).expect("placed lines");
+            let reach = cfg
+                .measures
+                .tallest_line(cfg.body_size, cfg.code_size, zoom);
+            let bar = lay
+                .rects
+                .iter()
+                .find(|r| {
+                    r.color == theme.blocks.quote_bar
+                        && r.y < rows.start
+                        && r.y + r.height > rows.start
+                })
+                .expect("the bar of the quote around the code block");
+            assert!(
+                bar.y < rows.start - 3.0 * DocY::from(reach),
+                "zoom {zoom}: the strip begins under the bar's top"
+            );
+            let mut band = BandCache::repaint(
+                &lay,
+                &doc,
+                &theme,
+                &mut fonts,
+                &mut media,
+                &[],
+                None,
+                0.0,
+                600,
+                400,
+                0.0,
+            );
+            let whole = band.pixels.clone();
+            assert!(
+                band.patch(&lay, &doc, &theme, &mut fonts, &mut media, None, rows, reach),
+                "zoom {zoom}: the patch was not taken"
+            );
+            let widest = band
+                .pixels
+                .iter()
+                .zip(&whole)
+                .flat_map(|(a, b)| {
+                    [0, 8, 16].map(|shift| ((a >> shift) & 0xFF).abs_diff((b >> shift) & 0xFF))
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(
+                widest <= 9,
+                "zoom {zoom}: a pixel of the patched band is {widest} levels from the whole paint"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rows_of_lines_follow_each_other_to_the_block_s_end() {
+        let lines = rust_lines(30);
+        let doc = colored("rust", &(lines.join("\n") + "\n"));
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let lay = layout(
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &ViewConfig::default(),
+            420.0,
+        );
+        let rows = |lines: std::ops::Range<usize>| lay.code_rows(0, lines, 30);
+        let (first, second) = (rows(0..1).unwrap(), rows(1..2).unwrap());
+        assert_eq!(first.end, second.start, "a line ends where the next begins");
+        assert!(
+            second.end - second.start > first.end - first.start,
+            "a long line takes more rows"
+        );
+        assert_eq!(rows(0..2).unwrap(), first.start..second.end);
+        let last = rows(29..30).unwrap();
+        assert_eq!(
+            last.end,
+            lay.block_span(0).unwrap().end,
+            "the last line ends with its block"
+        );
+        assert_eq!(
+            rows(28..40).unwrap().end,
+            last.end,
+            "lines past the last are not counted"
+        );
+        assert_eq!(rows(5..5), None, "no line, no rows");
+        assert_eq!(rows(30..31), None, "a line the block does not have");
+        assert_eq!(
+            lay.code_rows(7, 0..1, 30),
+            None,
+            "a block the document does not have"
+        );
+    }
+
+    #[test]
+    fn rows_outside_the_band_change_nothing() {
+        let text = rust_lines(400).join("\n") + "\n";
+        let doc = colored("rust", &text);
+        let theme = Theme::default_dark();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("."));
+        let lay = layout(
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &ViewConfig::default(),
+            420.0,
+        );
+        let mut band = BandCache::repaint(
+            &lay,
+            &doc,
+            &theme,
+            &mut fonts,
+            &mut media,
+            &[],
+            None,
+            0.0,
+            420,
+            100,
+            0.0,
+        );
+        let before = band.pixels.clone();
+        let far = lay.code_rows(0, 300..301, 400).expect("a placed line");
+        assert!(band.patch(&lay, &doc, &theme, &mut fonts, &mut media, None, far, 20.0));
+        assert!(band.pixels == before);
+    }
+
     #[test]
     fn a_pointer_at_or_past_an_edge_names_the_edge_and_the_pixels_past_it() {
         assert_eq!(edge_of(599.0, 600.0), Some((Edge::Bottom, 0.0)));

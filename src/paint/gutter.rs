@@ -75,12 +75,16 @@ pub fn last_number(doc: &Document) -> usize {
 pub fn reserve(fonts: &mut FontStore, family: &str, text_size: f32, lines: usize) -> f32 {
     let size = SCALE * text_size;
     let digits = lines.max(1).to_string().len();
+    // The width alone is read, which the height of a row does not
+    // change: the digits are shaped in the standard row, whatever the
+    // measures of the layout that will get this room.
+    let row = metrics::Measures::STANDARD.row(size);
     // Digits share one width in most faces; where they do not, a zero
     // or an eight is the widest.
     let widest = ["0", "8"]
         .into_iter()
         .map(|digit| {
-            let buffer = shaped(fonts, &digit.repeat(digits), family, size);
+            let buffer = shaped(fonts, &digit.repeat(digits), family, size, row);
             line_metrics(&buffer).0
         })
         .fold(0.0, f32::max);
@@ -128,7 +132,8 @@ pub struct Strip {
 
 /// The strip of line `line` of code block `block`, None before the pass
 /// places the block. Its number lands on the pixels the band gave it:
-/// both paint from a whole-pixel top, so the truncation agrees.
+/// both paint from a whole-pixel top, and `blend_buffer` takes the
+/// floor of a place.
 pub fn strip(
     fonts: &mut FontStore,
     layout: &LayoutDoc,
@@ -152,7 +157,13 @@ pub fn strip(
     let mut pixmap = Pixmap::new(width, height)?;
     pixmap.fill(tiny_skia::Color::from_rgba8(paper.r, paper.g, paper.b, 255));
     let size = SCALE * layout.code_size;
-    let mut digits = shaped(fonts, &(line + 1).to_string(), &layout.code_family, size);
+    let mut digits = shaped(
+        fonts,
+        &(line + 1).to_string(),
+        &layout.code_family,
+        size,
+        layout.measures().row(size),
+    );
     let (digits_w, own_baseline) = line_metrics(&digits);
     let right = seat.x - GAP * size;
     let origin_y = relative_y(
@@ -165,7 +176,7 @@ pub fn strip(
     // lies below theirs, by more as the size grows.
     let middle = ink_rows(fonts, &mut digits).map_or(
         relative_y(seat.y, y) + seat.height / 2.0,
-        |(first, last)| origin_y.trunc() + (first + last + 1) as f32 / 2.0,
+        |(first, last)| origin_y.floor() + (first + last + 1) as f32 / 2.0,
     );
     let top = (middle - box_h / 2.0).clamp(0.0, height as f32 - box_h);
     let left = right - digits_w - pad;
@@ -247,7 +258,13 @@ fn number(
     y_top: DocY,
 ) {
     let size = SCALE * layout.code_size;
-    let mut buffer = shaped(fonts, &(line + 1).to_string(), &layout.code_family, size);
+    let mut buffer = shaped(
+        fonts,
+        &(line + 1).to_string(),
+        &layout.code_family,
+        size,
+        layout.measures().row(size),
+    );
     let (width, own_baseline) = line_metrics(&buffer);
     let right = seat.x - GAP * size;
     blend_buffer(
@@ -263,12 +280,10 @@ fn number(
     );
 }
 
-/// `text` shaped on one line at the numbers' own metrics.
-fn shaped(fonts: &mut FontStore, text: &str, family: &str, size: f32) -> Buffer {
-    let buffer = Buffer::new(
-        &mut fonts.font_system,
-        Metrics::new(size, metrics::LINE_HEIGHT * size),
-    );
+/// `text` shaped on one line at the numbers' own size, in a row `row`
+/// high.
+fn shaped(fonts: &mut FontStore, text: &str, family: &str, size: f32, row: f32) -> Buffer {
+    let buffer = Buffer::new(&mut fonts.font_system, Metrics::new(size, row));
     with_text(fonts, buffer, text, family)
 }
 

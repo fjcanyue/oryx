@@ -18,7 +18,7 @@ use crate::export::paginate::{Page, Paginator};
 use crate::export::pdf::Builder;
 use crate::layout::pool::{Job, ShapeCtx, TextJob, Work};
 use crate::layout::{
-    layout_begin, layout_more, metrics, LayoutDoc, LayoutPass, StepKey, ViewConfig,
+    layout_begin, layout_more, metrics, FrontMatterLook, LayoutDoc, LayoutPass, StepKey, ViewConfig,
 };
 
 /// How much layout runs before pagination and emission get their turn
@@ -33,6 +33,7 @@ const SEED_AHEAD: usize = 32;
 use crate::platform::config::Config;
 use crate::style::fonts::FontStore;
 use crate::style::theme::Theme;
+use crate::ui::settings::SPACING_STANDARD;
 
 /// The sheet an export writes onto; `points` is its portrait size and
 /// the orientation turns it.
@@ -75,6 +76,24 @@ impl PageSize {
             PageSize::FiveByEight => "5 x 8 in",
         }
     }
+
+    /// The sizes in the order the row "Page" offers them: the office
+    /// sizes, then the book sizes.
+    pub const ALL: [PageSize; 6] = [
+        PageSize::A4,
+        PageSize::Letter,
+        PageSize::Legal,
+        PageSize::A5,
+        PageSize::SixByNine,
+        PageSize::FiveByEight,
+    ];
+
+    /// The size `delta` places further in `ALL`, around at each end.
+    pub fn step(self, delta: i32) -> PageSize {
+        let count = PageSize::ALL.len() as i32;
+        let at = PageSize::ALL.iter().position(|p| *p == self).unwrap_or(0) as i32;
+        PageSize::ALL[(at + delta).rem_euclid(count) as usize]
+    }
 }
 
 /// Which way the sheet turns: landscape swaps its axes.
@@ -89,8 +108,16 @@ pub enum Orientation {
 impl Orientation {
     pub fn label(self) -> &'static str {
         match self {
-            Orientation::Portrait => "portrait",
-            Orientation::Landscape => "landscape",
+            Orientation::Portrait => "Portrait",
+            Orientation::Landscape => "Landscape",
+        }
+    }
+
+    /// The other way.
+    pub fn turned(self) -> Orientation {
+        match self {
+            Orientation::Portrait => Orientation::Landscape,
+            Orientation::Landscape => Orientation::Portrait,
         }
     }
 }
@@ -105,28 +132,63 @@ pub struct ExportSettings {
     pub code_family: String,
     pub body_size: f32,
     pub code_size: f32,
+    /// The space between the lines of the exported pages, with the gaps
+    /// between their blocks, as a percent of the standard space; 100
+    /// with no key. The two spacing rows of the Text tab of the
+    /// settings dialog are for the screen, and the export does not read
+    /// them. A row of the PDF tab offers the tens from 40 to 200; a
+    /// value written by hand is honored as it stands, between the same
+    /// two ends.
+    pub line_spacing: u32,
     pub page: PageSize,
     pub orientation: Orientation,
     pub page_numbers: bool,
     /// Justify prose in the exported pages, markdown and books; the
-    /// pass clears it for code and text files.
+    /// pass clears it for code and text files. On with no key. `Ctrl+J`
+    /// is for the screen, and the export does not read it.
     pub justify: bool,
+    /// How the exported pages show the front matter of a markdown
+    /// file; the table with no key. The row "Front matter" of the Text
+    /// tab of the settings dialog is for the screen, and the export
+    /// does not read it.
+    pub front_matter: FrontMatterLook,
 }
 
 impl ExportSettings {
     /// The values an export starts life with: whatever the reader is
-    /// looking at, on portrait A4, numbered.
+    /// looking at, on portrait A4, numbered, justified, at the standard
+    /// line spacing.
     pub fn seeded_from(config: &Config) -> ExportSettings {
+        ExportSettings::seeded(
+            &config.theme,
+            &config.body_family,
+            &config.code_family,
+            config.body_size,
+            config.code_size,
+        )
+    }
+
+    /// As `seeded_from`, from the theme, the families and the sizes the
+    /// reader is looking at.
+    pub fn seeded(
+        theme: &str,
+        body_family: &str,
+        code_family: &str,
+        body_size: f32,
+        code_size: f32,
+    ) -> ExportSettings {
         ExportSettings {
-            theme: config.theme.clone(),
-            body_family: config.body_family.clone(),
-            code_family: config.code_family.clone(),
-            body_size: config.body_size,
-            code_size: config.code_size,
+            theme: theme.to_string(),
+            body_family: body_family.to_string(),
+            code_family: code_family.to_string(),
+            body_size,
+            code_size,
+            line_spacing: SPACING_STANDARD,
             page: PageSize::A4,
             orientation: Orientation::Portrait,
             page_numbers: true,
             justify: true,
+            front_matter: FrontMatterLook::Table,
         }
     }
 }
@@ -282,6 +344,12 @@ impl ExportPass {
                 print: true,
                 // The PDF carries no line numbers, whatever the screen shows.
                 gutter: 0.0,
+                // Its page has its own width.
+                column: None,
+                // Its spacing is its own row's, whatever the screen's.
+                measures: metrics::Measures::spaced(settings.line_spacing),
+                // And so is its look of a front matter.
+                front_matter: settings.front_matter,
             },
             geometry,
             target,
@@ -593,11 +661,113 @@ mod tests {
         assert_eq!(g.margin_y, 22.0, "vertical margin still 2em");
     }
 
+    fn pass_of(settings: &ExportSettings) -> ExportPass {
+        let target = std::env::temp_dir().join("oryx-pass-spacing.pdf");
+        ExportPass::new(settings, Theme::default_dark(), target)
+    }
+
+    /// The pass gives its layout the line spacing of its settings. At
+    /// 100 they are the standard measures to the bit: a settings table
+    /// written before the row gives the PDF of before.
+    #[test]
+    fn the_pass_lays_out_with_the_line_spacing_of_its_settings() {
+        for percent in [40, 100, 150, 200] {
+            let settings = ExportSettings {
+                line_spacing: percent,
+                ..ExportSettings::default()
+            };
+            assert_eq!(
+                pass_of(&settings).cfg.measures,
+                metrics::Measures::spaced(percent),
+                "{percent}%"
+            );
+        }
+        let measures = pass_of(&ExportSettings::default()).cfg.measures;
+        let standard = metrics::Measures::STANDARD;
+        assert_eq!(measures.line.to_bits(), standard.line.to_bits());
+        assert_eq!(measures.gap.to_bits(), standard.gap.to_bits());
+    }
+
+    /// The export's spacing is its own: a first export is at the
+    /// standard, whatever the two rows of the settings dialog say.
+    #[test]
+    fn a_first_export_is_at_the_standard_line_spacing() {
+        let config = Config {
+            markdown_spacing: 70,
+            code_text_spacing: 130,
+            ..Config::default()
+        };
+        assert_eq!(ExportSettings::seeded_from(&config).line_spacing, 100);
+        assert_eq!(ExportSettings::default().line_spacing, 100);
+    }
+
+    /// The export's look of a front matter is its own row's: the pass
+    /// lays out with it, and a first export shows the table whatever
+    /// the row of the settings dialog says.
+    #[test]
+    fn the_pass_shows_the_front_matter_as_its_settings_say() {
+        for look in FrontMatterLook::ALL {
+            let settings = ExportSettings {
+                front_matter: look,
+                ..ExportSettings::default()
+            };
+            assert_eq!(pass_of(&settings).cfg.front_matter, look);
+        }
+        let config = Config {
+            front_matter: FrontMatterLook::Hidden,
+            ..Config::default()
+        };
+        assert_eq!(
+            ExportSettings::seeded_from(&config).front_matter,
+            FrontMatterLook::Table
+        );
+    }
+
     #[test]
     fn every_page_size_is_taller_than_it_is_wide() {
-        for page in [PageSize::A4, PageSize::Letter, PageSize::Legal] {
+        for page in PageSize::ALL {
             let (w, h) = page.points();
             assert!(h > w, "{} is portrait", page.label());
         }
+    }
+
+    #[test]
+    fn the_page_sizes_go_around_office_then_book_sizes() {
+        let mut page = PageSize::A4;
+        let seen: Vec<PageSize> = (0..6)
+            .map(|_| {
+                let here = page;
+                page = page.step(1);
+                here
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                PageSize::A4,
+                PageSize::Letter,
+                PageSize::Legal,
+                PageSize::A5,
+                PageSize::SixByNine,
+                PageSize::FiveByEight,
+            ]
+        );
+        assert_eq!(page, PageSize::A4, "six steps come back around");
+        assert_eq!(PageSize::A4.step(-1), PageSize::FiveByEight);
+        assert_eq!(PageSize::A5.step(-1), PageSize::Legal);
+    }
+
+    #[test]
+    fn the_orientation_turns_both_ways() {
+        assert_eq!(Orientation::Portrait.turned(), Orientation::Landscape);
+        assert_eq!(Orientation::Landscape.turned(), Orientation::Portrait);
+    }
+
+    #[test]
+    fn a_theme_that_has_vanished_falls_back_to_the_active_one() {
+        let active = Theme::default_dark();
+        let (theme, fell_back) = resolve_theme(&[], "no-such-theme", &active);
+        assert!(fell_back, "the reader is told");
+        assert_eq!(theme.surface.background, active.surface.background);
     }
 }

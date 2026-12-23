@@ -11,6 +11,7 @@ use oryx::doc::markdown;
 use oryx::doc::model::Document;
 use oryx::export::paginate::{paginate, Paginator};
 use oryx::export::{pdf, ExportPass, ExportSettings, Orientation, PageGeometry, PageSize};
+use oryx::layout::metrics::Measures;
 use oryx::layout::{layout, layout_begin, layout_step, ViewConfig};
 use oryx::style::fonts::FontStore;
 use oryx::style::theme::Theme;
@@ -263,6 +264,19 @@ fn export_cfg(
     page_numbers: bool,
     body_family: Option<&str>,
 ) -> Vec<u8> {
+    export_spaced(doc, page, orientation, page_numbers, body_family, 100)
+}
+
+/// The one-shot build at a line spacing, a percent of the standard
+/// space. The layout takes the measures the pass gives its own.
+fn export_spaced(
+    doc: &Document,
+    page: PageSize,
+    orientation: Orientation,
+    page_numbers: bool,
+    body_family: Option<&str>,
+    line_spacing: u32,
+) -> Vec<u8> {
     let mut fonts = FontStore::new();
     let mut media = MediaCache::offline(PathBuf::from("tests/fixtures"));
     let mut cfg = ViewConfig {
@@ -270,6 +284,7 @@ fn export_cfg(
         code_size: 9.0,
         zoom: 1.0,
         print: true,
+        measures: Measures::spaced(line_spacing),
         ..ViewConfig::default()
     };
     if let Some(family) = body_family {
@@ -280,6 +295,7 @@ fn export_cfg(
     let settings = ExportSettings {
         body_size: cfg.body_size,
         code_size: cfg.code_size,
+        line_spacing,
         page,
         orientation,
         page_numbers,
@@ -667,6 +683,332 @@ fn a_truetype_face_embeds_as_cidfonttype2_with_fontfile2() {
     }
 }
 
+/// The face the shaper draws a word of `family` in, at the weight the
+/// layout asks the family for a text of weight `asked`.
+fn drawn_in(fonts: &mut FontStore, family: &str, asked: u16) -> Option<cosmic_text::fontdb::ID> {
+    use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
+    let weight = fonts.weight_for(family, Weight(asked));
+    let mut buffer = Buffer::new(&mut fonts.font_system, Metrics::new(11.0, 14.0));
+    buffer.set_size(&mut fonts.font_system, None, None);
+    let attrs = Attrs::new().family(Family::Name(family)).weight(weight);
+    buffer.set_text(
+        &mut fonts.font_system,
+        "HHH",
+        &attrs,
+        Shaping::Advanced,
+        None,
+    );
+    buffer.shape_until_scroll(&mut fonts.font_system, false);
+    let face = buffer.layout_runs().next()?.glyphs.first()?.font_id;
+    Some(face)
+}
+
+/// The face of `family` with CFF2 outlines, when the shaper draws the
+/// family's plain and bold words in it: its data and its index in its
+/// file. A machine can hold the family in files of other outlines,
+/// alone or beside that face, or not at all. None then: the test says
+/// so and checks nothing.
+fn cff2_face(family: &str) -> Option<(Vec<u8>, u32)> {
+    let mut fonts = FontStore::new();
+    let plain = drawn_in(&mut fonts, family, 400)?;
+    let bold = drawn_in(&mut fonts, family, 700)?;
+    let db = fonts.font_system.db();
+    let named = db
+        .face(plain)?
+        .families
+        .iter()
+        .any(|(name, _)| name == family);
+    if plain != bold || !named {
+        return None;
+    }
+    db.with_face_data(plain, |data, index| {
+        let cff2 =
+            ttf_parser::Face::parse(data, index).is_ok_and(|face| face.tables().cff2.is_some());
+        cff2.then(|| (data.to_vec(), index))
+    })?
+}
+
+/// The TrueType fonts a file embeds: each program, inflated, beside
+/// the widths the file gives its codes, in thousandths of the size.
+fn embedded_truetype(pdf: &Pdf) -> Vec<(Vec<u8>, Vec<f32>)> {
+    pdf.objects
+        .values()
+        .filter_map(|object| {
+            let dict = object.as_dict().ok()?;
+            if dict.get(b"Subtype").ok()?.as_name().ok()? != b"CIDFontType2" {
+                return None;
+            }
+            let widths = dict
+                .get(b"W")
+                .ok()?
+                .as_array()
+                .ok()?
+                .get(1)?
+                .as_array()
+                .ok()?;
+            let widths = widths.iter().filter_map(|w| w.as_float().ok()).collect();
+            let descriptor = dict.get(b"FontDescriptor").ok()?.as_reference().ok()?;
+            let descriptor = pdf.get_object(descriptor).ok()?.as_dict().ok()?;
+            let file = descriptor.get(b"FontFile2").ok()?.as_reference().ok()?;
+            let program = pdf.get_object(file).ok()?.as_stream().ok()?;
+            Some((program.decompressed_content().ok()?, widths))
+        })
+        .collect()
+}
+
+struct NoPen;
+
+impl ttf_parser::OutlineBuilder for NoPen {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {}
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn close(&mut self) {}
+}
+
+/// Whether one of `programs` holds the H of the variable face `data`
+/// at `weight`: a glyph with its advance and the box of its outline,
+/// within a unit of the font, in a font that is no longer variable,
+/// whose width in the file is that advance, within a unit too.
+fn holds_the_h_at(programs: &[(Vec<u8>, Vec<f32>)], data: &[u8], index: u32, weight: f32) -> bool {
+    let mut source = ttf_parser::Face::parse(data, index).expect("the face parses");
+    source
+        .set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight)
+        .expect("the face has a weight axis");
+    let h = source.glyph_index('H').expect("the face has an H");
+    let advance = i32::from(source.glyph_hor_advance(h).expect("an advance"));
+    let edges = |face: &ttf_parser::Face, glyph: ttf_parser::GlyphId| {
+        face.outline_glyph(glyph, &mut NoPen)
+            .map(|b| [b.x_min, b.y_min, b.x_max, b.y_max].map(i32::from))
+    };
+    let wanted = edges(&source, h).expect("the H has an outline");
+    let unit = 1000.0 / f32::from(source.units_per_em());
+    programs.iter().any(|(program, widths)| {
+        let Ok(face) = ttf_parser::Face::parse(program, 0) else {
+            return false;
+        };
+        !face.is_variable()
+            && (0..face.number_of_glyphs()).any(|code| {
+                let glyph = ttf_parser::GlyphId(code);
+                let near = |a: i32, b: i32| (a - b).abs() <= 1;
+                let same_advance = face
+                    .glyph_hor_advance(glyph)
+                    .is_some_and(|found| near(i32::from(found), advance));
+                let same_box = edges(&face, glyph)
+                    .is_some_and(|found| found.iter().zip(&wanted).all(|(a, b)| near(*a, *b)));
+                let same_width = widths
+                    .get(usize::from(code))
+                    .is_some_and(|width| (width - advance as f32 * unit).abs() <= unit + 0.01);
+                same_advance && same_box && same_width
+            })
+    })
+}
+
+/// A font with CFF2 outlines, which a PDF cannot hold as they are, is
+/// embedded as TrueType outlines, at the weight the layout draws it:
+/// the one its file declares, for the bold words too. The export gave
+/// no file for it.
+#[test]
+fn a_cff2_body_font_is_embedded_as_truetype() {
+    let family = "Cantarell";
+    let Some((data, index)) = cff2_face(family) else {
+        eprintln!("no face with CFF2 outlines draws {family} on this machine: nothing checked");
+        return;
+    };
+    let doc = markdown::parse("HHH HHH\n\n**HHH HHH**");
+    let bytes = export_cfg(
+        &doc,
+        PageSize::A4,
+        Orientation::Portrait,
+        false,
+        Some(family),
+    );
+    let pdf = Pdf::load_mem(&bytes).unwrap();
+    for (subtype, file2, file3) in cid_fonts(&pdf) {
+        assert_eq!(subtype, "CIDFontType2");
+        assert!(file2 && !file3, "TrueType data rides FontFile2");
+    }
+    let programs = embedded_truetype(&pdf);
+    assert!(
+        holds_the_h_at(&programs, &data, index, 400.0),
+        "no font of the file holds the H of {family} at weight 400"
+    );
+    let text = pdf.extract_text(&[1]).expect("text extracts");
+    assert_eq!(text.matches("HHH").count(), 4, "got {text:?}");
+}
+
+/// A character no font holds (U+0378, unassigned) is drawn by the face
+/// of the missing characters, which the file embeds as its other faces.
+#[test]
+fn a_character_no_font_has_embeds_the_face_of_its_box() {
+    let doc = markdown::parse("Before \u{378} after.");
+    let pdf = Pdf::load_mem(&export_to_bytes(&doc, PageSize::A4)).unwrap();
+    let fonts = cid_fonts(&pdf);
+    assert_eq!(fonts.len(), 2, "the body's face and the box's: {fonts:?}");
+    for (subtype, file2, file3) in fonts {
+        assert_eq!(subtype, "CIDFontType2");
+        assert!(file2 && !file3, "TrueType data rides FontFile2");
+    }
+    let text = pdf.extract_text(&[1]).expect("text extracts");
+    assert!(
+        text.contains("Before") && text.contains("after."),
+        "got {text:?}"
+    );
+}
+
+/// What a reader copies from the first page when it knows the map of
+/// each font and nothing else: lopdf reads no `/ActualText`.
+fn copied(source: &str) -> String {
+    let doc = markdown::parse(source);
+    let pdf = Pdf::load_mem(&export_to_bytes(&doc, PageSize::A4)).unwrap();
+    pdf.extract_text(&[1]).expect("text extracts")
+}
+
+/// The characters of `text` that `keep` accepts, in their order.
+fn only(text: &str, keep: impl Fn(char) -> bool) -> String {
+    text.chars().filter(|c| keep(*c)).collect()
+}
+
+/// A letter drawn with a separate mark is two glyphs for one group of
+/// characters: each glyph reads as its own character, so the pair is
+/// copied once and a later plain letter has no mark.
+#[test]
+fn a_letter_with_a_combining_mark_is_copied_once() {
+    let text = copied("x\u{304} first, then a plain x.");
+    let letters = only(&text, |c| !c.is_whitespace());
+    assert_eq!(letters, "x\u{304}first,thenaplainx.", "got {text:?}");
+}
+
+#[test]
+fn arabic_vowel_marks_are_copied_with_their_letters() {
+    let source = "\u{643}\u{64e}\u{62a}\u{64e}\u{628}\u{64e}\n\n\u{643}\u{62a}\u{628}\n\n\u{643}\u{64f}\u{62a}\u{650}\u{628}\u{64e}";
+    let arabic = |c: char| ('\u{600}'..='\u{6ff}').contains(&c);
+    let text = copied(source);
+    assert_eq!(only(&text, arabic), only(source, arabic), "got {text:?}");
+}
+
+/// Each letter is copied once, with its own points. Two points on one
+/// letter come in the order the shaper drew them, which is an
+/// equivalent text: the points of a letter are compared as a set.
+#[test]
+fn hebrew_points_are_copied_with_their_letters() {
+    let source = "\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd}\n\n\u{5e9}\u{5dc}\u{5d5}\u{5dd}\n\n\u{5e9}\u{5b5}\u{5c1}\u{5dc}\u{5b4}\u{5dd}";
+    let hebrew = |c: char| ('\u{590}'..='\u{5ff}').contains(&c);
+    let letters = |text: &str| {
+        let mut groups: Vec<Vec<char>> = Vec::new();
+        for c in only(text, hebrew).chars() {
+            match groups.last_mut() {
+                Some(group) if !('\u{5d0}'..='\u{5ea}').contains(&c) => group.push(c),
+                _ => groups.push(vec![c]),
+            }
+        }
+        for group in &mut groups {
+            group[1..].sort_unstable();
+        }
+        groups
+    };
+    let text = copied(source);
+    assert_eq!(letters(&text), letters(source), "got {text:?}");
+}
+
+/// A tab is drawn as a space: it reads as one, and a tab that comes
+/// before the first space of a font does not turn each space into a tab.
+#[test]
+fn a_tab_before_the_first_space_leaves_each_space_a_space() {
+    let text = copied("```\n\tif x {\n\t\ty = 1 2 3;\n\t}\n```\n");
+    assert!(!text.contains('\t'), "got {text:?}");
+    assert!(text.contains("y = 1 2 3;"), "got {text:?}");
+}
+
+/// A soft hyphen is drawn as a space of no width: it is not written,
+/// whether it comes before the first space of a font or after it.
+#[test]
+fn a_soft_hyphen_is_not_copied_and_each_space_stays_a_space() {
+    for source in ["hy\u{ad}phen then a b c.", "a b c then hy\u{ad}phen."] {
+        let text = copied(source);
+        let wanted = source.replace('\u{ad}', "");
+        assert!(text.contains(&wanted), "{source:?} gave {text:?}");
+    }
+}
+
+/// The same for the zero-width non-joiner of a Persian word.
+#[test]
+fn a_zero_width_non_joiner_is_not_copied_and_each_space_stays_a_space() {
+    let source = "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645} \u{6a9}\u{62a}\u{627}\u{628} \u{62e}\u{648}\u{628}";
+    let text = copied(source);
+    assert_eq!(
+        text.trim(),
+        only(source, |c| c != '\u{200c}'),
+        "got {text:?}"
+    );
+}
+
+/// How many spans of the first page are written with their actual
+/// text, the way a reader that knows `/ActualText` gets the characters
+/// a code of the font cannot say.
+fn actual_texts(source: &str) -> usize {
+    let doc = markdown::parse(source);
+    let pdf = Pdf::load_mem(&export_to_bytes(&doc, PageSize::A4)).unwrap();
+    let page = *pdf.get_pages().get(&1).expect("a first page");
+    let content = pdf.get_page_content(page);
+    String::from_utf8_lossy(&content)
+        .matches("/ActualText")
+        .count()
+}
+
+/// Each character no font has is drawn with one glyph, the box, whose
+/// code says the first of them: the others are written with their
+/// actual text.
+#[test]
+fn a_second_character_no_font_has_is_written_with_its_actual_text() {
+    assert_eq!(actual_texts("One \u{378} two \u{378} three \u{378}."), 0);
+    assert_eq!(actual_texts("One \u{378} two \u{379} three \u{38b}."), 2);
+}
+
+/// A thin space the code font lacks is drawn with the glyph of the
+/// space, whose code says a space.
+#[test]
+fn a_space_the_face_lacks_is_written_with_its_actual_text() {
+    assert_eq!(actual_texts("`aa\u{2009}bb cc dd`"), 1);
+}
+
+/// A capital with a breve and an acute is drawn with two glyphs: the
+/// capital with its breve, and an acute for capitals that the character
+/// map gives to no character. The first glyph says the three
+/// characters and the second has nothing to say. A reader gives the
+/// code of such a glyph as a character, so the group is written with
+/// its actual text.
+#[test]
+fn a_glyph_that_says_nothing_is_written_with_its_actual_text() {
+    assert_eq!(actual_texts("tO\u{306}\u{301}t then a plain O."), 1);
+}
+
+/// Where each code says the characters it is drawn for, nothing more
+/// is written: plain text, a tab, a letter with its mark.
+#[test]
+fn text_its_codes_can_say_has_no_actual_text() {
+    for source in [
+        "Plain text, with a b c - d.",
+        "```\n\tif x {\n```\n",
+        "x\u{304} then x.",
+        "\u{643}\u{64e}\u{62a}\u{64e}\u{628}\u{64e} \u{643}\u{62a}\u{628}",
+    ] {
+        assert_eq!(actual_texts(source), 0, "{source:?}");
+    }
+}
+
+/// In right-to-left text nothing is written with an actual text:
+/// readers put the characters of such a span in reverse. Two
+/// characters no font has, of the Hebrew block, so that their boxes
+/// are in a right-to-left run.
+#[test]
+fn right_to_left_text_has_no_actual_text() {
+    assert_eq!(
+        actual_texts("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5eb} \u{5ec} \u{5e9}"),
+        0
+    );
+}
+
 /// A spec-conformant pairing for CFF faces: CIDFontType0 with FontFile3.
 /// The bundled defaults are TrueType, so the case only shows with an
 /// installed OpenType/CFF family; the test hunts for one and skips with
@@ -828,15 +1170,111 @@ fn incremental_pagination_matches_the_one_shot_pages() {
     }
 }
 
+/// A table under some paragraphs: a short row, a row whose cell wraps
+/// over three lines, and a last row of one line.
+fn table_under(above: usize) -> String {
+    let mut source = "Filler paragraph here.\n\n".repeat(above);
+    source.push_str("| Setting | What it does |\n|---|---|\n| first | short |\n");
+    source.push_str(
+        "| second | A cell written long enough that it wraps over several lines inside its \
+         column and makes the row band tall, with a few words more so that it takes three \
+         lines of the page at this size. |\n",
+    );
+    source.push_str("| last | x |\n");
+    source
+}
+
+/// A row kept whole above a last row of one line is in both paginators
+/// (Task 512): pages cut while the layout grows are the pages cut at
+/// once, with a break at each place of the table.
+#[test]
+fn incremental_pagination_matches_the_one_shot_pages_on_a_table_with_a_short_last_row() {
+    for above in 0..80 {
+        let doc = markdown::parse(table_under(above).as_str());
+        let (geometry, cfg) = geometry_and_cfg();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("tests/fixtures"));
+        let lay = layout(
+            &doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &cfg,
+            geometry.width,
+        );
+        let whole = paginate(&doc, &lay, &geometry);
+        for stride in [1usize, 7, 1000] {
+            let sliced = paginate_in_slices(&doc, stride);
+            assert_eq!(
+                sliced, whole,
+                "{above} paragraphs above the table, stride {stride}"
+            );
+        }
+    }
+}
+
+/// The pad of a quote's panel is in both paginators: pages cut while
+/// the layout grows are the pages cut at once, with a break at each
+/// place of a panel.
+#[test]
+fn incremental_pagination_matches_the_one_shot_pages_on_a_page_of_panels() {
+    for shift in 0..6 {
+        let mut source = "Filler paragraph number one.\n\n".repeat(shift);
+        for i in 0..40 {
+            source.push_str(&format!(
+                "Paragraph {i} of the page.\n\n\
+                 > [!NOTE]\n> Note {i}, a first paragraph long enough to wrap over two \
+                 lines of an A4 page at this size, so that a break can cut it.\n>\n\
+                 > Second paragraph of note {i}.\n\n\
+                 > Quote {i}.\n>\n> > A quote inside quote {i}.\n\n\
+                 > ```\n> code of {i}\n> more code\n> ```\n\n\
+                 > ```math\n> x_{i} + y\n> ```\n\n"
+            ));
+        }
+        let doc = markdown::parse(source.as_str());
+        let (geometry, cfg) = geometry_and_cfg();
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("tests/fixtures"));
+        let lay = layout(
+            &doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &cfg,
+            geometry.width,
+        );
+        let whole = paginate(&doc, &lay, &geometry);
+        assert!(whole.len() > 5, "{} pages", whole.len());
+        for stride in [1usize, 7, 1000] {
+            let sliced = paginate_in_slices(&doc, stride);
+            assert_eq!(sliced.len(), whole.len(), "page count at stride {stride}");
+            for (index, (a, b)) in sliced.iter().zip(&whole).enumerate() {
+                assert_eq!(a, b, "page {index} at stride {stride}, shift {shift}");
+            }
+        }
+    }
+}
+
 /// Drives an export pass to completion against a target file.
 fn stream_to(
     doc: &Document,
     target: &std::path::Path,
     pool: Option<&std::sync::Arc<oryx::layout::ShapePool>>,
 ) -> (usize, bool) {
+    stream_spaced(doc, target, pool, 100)
+}
+
+/// The same pass at a line spacing, a percent of the standard space.
+fn stream_spaced(
+    doc: &Document,
+    target: &std::path::Path,
+    pool: Option<&std::sync::Arc<oryx::layout::ShapePool>>,
+    line_spacing: u32,
+) -> (usize, bool) {
     let settings = ExportSettings {
         body_size: 11.0,
         code_size: 9.0,
+        line_spacing,
         page: PageSize::A4,
         page_numbers: true,
         // The app seeds a markdown export from the viewer's markdown
@@ -918,6 +1356,47 @@ fn the_streamed_file_reads_back_like_the_one_shot_build() {
         outline_titles(&reference),
         "the outline"
     );
+}
+
+/// The pass gives its layout the line spacing of its settings. At 150%
+/// the streamed file reads back like the one-shot build under the same
+/// measures, page for page, and takes more pages than at 100%.
+#[test]
+fn the_streamed_file_follows_the_line_spacing_of_its_settings() {
+    let source = std::fs::read_to_string("tests/fixtures/tour.md").expect("the tour fixture");
+    let doc = markdown::parse(source.as_str());
+    let target =
+        std::env::temp_dir().join(format!("oryx-stream-spaced-{}.pdf", std::process::id()));
+
+    let (pages, _) = stream_spaced(&doc, &target, None, 150);
+    let streamed = std::fs::read(&target).expect("the streamed file");
+    std::fs::remove_file(&target).ok();
+
+    let reference = export_spaced(&doc, PageSize::A4, Orientation::Portrait, true, None, 150);
+    let standard = export_with(&doc, PageSize::A4, true);
+    let streamed = Pdf::load_mem(&streamed).expect("a reader parses the streamed file");
+    let reference = Pdf::load_mem(&reference).expect("a reader parses the reference");
+    let standard = Pdf::load_mem(&standard).expect("a reader parses the standard build");
+    assert_eq!(streamed.get_pages().len(), pages);
+    assert_eq!(
+        streamed.get_pages().len(),
+        reference.get_pages().len(),
+        "page count at 150%"
+    );
+    assert!(
+        reference.get_pages().len() > standard.get_pages().len(),
+        "150% takes more pages than 100%: {} and {}",
+        reference.get_pages().len(),
+        standard.get_pages().len()
+    );
+    let count = reference.get_pages().len() as u32;
+    for page in 1..=count {
+        assert_eq!(
+            streamed.extract_text(&[page]).expect("streamed text"),
+            reference.extract_text(&[page]).expect("reference text"),
+            "text of page {page}"
+        );
+    }
 }
 
 #[test]

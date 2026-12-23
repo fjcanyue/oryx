@@ -8,13 +8,14 @@ use oryx::doc::model::{BlockKind, Document, Marker, SpanScript};
 use oryx::doc::stream::{self, Swap};
 use oryx::layout::{
     code_lines_in, layout, layout_begin, layout_extend, layout_more, layout_step, metrics,
-    recolor_batch, recolor_code_lines, window_to, DecoRect, DirectionMode, DocY, LayoutDoc,
-    MathGlyph, ShapePool, TextRef, TextRun, ViewConfig,
+    recolor_batch, recolor_code_lines, window_to, DecoRect, DirectionMode, DocY, FrontMatterLook,
+    LayoutDoc, MathGlyph, ShapePool, TextRef, TextRun, ViewConfig,
 };
 use oryx::style::fonts::{FontStore, ARABIC_FAMILY, BODY_FAMILY, CODE_FAMILY, HEBREW_FAMILY};
 use oryx::style::highlight::{self, Arrival};
 use oryx::style::theme::Theme;
 use oryx::ui::settings;
+use oryx::ui::{search, selection};
 
 fn fonts() -> FontStore {
     FontStore::new()
@@ -1596,6 +1597,225 @@ fn consecutive_quoted_blocks_tile_without_gap() {
     }
 }
 
+/// The pad of a quote's panel under `config`.
+fn quote_pad_of(config: &ViewConfig) -> DocY {
+    DocY::from(metrics::QUOTE_PAD * config.body_size * config.zoom)
+}
+
+fn lay_with(source: &str, config: &ViewConfig) -> (Document, LayoutDoc) {
+    let doc = markdown::parse(source);
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    let l = layout(
+        &doc,
+        &Theme::default_dark(),
+        &mut fonts(),
+        &mut media,
+        config,
+        800.0,
+    );
+    (doc, l)
+}
+
+/// The panels of a page, top and bottom: the rectangles of a quote
+/// that touch are one panel.
+fn panels_of(l: &LayoutDoc) -> Vec<(DocY, DocY)> {
+    let background = Theme::default_dark().blocks.quote_bg;
+    let mut spans: Vec<(DocY, DocY)> = l
+        .rects
+        .iter()
+        .filter(|r| r.color == background)
+        .map(|r| (r.y, r.y + r.height))
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut panels: Vec<(DocY, DocY)> = Vec::new();
+    for (top, bottom) in spans {
+        match panels.last_mut() {
+            Some(last) if top <= last.1 + 0.01 => last.1 = last.1.max(bottom),
+            _ => panels.push((top, bottom)),
+        }
+    }
+    panels
+}
+
+/// The top of the first row of text inside a panel and the bottom of
+/// its last.
+fn text_inside(l: &LayoutDoc, panel: (DocY, DocY)) -> (DocY, DocY) {
+    let rows: Vec<(DocY, DocY)> = l
+        .runs
+        .iter()
+        .filter(|r| r.y >= panel.0 - 0.01 && r.y < panel.1)
+        .map(|r| (r.y, r.y + DocY::from(l.measures().row(r.size))))
+        .collect();
+    assert!(!rows.is_empty(), "a panel holds text");
+    (
+        rows.iter().map(|r| r.0).fold(DocY::MAX, DocY::min),
+        rows.iter().map(|r| r.1).fold(DocY::MIN, DocY::max),
+    )
+}
+
+/// The room a panel has above its first row and under its last.
+fn pads_of(l: &LayoutDoc, panel: (DocY, DocY)) -> (DocY, DocY) {
+    let (first, last) = text_inside(l, panel);
+    (first - panel.0, panel.1 - last)
+}
+
+/// The text of a quote or of an alert is not against the edges of its
+/// panel: a pad above the first line, the title of an alert when there
+/// is one, and the same under the last line.
+#[test]
+fn a_panel_has_a_pad_above_its_first_line_and_under_its_last() {
+    let pad = quote_pad_of(&cfg());
+    assert!(pad > 0.0, "the pad is some room");
+    for source in [
+        "before\n\n> one line\n\nafter",
+        "> one\n>\n> two",
+        "> [!NOTE]\n> body of the note",
+        "> outer\n>\n> > inner",
+        "before\n\n> > inner first\n>\n> outer",
+        "> - one\n> - two",
+        "> # Heading in a quote\n>\n> text",
+    ] {
+        let l = lay(source, 800.0);
+        let panels = panels_of(&l);
+        assert_eq!(panels.len(), 1, "{source}: one panel");
+        let (above, under) = pads_of(&l, panels[0]);
+        assert!((above - pad).abs() < 0.01, "{source}: {above} above");
+        assert!((under - pad).abs() < 0.01, "{source}: {under} under");
+    }
+}
+
+/// The pad is once per panel: two paragraphs of one quote are as far
+/// apart as two paragraphs of the page.
+#[test]
+fn two_blocks_of_one_panel_have_no_pad_between_them() {
+    let (quoted_doc, quoted) = lay2("> one\n>\n> two", 800.0);
+    let (plain_doc, plain) = lay2("one\n\ntwo", 800.0);
+    let pitch =
+        |doc: &Document, l: &LayoutDoc| find_text(l, doc, "two").y - find_text(l, doc, "one").y;
+    assert_eq!(
+        pitch(&quoted_doc, &quoted).to_bits(),
+        pitch(&plain_doc, &plain).to_bits()
+    );
+}
+
+/// The pad is the panel's own: the line spacing does not move it, and
+/// it grows with the body size and with the zoom.
+#[test]
+fn the_pad_of_a_panel_follows_the_body_size_and_no_line_spacing() {
+    let source = "before\n\n> [!TIP]\n> first\n>\n> second\n\nafter";
+    for percent in [40, 100, 200] {
+        for (body_size, zoom) in [(22.0, 1.0), (15.0, 1.25), (30.0, 2.0)] {
+            let config = ViewConfig {
+                body_size,
+                zoom,
+                measures: metrics::Measures::spaced(percent),
+                ..cfg()
+            };
+            let pad = quote_pad_of(&config);
+            let (_, l) = lay_with(source, &config);
+            let panels = panels_of(&l);
+            assert_eq!(panels.len(), 1);
+            let (above, under) = pads_of(&l, panels[0]);
+            let what = format!("{percent}% at {body_size} and a zoom of {zoom}");
+            assert!((above - pad).abs() < 0.01, "{what}: {above} above");
+            assert!((under - pad).abs() < 0.01, "{what}: {under} under");
+        }
+    }
+}
+
+/// Two panels in a row each have their pads, and are as far apart as
+/// two blocks of the page.
+#[test]
+fn two_panels_in_a_row_each_have_their_pads() {
+    let config = cfg();
+    let pad = quote_pad_of(&config);
+    let l = lay("> [!WARNING]\n> first\n\n> [!TIP]\n> second", 800.0);
+    let panels = panels_of(&l);
+    assert_eq!(panels.len(), 2, "an alert of another kind opens a panel");
+    for panel in &panels {
+        let (above, under) = pads_of(&l, *panel);
+        assert!((above - pad).abs() < 0.01, "{above} above");
+        assert!((under - pad).abs() < 0.01, "{under} under");
+    }
+    let size = config.body_size * config.zoom;
+    let between = config.measures.space_below(size) + config.measures.space_above(None, size);
+    let apart = panels[1].0 - panels[0].1;
+    assert!((apart - DocY::from(between)).abs() < 0.01, "{apart} apart");
+}
+
+/// A code block in a quote has the quote's pad around its own panel.
+#[test]
+fn a_code_block_that_opens_and_ends_a_panel_is_a_pad_inside_it() {
+    let t = Theme::default_dark();
+    let pad = quote_pad_of(&cfg());
+    let l = lay("before\n\n> ```\n> code\n> ```\n\nafter", 800.0);
+    let panels = panels_of(&l);
+    assert_eq!(panels.len(), 1);
+    let code = l
+        .rects
+        .iter()
+        .find(|r| r.color == t.blocks.code_bg)
+        .expect("the code panel");
+    let above = code.y - panels[0].0;
+    let under = panels[0].1 - (code.y + code.height);
+    assert!((above - pad).abs() < 0.01, "{above} above");
+    assert!((under - pad).abs() < 0.01, "{under} under");
+}
+
+/// The span of a block that opens and ends a panel is the panel's: a
+/// jump to the block shows the panel's top, and the window of a big
+/// page keeps the block while a row of its panel is in reach.
+#[test]
+fn the_span_of_a_block_in_a_quote_is_its_panel() {
+    let l = lay("before\n\n> one line\n\nafter", 800.0);
+    let panels = panels_of(&l);
+    let span = l.block_span(1).expect("the quote is placed");
+    assert!((span.start - panels[0].0).abs() < 0.01, "{span:?}");
+    assert!((span.end - panels[0].1).abs() < 0.01, "{span:?}");
+}
+
+/// A long page of panels of each shape: an alert of two paragraphs, a
+/// quote that holds a quote, a quote that is a code block.
+fn page_of_panels() -> Document {
+    let mut source = String::new();
+    for i in 0..60 {
+        source.push_str(&format!(
+            "Paragraph {i} of the page.\n\n\
+             > [!NOTE]\n> Note {i}, first paragraph.\n>\n> Second paragraph of note {i}.\n\n\
+             > Quote {i}.\n>\n> > A quote inside quote {i}.\n\n\
+             > ```\n> code of {i}\n> ```\n\n"
+        ));
+    }
+    markdown::parse(source.as_str())
+}
+
+/// The window of a big page builds a block again from the pass's
+/// record of it: the title of an alert, the panel and its pads are
+/// where the pass put them.
+#[test]
+fn the_window_of_a_page_of_panels_is_the_page_laid_out_whole() {
+    let doc = page_of_panels();
+    let mut fonts = fonts();
+    let full = lay_doc(&doc, 800.0, &mut fonts);
+    let vh = (full.height / 40.0) as f32;
+    let last = full.height - DocY::from(vh);
+    let mut windowed = windowed_doc(&doc, 800.0, &mut fonts, 0.0, vh);
+    assert!(windowed.window_span().is_some(), "retention is bounded");
+    for frac in [0.5, 0.13, 1.0, 0.77, 0.0, 0.31] {
+        let scroll = last * frac;
+        slide_to(&doc, &mut fonts, &mut windowed, scroll, vh);
+        assert_band_covered(
+            &windowed,
+            &full,
+            &doc,
+            scroll,
+            vh,
+            &format!("after a slide to {frac}"),
+        );
+    }
+    assert_eq!(windowed.height, full.height);
+}
+
 /// An inline image with no pixels draws its alt text inside its box,
 /// italic like the block placeholder, so a broken badge says what it
 /// was; the box keeps the size a later arrival needs.
@@ -2422,6 +2642,134 @@ fn math_fallback_runs_in_courier_and_math_color() {
     assert!(!l.math_glyphs.is_empty(), "the known tail still typesets");
 }
 
+/// The runs of a layout whose text is one of `texts`, from left to right.
+fn runs_of<'a>(doc: &Document, l: &'a LayoutDoc, texts: &[&str]) -> Vec<&'a TextRun> {
+    let mut runs: Vec<&TextRun> = l
+        .runs
+        .iter()
+        .filter(|r| texts.contains(&l.run_text(doc, r)))
+        .collect();
+    runs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    runs
+}
+
+/// GitHub issue 22: a character the math font lacks takes the width it
+/// is drawn at, so it does not run over the next one. It is text of
+/// the formula: the body family and the ink, not the code family and
+/// the math color of TeX shown as written.
+#[test]
+fn characters_the_math_font_lacks_take_the_width_they_are_drawn_at() {
+    let t = Theme::default_dark();
+    for source in ["$$测试内容$$", "a line with $测试内容$ in it"] {
+        let (doc, l) = lay2(source, 800.0);
+        let runs = runs_of(&doc, &l, &["测", "试", "内", "容"]);
+        assert_eq!(runs.len(), 4, "{source}");
+        for pair in runs.windows(2) {
+            let gap = pair[1].x - (pair[0].x + pair[0].width);
+            assert!(
+                gap.abs() < 0.01,
+                "{source}: {gap} px between two characters"
+            );
+        }
+        for run in runs {
+            assert_eq!(run.color, t.surface.foreground, "{source}");
+            assert_eq!(l.run_family(run), BODY_FAMILY, "{source}");
+        }
+    }
+}
+
+/// The sample of the issue: the Chinese text of a `\text{}` ends where
+/// "back" starts, and "front" and "back" stay glyphs of the math font.
+#[test]
+fn a_text_the_math_font_lacks_ends_where_the_next_text_starts() {
+    let t = Theme::default_dark();
+    let (doc, l) = lay2("$$\\text{front}\\text{测试内容}\\text{back}$$", 800.0);
+    let text = runs_of(&doc, &l, &["测试内容"]);
+    assert_eq!(text.len(), 1);
+    let text = text[0];
+    let mut glyphs: Vec<f32> = l.math_glyphs.iter().map(|g| g.x).collect();
+    glyphs.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(glyphs.len(), 9, "front and back");
+    assert!(glyphs[4] < text.x, "the text is after front");
+    let gap = glyphs[5] - (text.x + text.width);
+    assert!(gap.abs() < 0.01, "{gap} px between the text and back");
+    assert_eq!(text.color, t.surface.foreground);
+    assert_eq!(l.run_family(text), BODY_FAMILY);
+    // One text holds words of both kinds: the words the math font draws
+    // stay its glyphs.
+    let (doc, l) = lay2("$$\\text{front 测试 back}$$", 800.0);
+    assert_eq!(l.math_glyphs.len(), 9);
+    assert_eq!(runs_of(&doc, &l, &["测试"]).len(), 1);
+    // A word of both kinds is one run, its Latin letters with it.
+    let (doc, l) = lay2("$$\\text{front测试back}$$", 800.0);
+    assert!(l.math_glyphs.is_empty());
+    let word = runs_of(&doc, &l, &["front测试back"]);
+    assert_eq!(word.len(), 1);
+    assert_eq!(l.run_family(word[0]), BODY_FAMILY);
+}
+
+/// A right-to-left text of a formula is one run, which the shaper
+/// orders: its words are not cut at a comma, a digit or a non-joiner,
+/// and an emoji is not cut from its skin tone. The read of Task 574.
+#[test]
+fn a_right_to_left_text_of_a_formula_is_one_run() {
+    for text in [
+        "שלום, עולם",
+        "سنة 808 هـ",
+        "می\u{200C}شود",
+        "☝\u{1F3FD}",
+        "⛹\u{200D}♀\u{FE0F}",
+    ] {
+        let (doc, l) = lay2(&format!("$$x + \\text{{{text}}} + y$$"), 800.0);
+        let runs: Vec<&TextRun> = l.runs.iter().collect();
+        assert_eq!(runs.len(), 1, "{text:?}");
+        assert_eq!(l.run_text(&doc, runs[0]), text);
+        assert_eq!(l.math_glyphs.len(), 4, "{text:?}: x, two signs and y");
+        let mut glyphs: Vec<f32> = l.math_glyphs.iter().map(|g| g.x).collect();
+        glyphs.sort_by(|a, b| a.total_cmp(b));
+        let run = runs[0];
+        assert!(
+            glyphs[1] < run.x && run.x + run.width < glyphs[2],
+            "{text:?}"
+        );
+    }
+}
+
+/// A color of the formula applies to the text the math font lacks.
+#[test]
+fn a_color_of_the_formula_applies_to_the_text_the_math_font_lacks() {
+    let (doc, l) = lay2("$$\\textcolor{red}{\\text{测试}} + \\text{内容}$$", 800.0);
+    let red = runs_of(&doc, &l, &["测试"])[0];
+    assert_eq!((red.color.r, red.color.g, red.color.b), (255, 0, 0));
+    let plain = runs_of(&doc, &l, &["内容"])[0];
+    assert_eq!(plain.color, Theme::default_dark().surface.foreground);
+}
+
+/// A command Oryx does not know keeps the place it is drawn in, in a
+/// code family of any advance: the sign after it is a medium space
+/// from its end.
+#[test]
+fn an_unknown_command_reserves_the_width_it_is_drawn_at() {
+    let t = Theme::default_dark();
+    for family in [CODE_FAMILY, BODY_FAMILY] {
+        let config = ViewConfig {
+            code_family: family.to_string(),
+            ..cfg()
+        };
+        let (doc, l) = lay_with("$$\\foobar + x$$", &config);
+        let lit = runs_of(&doc, &l, &["\\foobar"])[0];
+        assert_eq!(lit.color, t.text.math);
+        assert_eq!(l.run_family(lit), family);
+        let plus = l.math_glyphs.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+        let gap = plus - (lit.x + lit.width);
+        let medium = config.body_size * 4.0 / 18.0;
+        assert!(
+            (gap - medium).abs() < 0.1,
+            "{family}: {gap} px against {medium}"
+        );
+    }
+}
+
 #[test]
 fn math_rules_paint_anti_aliased() {
     let l = lay("$$\\frac{1}{2}$$", 800.0);
@@ -2517,10 +2865,546 @@ fn alert_titles_bold_and_colored_per_kind() {
     }
 }
 
+/// A page laid out with a look of its front matter.
+fn lay_front(source: &str, width: f32, look: FrontMatterLook) -> (Document, LayoutDoc) {
+    let doc = markdown::parse(source);
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    let cfg = ViewConfig {
+        front_matter: look,
+        ..cfg()
+    };
+    let l = layout(
+        &doc,
+        &Theme::default_dark(),
+        &mut fonts(),
+        &mut media,
+        &cfg,
+        width,
+    );
+    (doc, l)
+}
+
+/// The runs of the first block, each with its text.
+fn front_runs<'a>(doc: &'a Document, l: &'a LayoutDoc) -> Vec<(&'a str, &'a TextRun)> {
+    l.runs
+        .iter()
+        .filter(|run| run.block == 0)
+        .map(|run| (l.run_text(doc, run), run))
+        .collect()
+}
+
+const FRONT: &str = "---\ntitle: Field notes\ntags: [reading, markdown]\nauthor:\n  name: W. M.\n  site: https://example.org/w\nsummary: |\n  First line.\n  Second line.\n---\n\n# Head\n\nBody\n";
+
+#[test]
+fn a_front_matter_is_a_table_of_its_keys_and_values() {
+    let theme = Theme::default_dark();
+    let (doc, l) = lay_front(FRONT, 800.0, FrontMatterLook::Table);
+    let runs = front_runs(&doc, &l);
+    let texts: Vec<&str> = runs.iter().map(|(text, _)| *text).collect();
+    assert_eq!(
+        texts,
+        [
+            "title",
+            "Field notes",
+            "tags",
+            "reading",
+            ", ",
+            "markdown",
+            "author",
+            "name",
+            "W. M.",
+            "site",
+            "https://example.org/w",
+            "summary",
+            "First line.",
+            "Second line.",
+        ]
+    );
+    let run = |text: &str| {
+        runs.iter()
+            .find(|(t, _)| *t == text)
+            .map(|(_, run)| *run)
+            .unwrap_or_else(|| panic!("no run {text:?}"))
+    };
+    // The keys in the faint color at the left, the values in the text
+    // color in one column.
+    for key in ["title", "tags", "author", "summary"] {
+        assert_eq!(run(key).color, theme.blocks.frontmatter_fg, "{key}");
+        assert_eq!(run(key).x, run("title").x, "{key}");
+    }
+    for value in [
+        "Field notes",
+        "reading",
+        "W. M.",
+        "First line.",
+        "Second line.",
+    ] {
+        assert_eq!(run(value).color, theme.text.body, "{value}");
+        assert_eq!(run(value).x, run("Field notes").x, "{value}");
+    }
+    // The key column is as wide as the widest key, "summary", set in
+    // by nothing; the values start past it.
+    assert!(run("Field notes").x > run("summary").x + run("summary").width);
+    assert!(
+        run("Field notes").x < 400.0,
+        "the key column is not half the page"
+    );
+    assert_eq!(run("title").y, run("Field notes").y);
+    assert!(run("tags").y > run("title").y);
+    // A list on one line.
+    assert_eq!(run("reading").y, run("markdown").y);
+    assert!(run(", ").x > run("reading").x && run("markdown").x > run(", ").x);
+    // Nested keys are set in under their key, a row each.
+    assert!(run("name").x > run("author").x);
+    assert_eq!(run("name").x, run("site").x);
+    assert!(run("name").y > run("author").y && run("site").y > run("name").y);
+    // A value on several lines, one under the other.
+    assert_eq!(run("summary").y, run("First line.").y);
+    assert!(run("Second line.").y > run("First line.").y);
+    // A value that is a web address is a link.
+    let site = run("https://example.org/w");
+    assert_eq!(site.color, theme.text.link);
+    assert_eq!(l.run_link(&doc, site), Some("https://example.org/w"));
+    assert_eq!(l.run_link(&doc, run("title")), None);
+    assert_eq!(l.run_link(&doc, run("Field notes")), None);
+    // A place in the table is a place in the file: a run is a slice
+    // of its line of the block.
+    assert_eq!(run("Field notes").span, 0);
+    assert_eq!(run("W. M.").span, 3);
+    assert_eq!(run("Second line.").span, 7);
+    assert_eq!(run("markdown").span, 1);
+    assert!(matches!(
+        run("markdown").text,
+        TextRef::Model { start: 16, len: 8 }
+    ));
+    assert_eq!(run(", ").span, usize::MAX, "a comma is no text of the file");
+    // A band per row, for the page breaks of the export.
+    assert_eq!(
+        l.table_rows.iter().filter(|band| band.block == 0).count(),
+        6
+    );
+    let panel = l
+        .rects
+        .iter()
+        .find(|r| r.color == theme.blocks.frontmatter_bg)
+        .expect("no frontmatter panel");
+    let last = run("Second line.");
+    assert!(panel.y + panel.height > last.y + DocY::from(last.size));
+    assert!(panel.y + panel.height <= find_text(&l, &doc, "Head").y);
+}
+
+#[test]
+fn the_text_look_shows_the_lines_of_the_file() {
+    let theme = Theme::default_dark();
+    let (doc, l) = lay_front(FRONT, 800.0, FrontMatterLook::Text);
+    let runs = front_runs(&doc, &l);
+    let texts: Vec<&str> = runs.iter().map(|(text, _)| text.trim_start()).collect();
+    assert_eq!(
+        texts,
+        [
+            "title: Field notes",
+            "tags: [reading, markdown]",
+            "author:",
+            "name: W. M.",
+            "site: https://example.org/w",
+            "summary: |",
+            "First line.",
+            "Second line.",
+        ]
+    );
+    for (line, (text, run)) in runs.iter().enumerate() {
+        assert_eq!(run.color, theme.blocks.frontmatter_fg, "{text}");
+        assert_eq!(run.span, line, "{text}");
+        assert_eq!(l.run_link(&doc, run), None, "{text}");
+    }
+    // The indentation of a nested key is shown.
+    let (author, name) = (&runs[2], &runs[3]);
+    assert!(
+        name.1.x > author.1.x || name.0.starts_with("  "),
+        "{:?} at {} under {:?} at {}",
+        name.0,
+        name.1.x,
+        author.0,
+        author.1.x
+    );
+}
+
+#[test]
+fn the_hidden_look_takes_the_first_front_matter_out_and_no_other() {
+    let source = "---\ntitle: A\n---\n\nBody\n\n---\nlater: 1\n---\n\nEnd\n";
+    let (doc, shown) = lay_front(source, 800.0, FrontMatterLook::Table);
+    let (_, hidden) = lay_front(source, 800.0, FrontMatterLook::Hidden);
+    assert!(shown.runs.iter().any(|run| run.block == 0));
+    assert!(!hidden.runs.iter().any(|run| run.block == 0));
+    assert!(hidden.block_span(0).is_none());
+    assert!(hidden.height < shown.height);
+    // A block between two fences further down stays, as a table.
+    let later: Vec<&str> = hidden
+        .runs
+        .iter()
+        .filter(|run| run.block == 2)
+        .map(|run| hidden.run_text(&doc, run))
+        .collect();
+    assert_eq!(later, ["later", "1"]);
+    // The page starts as a page with no front matter starts.
+    let (bare_doc, bare) = lay2("Body\n\n---\nlater: 1\n---\n\nEnd\n", 800.0);
+    assert_eq!(
+        find_text(&hidden, &doc, "Body").y,
+        find_text(&bare, &bare_doc, "Body").y
+    );
+    assert_eq!(hidden.height, bare.height);
+}
+
+/// The parser takes as a front matter a file that opens with `---`
+/// directly over a line of text and has a line `---` further down.
+/// Such a block is no list of keys: it stays on the page under the
+/// hidden look, so that no text of a page goes out of view.
+#[test]
+fn the_hidden_look_leaves_a_first_block_that_is_no_list_of_keys() {
+    let source = "---\nNotes from the meeting.\n\n---\n\nMore text.\n";
+    let (doc, shown) = lay_front(source, 800.0, FrontMatterLook::Table);
+    let BlockKind::Frontmatter(matter) = &doc.blocks[0].kind else {
+        panic!("the parser takes the block: {:?}", doc.blocks[0].kind)
+    };
+    assert!(matter.leading && matter.rows().is_none());
+    let (_, hidden) = lay_front(source, 800.0, FrontMatterLook::Hidden);
+    let lines = |l: &LayoutDoc| -> Vec<String> {
+        l.runs
+            .iter()
+            .filter(|run| run.block == 0)
+            .map(|run| l.run_text(&doc, run).to_string())
+            .collect()
+    };
+    assert_eq!(lines(&hidden), ["Notes from the meeting."]);
+    assert_eq!(lines(&hidden), lines(&shown));
+    assert_eq!(hidden.height, shown.height);
+}
+
+/// A query typed in the search bar starts from the view: the first
+/// match at the top of the view or under it, among the matches the
+/// page shows. A match in the front matter that the hidden look took
+/// out of the page, or inside a closed details group, has no place.
+#[test]
+fn a_query_starts_from_the_view_past_the_matches_the_page_does_not_show() {
+    let paragraphs: String = (1..=40)
+        .map(|n| format!("Paragraph {n} names the oryx.\n\n"))
+        .collect();
+    let source = format!("---\ntitle: The oryx\n---\n\n{paragraphs}");
+    let (doc, l) = lay_front(&source, 800.0, FrontMatterLook::Hidden);
+    let matches = search::matches(&doc, "oryx");
+    assert_eq!(matches.len(), 41);
+    assert_eq!(matches[0].ordered().0.block, 0, "a match in the block");
+    let tops = selection::match_tops(&l, &doc, &matches);
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, tops[20] - 1.0),
+        Some(20)
+    );
+    // Under the last match the search goes around to the first match
+    // the page shows.
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, l.height),
+        Some(1)
+    );
+    // With the table, the match of the title is the first of the page.
+    let (doc, l) = lay_front(&source, 800.0, FrontMatterLook::Table);
+    assert_eq!(search::first_from_view(&l, &doc, &matches, 0.0), Some(0));
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, l.height),
+        Some(0)
+    );
+
+    let source = format!(
+        "<details>\n<summary>Notes</summary>\n\nA folded oryx.\n\n</details>\n\n{paragraphs}"
+    );
+    let (doc, l) = lay2(&source, 800.0);
+    let matches = search::matches(&doc, "oryx");
+    assert_eq!(matches.len(), 41);
+    assert!(
+        !doc.block_visible(matches[0].ordered().0.block),
+        "the group is closed"
+    );
+    let tops = selection::match_tops(&l, &doc, &matches);
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, tops[20] - 1.0),
+        Some(20)
+    );
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, l.height),
+        Some(1)
+    );
+}
+
+/// A footnote written in the middle of a file is shown at the end of
+/// the page. A typed query starts from it only when no match of the
+/// body is at the view or under it.
+#[test]
+fn a_query_starts_from_a_note_only_after_the_matches_of_the_body() {
+    let paragraphs: String = (1..=40)
+        .map(|n| format!("Paragraph {n} names the oryx.\n\n"))
+        .collect();
+    let source = format!("Intro.[^1]\n\n[^1]: A note on the oryx.\n\n{paragraphs}");
+    let (doc, l) = lay2(&source, 800.0);
+    let matches = search::matches(&doc, "oryx");
+    assert_eq!(matches.len(), 41);
+    let tops = selection::match_tops(&l, &doc, &matches);
+    assert!(tops[0] > tops[40], "the note is under the body");
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, tops[20] - 1.0),
+        Some(20),
+        "a match in view"
+    );
+    assert_eq!(search::first_from_view(&l, &doc, &matches, 0.0), Some(1));
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, tops[40] + 1.0),
+        Some(0),
+        "under the body the note is next on the page"
+    );
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, l.height),
+        Some(1),
+        "under the note the search goes around to the top of the page"
+    );
+
+    // Two notes written in the other order than the page shows them:
+    // the one higher on the page is taken.
+    let source = format!(
+        "One.[^a] Two.[^b]\n\n[^b]: The second oryx.\n\n[^a]: The first oryx.\n\n{paragraphs}"
+    );
+    let (doc, l) = lay2(&source, 800.0);
+    let matches = search::matches(&doc, "oryx");
+    let tops = selection::match_tops(&l, &doc, &matches);
+    assert!(tops[1] < tops[0], "the first note is above the second");
+    assert_eq!(
+        search::first_from_view(&l, &doc, &matches, tops[41] + 1.0),
+        Some(1)
+    );
+}
+
+/// On a page with no footnote, a typed query starts where the rule of
+/// before started it: the first match of the file at the view or under
+/// it that the page shows, two cells of a table row included.
+#[test]
+fn a_query_on_a_page_with_no_note_starts_as_before() {
+    let mut source = String::from("---\ntitle: The oryx\n---\n\n");
+    for n in 1..=12 {
+        source.push_str(&format!("Paragraph {n} names the oryx.\n\n"));
+        if n % 4 == 0 {
+            source.push_str(
+                "| Name | Note |\n|---|---|\n| A cell written long enough to wrap over \
+                 several lines of its column before it names the oryx | oryx |\n\n",
+            );
+            source.push_str(
+                "<details>\n<summary>The oryx</summary>\n\nA folded oryx.\n\n</details>\n\n",
+            );
+            source.push_str("> A quoted oryx.\n\n- An oryx in a list.\n\n");
+        }
+    }
+    for look in [FrontMatterLook::Table, FrontMatterLook::Hidden] {
+        let (doc, l) = lay_front(&source, 420.0, look);
+        let matches = search::matches(&doc, "oryx");
+        let tops = selection::match_tops(&l, &doc, &matches);
+        assert!(
+            tops.windows(2).any(|pair| pair[1] < pair[0]),
+            "two cells of a row are not in the order of their tops"
+        );
+        let shown = |index: usize| {
+            tops[index] != oryx::layout::DocY::MAX
+                || l.shows(&doc, matches[index].ordered().0.block)
+        };
+        let mut y = 0.0;
+        while y <= l.height + 20.0 {
+            let before = (0..matches.len())
+                .find(|&index| tops[index] >= y && shown(index))
+                .or_else(|| (0..matches.len()).find(|&index| shown(index)));
+            assert_eq!(
+                search::first_from_view(&l, &doc, &matches, y),
+                before,
+                "at {y}"
+            );
+            y += 7.0;
+        }
+    }
+}
+
+/// A query typed while a place waits, and the step after a replace,
+/// start from a place of the file: the first match at that place or
+/// after it that the page shows.
+#[test]
+fn a_query_from_a_place_of_the_file_passes_over_what_the_page_does_not_show() {
+    let paragraphs: String = (1..=40)
+        .map(|n| format!("Paragraph {n} names the oryx.\n\n"))
+        .collect();
+    let source = format!(
+        "{paragraphs}<details>\n<summary>Notes</summary>\n\nA folded oryx.\n\n</details>\n\n{paragraphs}"
+    );
+    let (doc, l) = lay2(&source, 800.0);
+    let matches = search::matches(&doc, "oryx");
+    assert_eq!(matches.len(), 81);
+    assert!(
+        !doc.block_visible(matches[40].ordered().0.block),
+        "the group is closed"
+    );
+    let at = |index: usize| {
+        oryx::edit::caret::model_offset(&doc, &matches[index].ordered().0).expect("a place")
+    };
+    assert_eq!(
+        search::first_from_offset(&l, &doc, &matches, at(20)),
+        Some(20)
+    );
+    assert_eq!(
+        search::first_from_offset(&l, &doc, &matches, at(20) + 1),
+        Some(21)
+    );
+    assert_eq!(
+        search::first_from_offset(&l, &doc, &matches, at(39) + 1),
+        Some(41),
+        "the match in the closed group is passed over"
+    );
+    assert_eq!(
+        search::first_from_offset(&l, &doc, &matches, source.len()),
+        Some(0),
+        "past the last match, around to the first"
+    );
+
+    let source = format!("---\ntitle: The oryx\n---\n\n{paragraphs}");
+    let (doc, l) = lay_front(&source, 800.0, FrontMatterLook::Hidden);
+    let matches = search::matches(&doc, "oryx");
+    assert_eq!(matches.len(), 41);
+    assert_eq!(search::first_from_offset(&l, &doc, &matches, 0), Some(1));
+    assert_eq!(
+        search::first_from_offset(&l, &doc, &matches, source.len()),
+        Some(1)
+    );
+    assert_eq!(search::first_from_offset(&l, &doc, &[], 0), None);
+
+    // A replace is made in the editor, whose document is one code
+    // block that the page shows whole: its step is the one of before.
+    let lines: String = (1..=30)
+        .map(|n| format!("Line {n} names the oryx.\n"))
+        .collect();
+    let path = std::env::temp_dir().join("oryx_first_from_offset_test.txt");
+    std::fs::write(&path, &lines).unwrap();
+    let doc = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let l = lay_doc(&doc, 800.0, &mut fonts());
+    let matches = search::matches(&doc, "oryx");
+    assert_eq!(matches.len(), 30);
+    for index in [0, 7, 29] {
+        let at = oryx::edit::caret::model_offset(&doc, &matches[index].ordered().0).unwrap();
+        assert_eq!(
+            search::first_from_offset(&l, &doc, &matches, at),
+            Some(index)
+        );
+        assert_eq!(
+            search::first_from_offset(&l, &doc, &matches, at + 1),
+            Some((index + 1) % 30)
+        );
+    }
+}
+
+#[test]
+fn a_front_matter_that_is_no_list_of_keys_shows_its_lines() {
+    let theme = Theme::default_dark();
+    let (doc, l) = lay_front(
+        "---\n- a\n- b\n---\n\nBody\n",
+        800.0,
+        FrontMatterLook::Table,
+    );
+    let runs = front_runs(&doc, &l);
+    let texts: Vec<&str> = runs.iter().map(|(text, _)| *text).collect();
+    assert_eq!(texts, ["- a", "- b"]);
+    assert!(runs
+        .iter()
+        .all(|(_, run)| run.color == theme.blocks.frontmatter_fg));
+}
+
+#[test]
+fn a_place_in_the_table_is_a_place_in_the_file() {
+    use oryx::ui::selection::{self, ModelPos, Selection};
+    let (doc, l) = lay_front(FRONT, 800.0, FrontMatterLook::Table);
+    let mut fonts = fonts();
+    let runs = front_runs(&doc, &l);
+    let run = |text: &str| {
+        runs.iter()
+            .find(|(t, _)| *t == text)
+            .map(|(_, r)| *r)
+            .unwrap()
+    };
+    let (key, value) = (run("title"), run("Field notes"));
+    let at = |byte: usize| ModelPos {
+        block: 0,
+        span: 0,
+        byte,
+    };
+    // A click in the value lands in the value's bytes of the line
+    // `title: Field notes`.
+    let click = selection::pos_at(
+        &l,
+        &doc,
+        &mut fonts,
+        value.x + value.width * 0.75,
+        value.y + 2.0,
+    )
+    .expect("a place");
+    assert_eq!((click.block, click.span), (0, 0));
+    assert!((13..18).contains(&click.byte), "{click:?}");
+    // A double click takes the word, and its box is a part of the run.
+    let word = selection::word_at(&doc, at(8)).expect("a word");
+    assert_eq!((word.start, word.end), (at(7), at(12)));
+    let boxes = selection::rects(&word, &l, &doc, &mut fonts);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let (x, _, width, _) = boxes[0];
+    assert!((x - value.x).abs() < 1.0, "{x} at {}", value.x);
+    assert!(
+        width > 0.0 && width < value.width * 0.6,
+        "{width} of {}",
+        value.width
+    );
+    // A triple click takes the row's line.
+    let line = selection::paragraph_at(&doc, click).expect("a line");
+    assert_eq!((line.start, line.end), (at(0), at(18)));
+    // From inside the key to inside the value: a box on each, and the
+    // copy is the text of the file between the two ends.
+    let across = Selection {
+        start: at(2),
+        end: at(10),
+    };
+    assert_eq!(selection::plain_text(&across, &doc), "tle: Fie");
+    let boxes = selection::rects(&across, &l, &doc, &mut fonts);
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    assert!(boxes[0].0 > key.x && boxes[0].0 + boxes[0].2 <= key.x + key.width + 1.0);
+    assert!((boxes[1].0 - value.x).abs() < 1.0);
+    // Over two rows the copy has the line break of the file.
+    let rows = Selection {
+        start: at(13),
+        end: ModelPos {
+            block: 0,
+            span: 1,
+            byte: 14,
+        },
+    };
+    assert_eq!(selection::plain_text(&rows, &doc), "notes\ntags: [reading");
+    // A match of the search is boxed on its own letters, at the end of
+    // the value here.
+    let found = oryx::ui::search::matches(&doc, "notes");
+    assert_eq!((found[0].start, found[0].end), (at(13), at(18)));
+    let boxes = selection::rects(&found[0], &l, &doc, &mut fonts);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let (x, _, width, _) = boxes[0];
+    assert!(x > value.x + value.width * 0.4, "{x} in {}", value.x);
+    assert!(x + width <= value.x + value.width + 1.0);
+}
+
+/// The text look is the panel of before the table: faint lines above
+/// the page.
 #[test]
 fn frontmatter_panel_precedes_all_blocks() {
     let theme = Theme::default_dark();
-    let (doc, l) = lay2("---\ntitle: Oryx\ntags: docs\n---\n\n# Head\n\nBody", 800.0);
+    let (doc, l) = lay_front(
+        "---\ntitle: Oryx\ntags: docs\n---\n\n# Head\n\nBody",
+        800.0,
+        FrontMatterLook::Text,
+    );
     let panel = l
         .rects
         .iter()
@@ -3117,6 +4001,61 @@ fn a_prefix_with_placed_footnotes_refuses_extension() {
         !layout_extend(&doc, &mut pass),
         "a placed note section cannot take body blocks after it"
     );
+}
+
+/// A pass that placed its last block in a quote closed the panel
+/// there, with the pad under it. When the page grows by a block that
+/// goes on with that panel, the pass cannot extend: the pad would stay
+/// in the middle of the panel.
+#[test]
+fn a_prefix_that_closed_a_panel_refuses_a_block_of_that_panel() {
+    let source = "intro\n\n> first quote\n\n> second quote\n\ntail\n";
+    let cut = source
+        .find("> second")
+        .expect("the fixture holds a second quote");
+    let mut doc = markdown::parse(&source[..cut]);
+    doc.source = std::sync::Arc::from(source);
+    let mut store = fonts();
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    let (mut lazy, mut pass) = layout_begin(&doc, &cfg(), 800.0);
+    layout_more(
+        &doc,
+        &Theme::default_dark(),
+        &mut store,
+        &mut media,
+        &cfg(),
+        &mut lazy,
+        &mut pass,
+        None,
+    );
+    assert!(pass.is_complete(), "the prefix lays out whole");
+    let full = markdown::parse(source);
+    let Swap::Splice(tail) = stream::swap(&doc.blocks, full.blocks) else {
+        panic!("the fixture cut splices")
+    };
+    doc.blocks.extend(tail);
+    assert!(
+        !layout_extend(&doc, &mut pass),
+        "a closed panel cannot take a block that goes on with it"
+    );
+}
+
+/// The same page cut before the quote, and cut under a quote that a
+/// paragraph follows: the pass extends, and the panels have their pads
+/// as in a layout made at once.
+#[test]
+fn an_extension_around_a_panel_matches_a_from_scratch_layout() {
+    let source = "intro\n\n> first quote\n\n> second quote\n\ntail\n\n> last quote\n";
+    for at in ["> first", "tail", "> last"] {
+        let cut = source.find(at).expect("the fixture holds the cut");
+        let mut store = fonts();
+        let (doc, lazy, pass) = splice_at(source, cut, 800.0, &mut store);
+        assert!(pass.is_complete());
+        let scratch = lay_doc(&doc, 800.0, &mut store);
+        assert_eq!(lazy.runs, scratch.runs, "cut at {at}");
+        assert_eq!(lazy.rects, scratch.rects, "cut at {at}");
+        assert_eq!(lazy.height, scratch.height, "cut at {at}");
+    }
 }
 
 #[test]
@@ -4938,7 +5877,7 @@ fn fast_keystroke(
     text: &str,
     scroll: DocY,
     viewport: f32,
-) {
+) -> oryx::layout::KeySplice {
     let removed = doc.source[range.clone()].matches('\n').count();
     let start_line = doc.source[..range.start].matches('\n').count();
     let old_touched = start_line..start_line + removed + 1;
@@ -4950,18 +5889,20 @@ fn fast_keystroke(
         oryx::edit::splice_document(doc, &current, range, new_touched.clone())
             .expect("a file document splices");
     let mut fonts = fonts();
-    assert!(
-        oryx::layout::edit_code_lines(
-            lay,
-            doc,
-            &theme(),
-            &mut fonts,
-            &cfg(),
-            0,
-            old_lines,
-            new_lines,
-            edit
-        ),
+    let spliced = oryx::layout::edit_code_lines(
+        lay,
+        doc,
+        &theme(),
+        &mut fonts,
+        &cfg(),
+        0,
+        old_lines,
+        new_lines,
+        edit,
+    );
+    assert_ne!(
+        spliced,
+        oryx::layout::KeySplice::Declined,
         "a placed code entry takes the splice"
     );
     let mut media = MediaCache::offline(PathBuf::from("."));
@@ -4985,13 +5926,13 @@ fn fast_keystroke(
     if let (
         oryx::doc::model::BlockKind::CodeBlock { highlights, .. },
         oryx::doc::model::BlockKind::CodeBlock {
-            highlights: spliced,
-            ..
+            highlights: rows, ..
         },
     ) = (&mut reference.blocks[0].kind, &doc.blocks[0].kind)
     {
-        highlights.clone_from(spliced);
+        highlights.clone_from(rows);
     }
+    spliced
 }
 
 /// A text file with this text, loaded as the app loads it.
@@ -5028,7 +5969,7 @@ fn layout_takes(
         old_lines,
         new_lines,
         edit,
-    )
+    ) != oryx::layout::KeySplice::Declined
 }
 
 /// A line of 64 bytes with its line break.
@@ -5250,6 +6191,225 @@ fn the_layout_splice_matches_a_fresh_pass_on_a_code_file() {
         let fresh = windowed(&reference, width, 0.0, viewport);
         assert_same_layout(&lay, &doc, &fresh, &reference);
     }
+}
+
+/// `assert_same_layout`, with each field of a run a reader or the
+/// painter takes, and the records of the code lines: what a key
+/// spliced in place leaves is what a fill makes.
+fn assert_same_window(a: &LayoutDoc, doc_a: &Document, b: &LayoutDoc, doc_b: &Document, at: &str) {
+    assert_same_layout(a, doc_a, b, doc_b);
+    for (x, y) in a.runs.iter().zip(b.runs.iter()) {
+        let text = a.run_text(doc_a, x);
+        assert_eq!(
+            (
+                x.baseline,
+                x.size,
+                x.line_height,
+                x.weight,
+                x.italic,
+                x.color
+            ),
+            (
+                y.baseline,
+                y.size,
+                y.line_height,
+                y.weight,
+                y.italic,
+                y.color
+            ),
+            "{at}: the run {text:?}"
+        );
+        assert_eq!(
+            (x.block, x.span),
+            (y.block, y.span),
+            "{at}: the run {text:?}"
+        );
+        assert_eq!(a.run_family(x), b.run_family(y), "{at}: the run {text:?}");
+    }
+    assert_eq!(a.code_lines, b.code_lines, "{at}: the records of the lines");
+}
+
+/// A key that moves no row is spliced in place, and the window is
+/// what a fill makes of the new text. A key on an empty line, one
+/// that empties a line, a line break, a join and a line that gains a
+/// row clear the window, as before.
+#[test]
+fn a_key_that_moves_no_row_is_spliced_in_place() {
+    use oryx::layout::KeySplice::{Cleared, InPlace};
+    let long =
+        "let wrapped = a_long_name_one + a_long_name_two + a_long_name_three + a_long_name_four;";
+    let mut source = String::new();
+    for i in 0..12 {
+        source.push_str(&format!("let value_{i} = compute({i});\n"));
+    }
+    source.push('\n');
+    source.push_str(long);
+    source.push_str("\nx\nlast();\n");
+    let path = std::env::temp_dir().join("oryx_key_in_place_test.rs");
+    std::fs::write(&path, &source).unwrap();
+    let mut doc = load::open(&path, None).unwrap().document;
+    let mut reference = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let kind = load::FileKind::Code("rust");
+    let (width, viewport) = (420.0, 600.0);
+    let mut lay = windowed(&doc, width, 0.0, viewport);
+    // The edit by the text it is found at, its distance from that
+    // text's start, the bytes it replaces, its text, and what the
+    // layout answers.
+    let steps: &[(&str, usize, usize, &str, oryx::layout::KeySplice, &str)] = &[
+        ("value_3", 0, 0, "x", InPlace, "a letter"),
+        ("xvalue_3", 0, 1, "", InPlace, "a letter deleted"),
+        (
+            "a_long_name_two",
+            0,
+            1,
+            "A",
+            InPlace,
+            "a letter replaced in a line of several rows",
+        ),
+        (
+            "compute(11);\n\n",
+            13,
+            0,
+            "y",
+            Cleared,
+            "a letter on an empty line",
+        ),
+        (
+            "\ny\nlet wrapped",
+            1,
+            1,
+            "",
+            Cleared,
+            "the one letter of a line deleted",
+        ),
+        ("last();", 0, 0, "\n", Cleared, "a line break"),
+        ("\nlast();", 0, 1, "", Cleared, "a join"),
+        ("x\nlast();", 0, 1, "", Cleared, "a line emptied"),
+        (
+            "compute(5)",
+            0,
+            0,
+            "a_term_long_enough_to_take_the_line_onto_a_second_row + ",
+            Cleared,
+            "a line that gains a row",
+        ),
+        (
+            "compute(5)",
+            0,
+            1,
+            "C",
+            InPlace,
+            "a letter in the line of two rows",
+        ),
+    ];
+    for &(needle, offset, cut, text, expected, name) in steps {
+        let start = doc
+            .source
+            .find(needle)
+            .unwrap_or_else(|| panic!("{name}: {needle:?}"))
+            + offset;
+        let spliced = fast_keystroke(
+            &mut doc,
+            &mut reference,
+            kind,
+            &mut lay,
+            start..start + cut,
+            text,
+            0.0,
+            viewport,
+        );
+        assert_eq!(spliced, expected, "{name}");
+        let fresh = windowed(&reference, width, 0.0, viewport);
+        assert_same_window(&lay, &doc, &fresh, &reference, name);
+    }
+}
+
+/// Random keys inside one line, on a file with an empty line, a line
+/// of two rows, right-to-left text, tabs and an emoji: after each key
+/// the window is what a fill makes of the new text, whether the key
+/// was spliced in place or the window was cleared.
+#[test]
+#[ignore]
+fn fuzz_key_in_place() {
+    use proptest::prelude::*;
+    const LINES: [&str; 10] = [
+        "fn main() {",
+        "    let value = compute(1, 2);",
+        "",
+        "let wrapped = a_long_name_one + a_long_name_two + a_long_name_three + a_long_name_four;",
+        "\tif ready {\treturn;\t}",
+        "// \u{647}\u{630}\u{627} \u{646}\u{635} \u{639}\u{631}\u{628}\u{64a} and Latin",
+        "let face = \"\u{1f600}\";",
+        "x",
+        "    }",
+        "// the end",
+    ];
+    const TEXTS: [&str; 9] = [
+        "",
+        "a",
+        "\u{e9}",
+        "x y",
+        "\t",
+        "\u{639}",
+        "\u{1f600}",
+        "a_token_long_enough_to_take_a_line_onto_another_row_",
+        "(){}",
+    ];
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let in_place = std::cell::Cell::new(0usize);
+    proptest!(config, |(
+        text_file in any::<bool>(),
+        keys in prop::collection::vec((0usize..30, 0usize..200, 0usize..3, 0usize..9), 1..14),
+    )| {
+        let source: String = (0..30).map(|i| format!("{}\n", LINES[i % 10])).collect();
+        let name = if text_file { "oryx_fuzz_key_in_place.txt" } else { "oryx_fuzz_key_in_place.rs" };
+        let path = std::env::temp_dir().join(format!("{}_{name}", std::process::id()));
+        std::fs::write(&path, &source).unwrap();
+        let mut doc = load::open(&path, None).unwrap().document;
+        let mut reference = load::open(&path, None).unwrap().document;
+        std::fs::remove_file(&path).ok();
+        let kind = if text_file { load::FileKind::Text } else { load::FileKind::Code("rust") };
+        let (width, viewport) = (420.0, 600.0);
+        let mut lay = windowed(&doc, width, 0.0, viewport);
+        for (step, (line, column, cut, text)) in keys.into_iter().enumerate() {
+            // The key's place: a character of the line, and up to two
+            // characters after it replaced.
+            let start_of: Vec<usize> = std::iter::once(0)
+                .chain(doc.source.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            let line = line % (start_of.len() - 1);
+            let text_of = &doc.source[start_of[line]..start_of[line + 1] - 1];
+            let bounds: Vec<usize> = text_of
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text_of.len()))
+                .collect();
+            let from = column % bounds.len();
+            let to = (from + cut).min(bounds.len() - 1);
+            let range = start_of[line] + bounds[from]..start_of[line] + bounds[to];
+            let spliced = fast_keystroke(
+                &mut doc,
+                &mut reference,
+                kind,
+                &mut lay,
+                range.clone(),
+                TEXTS[text],
+                0.0,
+                viewport,
+            );
+            if spliced == oryx::layout::KeySplice::InPlace {
+                in_place.set(in_place.get() + 1);
+            }
+            let fresh = windowed(&reference, width, 0.0, viewport);
+            let at = format!("step {step}, line {line}, bytes {range:?}, {:?}, {spliced:?}", TEXTS[text]);
+            assert_same_window(&lay, &doc, &fresh, &reference, &at);
+        }
+    });
+    assert!(in_place.get() > 0, "no key was spliced in place");
 }
 
 #[test]
@@ -6545,6 +7705,7 @@ impl<'a> Restart<'a> {
             self.scroll_y,
             900,
             self.vh as u32,
+            0.0,
         )
     }
 }
@@ -7178,6 +8339,329 @@ fn a_superscript_alone_after_an_inline_image_keeps_its_raise() {
         }
     }
     assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+/// A small picture sized by its tag: it has room on a line of text.
+const SMALL: &str = "<img src=\"small.png\" width=\"14\" height=\"14\">";
+
+/// A folder that holds `small.png`, for a page laid out at many widths
+/// with one font store. Removed first: a failed run leaves it, and
+/// process ids come back.
+fn picture_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("oryx-laytest-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    image::RgbaImage::from_pixel(100, 50, image::Rgba([10, 20, 30, 255]))
+        .save(dir.join("small.png"))
+        .unwrap();
+    dir
+}
+
+/// The lines of text of a layout, top to bottom, by the baseline of
+/// their line box, the runs of each from left to right.
+fn text_lines(l: &LayoutDoc) -> Vec<(DocY, Vec<&TextRun>)> {
+    let mut lines: Vec<(DocY, Vec<&TextRun>)> = Vec::new();
+    for r in &l.runs {
+        let base = r.baseline + DocY::from(r.rise);
+        match lines.iter_mut().find(|(b, _)| (*b - base).abs() < 1.0) {
+            Some((_, runs)) => runs.push(r),
+            None => lines.push((base, vec![r])),
+        }
+    }
+    lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (_, runs) in &mut lines {
+        runs.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+    }
+    lines
+}
+
+#[test]
+fn the_words_that_fit_after_a_picture_stay_on_its_line() {
+    // A row of the F1 page's legend at 380 wide: the words that fit
+    // after the icon stay on its line, and the next line starts at the
+    // margin with a word, as after a formula.
+    let (doc, l) = lay_lone(
+        &format!("- Keys: {SMALL} in the sidebar, `Right` to go to the document\n"),
+        380.0,
+        DirectionMode::Auto,
+    );
+    let keys = find_word(&l, &doc, "Keys:");
+    let picture = &l.images[0];
+    let lines = text_lines(&l);
+    assert!(lines.len() >= 2, "the row wraps");
+    let first: Vec<&str> = lines[0].1.iter().map(|r| l.run_text(&doc, r)).collect();
+    let after = lines[0]
+        .1
+        .iter()
+        .find(|r| r.x >= picture.x + picture.width - 0.5);
+    assert!(
+        after.is_some_and(|r| l
+            .run_text(&doc, r)
+            .trim_start()
+            .starts_with("in the sidebar")),
+        "the words after the picture are on its line: {first:?}"
+    );
+    let second = lines[1].1[0];
+    assert!(
+        (second.x - keys.x).abs() < 0.5,
+        "the next line starts at the margin, not at {}",
+        second.x
+    );
+    let text = l.run_text(&doc, second);
+    assert!(
+        !text.starts_with(char::is_whitespace),
+        "the next line starts with a word: {text:?}"
+    );
+    // The meaning reads back in order through the model offsets, on
+    // the picture's line and under it.
+    let read: Vec<&str> = lines
+        .iter()
+        .flat_map(|(_, runs)| runs.iter())
+        .filter(|r| r.x >= picture.x || r.baseline > keys.baseline + 2.0)
+        .map(|r| l.run_text(&doc, r))
+        .collect();
+    let read = read.join(" ");
+    let read: Vec<&str> = read.split_whitespace().collect();
+    assert_eq!(
+        read,
+        ["in", "the", "sidebar,", "Right", "to", "go", "to", "the", "document"]
+    );
+}
+
+#[test]
+fn no_line_starts_with_a_space_under_a_picture_on_a_line_of_text() {
+    // The sentence of the formula's sweep, a small picture in place of
+    // each formula, from 400 to 1200 wide: the line under a line of
+    // text that holds a picture starts with a word. A picture alone on
+    // its row is no part of a line of text, and the text under it keeps
+    // its space.
+    let dir = picture_dir("sweep");
+    let source = format!(
+        "A pendulum of length {SMALL} takes the same time for each swing. The period {SMALL} depends on the length and on gravity {SMALL}:\n"
+    );
+    let doc = markdown::parse(source.as_str());
+    let mut fonts = fonts();
+    let mut faults = Vec::new();
+    let mut hosted = 0;
+    for w in (400..=1200).step_by(3) {
+        let mut media = MediaCache::offline(dir.clone());
+        let l = layout(
+            &doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &cfg(),
+            w as f32,
+        );
+        let lines = text_lines(&l);
+        for picture in &l.images {
+            // A picture on a line of text has its foot at the line's
+            // baseline and words at its left.
+            let foot = picture.y + DocY::from(picture.height);
+            let Some(at) = lines.iter().position(|(base, runs)| {
+                (*base - foot).abs() < 8.0 && runs.iter().any(|r| r.x < picture.x)
+            }) else {
+                continue;
+            };
+            hosted += 1;
+            let Some((next, runs)) = lines.get(at + 1) else {
+                continue;
+            };
+            let base = lines[at].0;
+            let row_between = l
+                .images
+                .iter()
+                .any(|other| other.y > base && other.y + DocY::from(other.height) < *next - 8.0);
+            let text = l.run_text(&doc, runs[0]);
+            if !row_between && text.starts_with(' ') {
+                faults.push((w, text.to_string()));
+            }
+        }
+    }
+    assert!(hosted > 400, "the pictures are on lines of text: {hosted}");
+    assert!(faults.is_empty(), "lines starting with a space: {faults:?}");
+}
+
+#[test]
+fn a_hard_break_after_the_words_that_follow_a_box_starts_a_line() {
+    // "aa" joins the line of the picture or of the formula. One hard
+    // break puts "bb" on the next line, and two leave a blank line, as
+    // in a paragraph of text alone.
+    let drop = |source: &str| {
+        let (doc, l) = lay_lone(source, 800.0, DirectionMode::Auto);
+        let text = run_with(&l, &doc, "Text").baseline;
+        let aa = run_with(&l, &doc, "aa").baseline;
+        let bb = find_word(&l, &doc, "bb").baseline;
+        (aa - text, bb - text)
+    };
+    let (_, one) = drop("Text xx aa<br>bb\n");
+    let (_, two) = drop("Text xx aa<br><br>bb\n");
+    let mut faults = Vec::new();
+    for boxed in [SMALL, "$x$"] {
+        for (breaks, expected) in [("<br>", one), ("<br><br>", two)] {
+            let source = format!("Text {boxed} aa{breaks}bb\n");
+            let (aa, bb) = drop(&source);
+            if aa.abs() > 1.0 {
+                faults.push(format!("{source:?}: \"aa\" is {aa} under the line"));
+            }
+            if (bb - expected).abs() > 2.0 {
+                faults.push(format!(
+                    "{source:?}: \"bb\" is {bb} under the line, {expected} in a paragraph of text"
+                ));
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[test]
+fn a_blank_then_a_hard_break_after_a_picture_leaves_no_empty_line() {
+    let drop = |source: &str| {
+        let (doc, l) = lay_lone(source, 800.0, DirectionMode::Auto);
+        find_word(&l, &doc, "bb").baseline - run_with(&l, &doc, "Text").baseline
+    };
+    let plain = drop("Text xx<br>bb\n");
+    let pictured = drop(&format!("Text {SMALL} <br>bb\n"));
+    assert!(
+        (pictured - plain).abs() < 2.0,
+        "\"bb\" is {pictured} under the line, {plain} in a paragraph of text"
+    );
+}
+
+#[test]
+fn a_justified_line_goes_on_to_the_margin_after_a_picture() {
+    let dir = picture_dir("justified");
+    let source = format!(
+        "Keys: {SMALL} in the sidebar and in the document, with enough words after the picture to fill three lines of a narrow page and a few more.\n"
+    );
+    let doc = markdown::parse(source.as_str());
+    let mut media = MediaCache::offline(dir);
+    let config = ViewConfig {
+        justify: true,
+        ..cfg()
+    };
+    let l = layout(
+        &doc,
+        &Theme::default_dark(),
+        &mut fonts(),
+        &mut media,
+        &config,
+        380.0,
+    );
+    let lines = text_lines(&l);
+    assert!(lines.len() >= 3, "three lines: {}", lines.len());
+    let right = |runs: &[&TextRun]| runs.iter().map(|r| r.x + r.width).fold(f32::MIN, f32::max);
+    let picture = &l.images[0];
+    assert!(
+        right(&lines[0].1) > picture.x + picture.width,
+        "words follow the picture on its line"
+    );
+    assert!(
+        (right(&lines[0].1) - right(&lines[1].1)).abs() < 1.0,
+        "the picture's line ends at {}, the next at {}",
+        right(&lines[0].1),
+        right(&lines[1].1)
+    );
+}
+
+#[test]
+fn text_glued_to_a_picture_stays_with_it_and_is_not_cut_inside() {
+    let (doc, l) = lay_lone(
+        &format!(
+            "Text words here {SMALL}, glued and thousandfoldnessofthings {SMALL}thousandfoldnessofthings again\n"
+        ),
+        380.0,
+        DirectionMode::Auto,
+    );
+    let text = run_with(&l, &doc, "Text");
+    let comma = l
+        .runs
+        .iter()
+        .find(|r| l.run_text(&doc, r).starts_with(','))
+        .expect("the comma opens a run");
+    let picture = &l.images[0];
+    assert!(
+        (comma.baseline - text.baseline).abs() < 1.0,
+        "the comma is at baseline {}, the picture's line at {}",
+        comma.baseline,
+        text.baseline
+    );
+    assert!(
+        comma.x >= picture.x + picture.width - 0.5,
+        "after the picture"
+    );
+    // The room after the second picture holds no part of the word
+    // glued to it: the word goes to the next line whole.
+    let whole = l
+        .runs
+        .iter()
+        .filter(|r| l.run_text(&doc, r).contains("thousandfoldnessofthings"))
+        .count();
+    assert_eq!(whole, 2, "each long word is whole in one run");
+}
+
+#[test]
+fn words_follow_the_second_of_two_pictures_on_their_line() {
+    let (doc, l) = lay_lone(
+        &format!(
+            "Text {SMALL} {SMALL} two pictures then words that go on and on past the end of the line.\n"
+        ),
+        380.0,
+        DirectionMode::Auto,
+    );
+    let text = run_with(&l, &doc, "Text");
+    let words = run_with(&l, &doc, "two pictures");
+    let second = &l.images[1];
+    assert!(
+        (words.baseline - text.baseline).abs() < 1.0,
+        "the words are at baseline {}, the pictures' line at {}",
+        words.baseline,
+        text.baseline
+    );
+    assert!(
+        words.x >= second.x + second.width - 0.5,
+        "after the second picture"
+    );
+}
+
+#[test]
+fn right_to_left_words_after_a_picture_start_the_next_line() {
+    // Shaped alone, a right-to-left line is laid out from the right
+    // edge: it does not join the picture's line. It starts the next
+    // line from its first word.
+    let (doc, l) = lay_lone(
+        &format!("Text {SMALL} يعتمد على الطول والجاذبية\n"),
+        800.0,
+        DirectionMode::Auto,
+    );
+    let text = run_with(&l, &doc, "Text");
+    let arabic = run_with(&l, &doc, "يعتمد");
+    assert!(
+        arabic.baseline > text.baseline + 5.0,
+        "under the picture's line"
+    );
+    assert!(
+        !l.run_text(&doc, arabic).starts_with(' '),
+        "from its first word: {:?}",
+        l.run_text(&doc, arabic)
+    );
+}
+
+#[test]
+fn a_small_picture_that_opens_a_paragraph_keeps_its_row() {
+    let (doc, l) = lay_lone(
+        &format!("{SMALL} A picture first, then words.\n"),
+        800.0,
+        DirectionMode::Auto,
+    );
+    let picture = &l.images[0];
+    let words = run_with(&l, &doc, "picture first");
+    assert!(
+        words.y >= picture.y + DocY::from(picture.height) - 0.5,
+        "the words are under the picture: {} against {}",
+        words.y,
+        picture.y + DocY::from(picture.height)
+    );
 }
 
 #[test]
@@ -8610,4 +10094,283 @@ fn the_occurrences_of_a_long_line_in_chunks_are_those_of_its_held_start() {
             "the same start is not searched again"
         );
     }
+}
+
+#[test]
+fn a_dash_between_two_spaces_of_a_justified_right_to_left_line_is_a_run_alone() {
+    // With its space in its run, the dash was drawn at the wrong end of
+    // the run's box: against the next word, the whole gap on its other
+    // side. The same with a thin space, which a justified line widens
+    // too.
+    for space in [" ", "\u{2009}"] {
+        let sentence = format!(
+            "هذا نص عربي{space}—{space}طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور "
+        );
+        let src = format!("{}\n", sentence.repeat(3));
+        let (doc, l) = lay_justified(&src, 700.0);
+        let dashes: Vec<&str> = l
+            .runs
+            .iter()
+            .map(|r| l.run_text(&doc, r))
+            .filter(|t| t.contains('—'))
+            .collect();
+        assert_eq!(dashes, ["—", "—", "—"], "with the space {space:?}");
+    }
+}
+
+#[test]
+fn a_justified_line_of_one_direction_keeps_each_space_in_its_word_s_run() {
+    // Where a word and its space are drawn in place as one run, they
+    // stay one run: no run of spaces alone, none that opens with a space.
+    let latin = "The quick brown fox jumps over the lazy dog and runs 12 miles - or more - before it stops, then it sleeps for a day and starts again at once.\n";
+    let arabic = "هذا نص عربي طويل يستخدم لاختبار محاذاة الفقرات في الكتاب عند ضبط السطور هذا نص عربي طويل يستخدم لاختبار محاذاة الفقرات في الكتاب\n";
+    for src in [latin, arabic] {
+        let (doc, l) = lay_justified(src, 600.0);
+        let words = src.split_whitespace().count();
+        assert_eq!(l.runs.len(), words, "a run for each word");
+        for r in &l.runs {
+            let text = l.run_text(&doc, r);
+            assert!(!text.starts_with(' '), "the run {text:?}");
+        }
+    }
+}
+
+/// The frontier of a code file's colors.
+fn frontier(doc: &Document) -> usize {
+    match &doc.blocks[0].kind {
+        BlockKind::CodeBlock { exact, .. } => *exact,
+        _ => panic!("a code file is one code block"),
+    }
+}
+
+/// The worker in miniature: the sweep resumed from the frontier, each
+/// chunk folded into the model and its lines shaped again in the window,
+/// as a flush of the owed recolors does.
+fn sweep_and_recolor(
+    doc: &mut Document,
+    table: &mut oryx::style::seams::Table,
+    lay: &mut LayoutDoc,
+    cuts: &[usize],
+) {
+    let (lines, language) = match &doc.blocks[0].kind {
+        BlockKind::CodeBlock {
+            lines, language, ..
+        } => (lines.clone(), language.clone()),
+        _ => panic!("a code file is one code block"),
+    };
+    let resume = table.resume(frontier(doc), cuts);
+    let source = std::sync::Arc::clone(&doc.source);
+    let mut chunks = Vec::new();
+    highlight::spans_chunked(
+        &source,
+        &lines,
+        language.as_deref(),
+        4,
+        Duration::MAX,
+        Some(&resume),
+        || true,
+        |c| {
+            chunks.push(c);
+            true
+        },
+    );
+    let mut store = fonts();
+    for c in chunks {
+        let named = c.start_line..c.start_line + c.spans.len();
+        table.fold(
+            doc,
+            &Arrival {
+                block: 0,
+                start_line: c.start_line,
+                spans: c.spans,
+                seam: Some(c.seam),
+                converged: c.converged,
+                reach: c.reach,
+                speculative: false,
+                slow: c.slow,
+            },
+        );
+        recolor_code_lines(lay, doc, &theme(), &mut store, &cfg(), 0, named);
+    }
+    lay.index_more();
+}
+
+/// One key as the app applies it, its colors too: the model's splice,
+/// the key's walk, the layout's splice, the lines that the walk
+/// recolored above the key shaped again when the window was kept, then
+/// the window of the next frame. Answers the key's lines and what the
+/// layout did.
+fn key_with_colors(
+    doc: &mut Document,
+    table: &mut oryx::style::seams::Table,
+    lay: &mut LayoutDoc,
+    range: std::ops::Range<usize>,
+    text: &str,
+    viewport: f32,
+) -> (std::ops::Range<usize>, oryx::layout::KeySplice) {
+    let removed = doc.source[range.clone()].matches('\n').count();
+    let start_line = doc.source[..range.start].matches('\n').count();
+    assert_eq!(removed, 0, "a key inside one line");
+    let new_touched = start_line..start_line + text.matches('\n').count() + 1;
+    let mut current = doc.source.to_string();
+    current.replace_range(range.clone(), text);
+    let edit = range.start..range.start + text.len();
+    let exact0 = frontier(doc);
+    let (old_lines, new_lines) =
+        oryx::edit::splice_document(doc, &current, range, new_touched).expect("it splices");
+    let source = std::sync::Arc::clone(&doc.source);
+    let colors = {
+        let BlockKind::CodeBlock {
+            language,
+            lines,
+            highlights,
+            exact,
+        } = &mut doc.blocks[0].kind
+        else {
+            panic!("a code file is one code block")
+        };
+        table.on_key(
+            &source,
+            lines,
+            language.as_deref(),
+            highlights,
+            exact,
+            exact0,
+            &old_lines,
+            &new_lines,
+            Duration::MAX,
+            || true,
+        )
+    };
+    let mut store = fonts();
+    let spliced = oryx::layout::edit_code_lines(
+        lay,
+        doc,
+        &theme(),
+        &mut store,
+        &cfg(),
+        0,
+        old_lines,
+        new_lines.clone(),
+        edit,
+    );
+    assert_ne!(spliced, oryx::layout::KeySplice::Declined);
+    if spliced == oryx::layout::KeySplice::InPlace && !colors.above.is_empty() {
+        recolor_code_lines(lay, doc, &theme(), &mut store, &cfg(), 0, colors.above);
+    }
+    let mut media = MediaCache::offline(PathBuf::from("."));
+    window_to(
+        doc,
+        &theme(),
+        &mut store,
+        &mut media,
+        &cfg(),
+        lay,
+        None,
+        0.0,
+        viewport,
+        true,
+    );
+    lay.index_more();
+    (new_lines, spliced)
+}
+
+/// Two keys before the worker comes: the first opens a comment, the
+/// second is three lines lower. Its walk colors the lines between the
+/// two as the comment, and the window shows them so. No arrival names
+/// those lines: the worker resumes below the second key.
+#[test]
+fn the_window_after_two_keys_before_the_worker_is_a_fill() {
+    use oryx::layout::KeySplice::InPlace;
+    let source: String = (0..16)
+        .map(|i| format!("let value_{i} = compute({i});\n"))
+        .collect();
+    let path = std::env::temp_dir().join("oryx_two_keys_before_the_worker.rs");
+    std::fs::write(&path, &source).unwrap();
+    let mut doc = load::open(&path, None).unwrap().document;
+    std::fs::remove_file(&path).ok();
+    let mut table = oryx::style::seams::Table::default();
+    let (width, viewport) = (900.0, 600.0);
+    let mut lay = windowed(&doc, width, 0.0, viewport);
+    sweep_and_recolor(&mut doc, &mut table, &mut lay, &[0, 0]);
+    let fresh = windowed(&doc, width, 0.0, viewport);
+    assert_same_window(&lay, &doc, &fresh, &doc, "the file colored");
+    let at = doc.source.find("let value_3").unwrap();
+    let (_, spliced) = key_with_colors(&mut doc, &mut table, &mut lay, at..at, "/*", viewport);
+    assert_eq!(spliced, InPlace);
+    let fresh = windowed(&doc, width, 0.0, viewport);
+    assert_same_window(&lay, &doc, &fresh, &doc, "the comment opened");
+    let at = doc.source.find("let value_6").unwrap();
+    let (lines, spliced) = key_with_colors(&mut doc, &mut table, &mut lay, at..at, "x", viewport);
+    assert_eq!(spliced, InPlace);
+    let fresh = windowed(&doc, width, 0.0, viewport);
+    assert_same_window(&lay, &doc, &fresh, &doc, "a key three lines lower");
+    sweep_and_recolor(&mut doc, &mut table, &mut lay, &[lines.start, lines.end]);
+    let fresh = windowed(&doc, width, 0.0, viewport);
+    assert_same_window(&lay, &doc, &fresh, &doc, "the worker came");
+    assert_eq!(frontier(&doc), 16);
+}
+
+/// Random keys inside a line of a Rust file, some of which open or close
+/// a string or a comment, with the worker coming after a key or not:
+/// after each key and each sweep the window is what a fill makes of the
+/// model, colors included.
+#[test]
+#[ignore]
+fn fuzz_keys_and_their_colors_in_the_window() {
+    use proptest::prelude::*;
+    const LINES: [&str; 8] = [
+        "fn main() {",
+        "    let text = \"a string\";",
+        "",
+        "    // a note",
+        "    let value = compute(1); /* a block */",
+        "x",
+        "    call(value, text.len());",
+        "}",
+    ];
+    const TEXTS: [&str; 8] = ["x", " ", "\"", "/*", "*/", "//", "'a'", "r#\""];
+    let config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let recolored_above = std::cell::Cell::new(0usize);
+    proptest!(config, |(
+        keys in prop::collection::vec((0usize..24, 0usize..60, 0usize..8, any::<bool>()), 1..10),
+    )| {
+        let source: String = (0..24).map(|i| format!("{}\n", LINES[i % 8])).collect();
+        let path = std::env::temp_dir().join(format!("{}_oryx_fuzz_keys_colors.rs", std::process::id()));
+        std::fs::write(&path, &source).unwrap();
+        let mut doc = load::open(&path, None).unwrap().document;
+        std::fs::remove_file(&path).ok();
+        let mut table = oryx::style::seams::Table::default();
+        let (width, viewport) = (900.0, 600.0);
+        let mut lay = windowed(&doc, width, 0.0, viewport);
+        sweep_and_recolor(&mut doc, &mut table, &mut lay, &[0, 0]);
+        for (step, (line, column, text, worker)) in keys.into_iter().enumerate() {
+            let start_of: Vec<usize> = std::iter::once(0)
+                .chain(doc.source.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            let length = start_of[line + 1] - 1 - start_of[line];
+            let at = start_of[line] + column % (length + 1);
+            let before = frontier(&doc);
+            let (lines, spliced) =
+                key_with_colors(&mut doc, &mut table, &mut lay, at..at, TEXTS[text], viewport);
+            if before < lines.start {
+                recolored_above.set(recolored_above.get() + 1);
+            }
+            let name = format!("step {step}, line {line}, byte {at}, {:?}, {spliced:?}", TEXTS[text]);
+            let fresh = windowed(&doc, width, 0.0, viewport);
+            assert_same_window(&lay, &doc, &fresh, &doc, &name);
+            if worker {
+                sweep_and_recolor(&mut doc, &mut table, &mut lay, &[lines.start, lines.end]);
+                let fresh = windowed(&doc, width, 0.0, viewport);
+                assert_same_window(&lay, &doc, &fresh, &doc, &format!("{name}, then the worker"));
+            }
+        }
+    });
+    assert!(
+        recolored_above.get() > 0,
+        "no key was typed below the frontier"
+    );
 }

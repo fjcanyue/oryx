@@ -6,7 +6,7 @@
 //! text and code files, where display bytes equal source bytes.
 
 use crate::doc::model::{BlockKind, Document, Span};
-use crate::layout::{length_f32, metrics, DocY, LayoutDoc, TextRef, TextRun};
+use crate::layout::{length_f32, DocY, LayoutDoc, TextRef, TextRun};
 use crate::style::fonts::FontStore;
 use crate::style::highlight::LONG_LINE;
 use crate::ui::selection::{self, ModelPos, Selection, MARKER_SPAN};
@@ -453,6 +453,7 @@ pub fn selection_range(doc: &Document, sel: &Selection) -> Option<std::ops::Rang
 
 /// The visual lines of every mappable run, in reading order.
 fn lines_of(lay: &LayoutDoc, doc: &Document) -> Vec<Line> {
+    let measures = lay.measures();
     let mut flat: Vec<(DocY, f32, MappedRun)> = Vec::new();
     for (index, run) in lay.runs.iter().enumerate() {
         let Some((start, len)) = run_source(doc, run) else {
@@ -460,7 +461,7 @@ fn lines_of(lay: &LayoutDoc, doc: &Document) -> Vec<Line> {
         };
         flat.push((
             run.y,
-            metrics::LINE_HEIGHT * run.size,
+            measures.row(run.size),
             MappedRun {
                 x: run.x,
                 width: run.width,
@@ -583,7 +584,7 @@ fn copied_row(lay: &LayoutDoc, doc: &Document, offset: usize) -> Option<(DocY, f
         return Some((seat.y, seat.height));
     }
     let run = line_run(lay, doc, offset)?;
-    Some((run.y, metrics::LINE_HEIGHT * run.size))
+    Some((run.y, lay.measures().row(run.size)))
 }
 
 /// The first row whole in the view whose bytes are not the source's
@@ -597,6 +598,7 @@ fn first_copied_row(
     view_top: DocY,
     bottom: DocY,
 ) -> Option<(DocY, usize)> {
+    let measures = lay.measures();
     let mut first: Option<(DocY, f32, usize)> = None;
     // The spans of the block of the last run looked at: a table's cells
     // are collected once, not once per run.
@@ -605,7 +607,7 @@ fn first_copied_row(
         let TextRef::Model { start: at, .. } = run.text else {
             continue;
         };
-        if run.y < view_top || run.y + DocY::from(metrics::LINE_HEIGHT * run.size) > bottom {
+        if run.y < view_top || run.y + DocY::from(measures.row(run.size)) > bottom {
             continue;
         }
         if first.is_some_and(|(y, x, _)| (y, x) <= (run.y, run.x)) {
@@ -781,12 +783,45 @@ fn rowless(lay: &LayoutDoc, doc: &Document, offset: usize, view_h: f32) -> Optio
 /// reader scrolled away from answers with the nearest edge, so it
 /// comes back whole inside the view.
 pub fn held(row_y: DocY, row_h: f32, scroll_y: DocY, view_h: f32) -> DocY {
-    (row_y - scroll_y).clamp(0.0, DocY::from((view_h - row_h).max(0.0)))
+    (row_y - scroll_y).clamp(0.0, bottom_row(view_h, row_h))
+}
+
+/// How far under the top of a view a row is when its bottom is at the
+/// view's bottom. Zero in a view shorter than the row. Counted in
+/// `DocY`, as `snap` counts: subtracted in `f32`, the answer is a hair
+/// off for a row height with a fraction, and a row that `snap` put at
+/// the bottom reads as cut, or a row seated there ends a hair under
+/// the view.
+pub fn bottom_row(view_h: f32, row_h: f32) -> DocY {
+    (DocY::from(view_h) - DocY::from(row_h)).max(0.0)
 }
 
 /// The scroll that stands a line `below` the top of the view.
 pub fn seated(row_y: DocY, below: DocY) -> DocY {
     row_y - below
+}
+
+/// How far under the top of a view the caret's row is in typewriter
+/// mode: half of what the view has beside one row, on a whole pixel.
+/// A frame is painted at the floor of the scroll, so a row seated
+/// there is on the same pixel row of the view whatever the fraction of
+/// its height. Zero in a view shorter than a row.
+pub fn middle(view_h: f32, row_h: f32) -> DocY {
+    (bottom_row(view_h, row_h) / 2.0).floor()
+}
+
+/// The empty space typewriter mode lets a view show under the end of
+/// the page: what the view has under a row at its middle. A row that
+/// ends where the page ends can then be seated at the middle.
+pub fn tail(view_h: f32, row_h: f32) -> DocY {
+    bottom_row(view_h, row_h) - middle(view_h, row_h)
+}
+
+/// The scroll that puts the caret's row at the middle of the view
+/// (`middle`): typewriter mode's answer where `snap` makes the
+/// smallest move.
+pub fn centered(view_h: f32, caret: CaretBox) -> DocY {
+    seated(caret.y, middle(view_h, caret.h))
 }
 
 /// The line holding an offset. A wrap boundary belongs to the later
@@ -1613,7 +1648,7 @@ mod tests {
     use super::*;
     use crate::doc::images::MediaCache;
     use crate::doc::load;
-    use crate::layout::{layout, TextRun, ViewConfig};
+    use crate::layout::{layout, metrics, TextRun, ViewConfig};
     use crate::style::theme::Theme;
     use crate::ui::selection::pos_at;
     use std::path::PathBuf;
@@ -3399,6 +3434,38 @@ mod tests {
         );
     }
 
+    /// A row that `snap` brings up to the bottom of the view is held
+    /// where it is, whatever its height: both count the edge in `DocY`.
+    /// Counted in `f32`, the edge was a hair lower for some heights
+    /// with a fraction, and such a row read as cut (Task 511).
+    #[test]
+    fn a_row_that_snap_brings_to_the_bottom_is_held_where_it_is() {
+        for size in [15.0f32, 17.0, 22.0] {
+            for tenth in 5u16..=30 {
+                for percent in (40u32..=200).step_by(10) {
+                    let zoomed = size * f32::from(tenth) / 10.0;
+                    let row_h = metrics::Measures::spaced(percent).row(zoomed);
+                    for pixels in (200u16..=1400).step_by(7) {
+                        let view_h = f32::from(pixels);
+                        let y: DocY = 44.0 + 317.0 * DocY::from(row_h);
+                        let row = CaretBox {
+                            x: 0.0,
+                            y,
+                            h: row_h,
+                        };
+                        let scroll = snap(0.0, view_h, row);
+                        assert_eq!(
+                            held(y, row_h, scroll, view_h),
+                            y - scroll,
+                            "a row of {row_h} in a view of {view_h}"
+                        );
+                        assert_eq!(y - scroll, bottom_row(view_h, row_h));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_held_line_returns_to_its_height() {
         assert_eq!(seated(500.0, 60.0), 440.0);
@@ -3540,6 +3607,54 @@ mod tests {
         assert!(
             at(8, &mut fonts) < left - 1.0,
             "after the trailing spaces, left of the run"
+        );
+    }
+
+    /// The caret takes the height of a row from the layout. Under
+    /// measures other than the standard ones, a line of text and a row
+    /// of a table are as high as the layout made them, and a view that
+    /// ends inside a row does not hold it whole.
+    #[test]
+    fn the_caret_reads_a_row_at_the_layout_s_height() {
+        let cfg = ViewConfig {
+            measures: metrics::Measures {
+                line: 2.0,
+                gap: 2.0,
+            },
+            ..ViewConfig::default()
+        };
+        let lay = |doc: &Document| {
+            let mut fonts = FontStore::new();
+            let mut media = MediaCache::offline(PathBuf::from("."));
+            layout(
+                doc,
+                &Theme::default_dark(),
+                &mut fonts,
+                &mut media,
+                &cfg,
+                2000.0,
+            )
+        };
+        let row = 2.0 * cfg.body_size;
+
+        let doc = text_doc("first\nsecond\n");
+        let l = lay(&doc);
+        let (_, h) = place_box(&l, &doc, 0, 300.0).expect("the first line");
+        assert_eq!(h, row, "a line of text");
+
+        let doc = table_page();
+        let l = lay(&doc);
+        let (_, h) = place_box(&l, &doc, at(&doc, "| 40 |"), 300.0).expect("the row");
+        assert_eq!(h, row, "a row of a table");
+
+        // A view that begins at a row's top and ends under where a
+        // standard row would end, above where this one does.
+        let top = run_top(&l, &doc, "item 40");
+        let got = landing(&l, &doc, None, None, top, 1.7 * cfg.body_size);
+        assert_eq!(
+            line_of(&doc, got),
+            line_of(&doc, at(&doc, "| n |")),
+            "no row is whole in the view, so the table answers"
         );
     }
 }

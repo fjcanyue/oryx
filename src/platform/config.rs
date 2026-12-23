@@ -1,19 +1,26 @@
 //! Persistent user configuration: `config.toml` in the user's config
-//! directory, and the book positions beside it. Any read problem yields
-//! defaults, never an error, and a value outside its range is held to
-//! it. Both files are written through a temporary file renamed over the
-//! old one, so a crash mid-write never leaves a half file. Both files
-//! are shared by every window: a save puts in what this window changed,
-//! a setting or its book's place, and keeps the rest as the file has it.
+//! directory, and the book positions beside it. A settings file that
+//! does not exist yields the settings of a new install, any other read
+//! problem yields defaults, never an error, and a value outside its
+//! range is held to it. Both files are written through a temporary
+//! file renamed over the old one, so a crash mid-write never leaves a
+//! half file. Both files are shared by every window: a save puts in
+//! what this window changed, a setting or its book's place, and keeps
+//! the rest as the file has it.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::export::ExportSettings;
+use crate::layout::FrontMatterLook;
 use crate::platform::{folders, save};
 use crate::style::fonts::{BODY_FAMILY, CODE_FAMILY};
-use crate::ui::settings::{SIZE_MAX, SIZE_MIN, UI_SCALE_MAX, UI_SCALE_MIN};
+use crate::style::theme;
+use crate::ui::settings::{
+    whole_percent, SIZE_MAX, SIZE_MIN, SPACING_MAX, SPACING_MIN, SPACING_STANDARD, UI_SCALE_MAX,
+    UI_SCALE_MIN, WIDTH_MIN, WIDTH_MOST,
+};
 use crate::ui::sidebar::{MAX_WIDTH, MIN_WIDTH};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,9 +61,13 @@ pub struct Config {
     /// shows its line numbers in the left margin; off by default, an
     /// on/off row in the settings dialog.
     pub line_numbers: bool,
-    /// Whether the corner of the page shows the file's word count; off
-    /// by default, an on/off row in the settings dialog.
-    pub word_count: bool,
+    /// Whether the status bar shows at the bottom of the window, an
+    /// on/off row in the settings dialog. On at a new install
+    /// (`Config::new_install`), and off for a file that has no such
+    /// key. Its key in the file is the one of the corner word count,
+    /// which the bar replaced: a file with the count on shows the bar.
+    #[serde(rename = "word_count")]
+    pub status_bar: bool,
     /// Whether the open file is saved when the window loses focus; off
     /// by default, since it writes without asking. An on/off row in the
     /// settings dialog.
@@ -72,13 +83,55 @@ pub struct Config {
     /// before upstream's setting came (upstream's default is off). An
     /// on/off row in the settings dialog.
     pub input_method: bool,
+    /// Whether a right click on the page copies the selection, as
+    /// `Ctrl+C` does; off by default. An on/off row in the settings
+    /// dialog.
+    pub copy_on_right_click: bool,
+    /// Typewriter mode: whether the editor keeps the row of the caret
+    /// at the middle of the window while the text scrolls; off by
+    /// default. An on/off row in the settings dialog, and `F9`.
+    pub typewriter_mode: bool,
+    /// Focus mode: whether the editor dims the text around the rows of
+    /// the caret; off by default. A row in the settings dialog, and
+    /// `F8`.
+    pub focus_mode: bool,
+    /// The rows focus mode leaves in full color, the caret's row in
+    /// their middle; 3 by default. The row in the settings dialog
+    /// offers 1, 3, 5, 7 and 9, and `F8` turns the mode on at this
+    /// number. A value written by hand is honored as it stands, from 1
+    /// to 9: an even number has its extra row under the caret's.
+    pub focus_lines: u32,
+    /// The most characters a line shows in a text file and in the
+    /// editor of a markdown file: the text column is capped at that
+    /// width and centered. None, the default, is the page's width, and
+    /// the file then has no key. A row in the settings dialog offers
+    /// the multiples of 5 from 40 up; a value written by hand is
+    /// honored as it stands, from 40 to 1000, and 0 is no cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_width: Option<u32>,
+    /// The space between the lines of a code file, of a text file and
+    /// of the editor of a markdown file, as a percent of the standard
+    /// space; 100 by default. A row in the settings dialog offers the
+    /// tens from 40 to 200; a value written by hand is honored as it
+    /// stands, between the same two ends.
+    pub code_text_spacing: u32,
+    /// The space between the lines of a markdown page, of a book and of
+    /// the help page, with the gaps between their blocks, as a percent
+    /// of the standard space; 100 by default. The same values as
+    /// `code_text_spacing`.
+    pub markdown_spacing: u32,
+    /// How a page shows the front matter of a markdown file: `table`
+    /// by default, `text` or `hidden`. A word the file does not know
+    /// reads as `table`.
+    pub front_matter: FrontMatterLook,
     /// Where the welcome page's tips stand in their rotation: the index
     /// of the next tip to show. Advances each time the page shows one,
     /// at a launch with no file or on the link under the tip.
     pub tip: u32,
-    /// How the reader last exported; None until the first export, which
-    /// seeds it from the fields above. A table, so it follows the plain
-    /// values and precedes the window.
+    /// The PDF's settings, the rows of the PDF tab of the settings
+    /// dialog; None until one of them is first changed, and an export
+    /// is then seeded from the fields above (`export_settings`). A
+    /// table, so it follows the plain values and precedes the window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export: Option<ExportSettings>,
     /// Window geometry from the last clean exit; None until the first
@@ -138,10 +191,18 @@ impl Default for Config {
             justify_markdown: false,
             ui_scale: 1.0,
             line_numbers: false,
-            word_count: false,
+            status_bar: false,
             save_on_focus_loss: false,
             save_after_pause: 0,
             input_method: true,
+            copy_on_right_click: false,
+            typewriter_mode: false,
+            focus_mode: false,
+            focus_lines: crate::edit::focus::LINES_DEFAULT,
+            text_width: None,
+            code_text_spacing: SPACING_STANDARD,
+            markdown_spacing: SPACING_STANDARD,
+            front_matter: FrontMatterLook::Table,
             tip: 0,
             export: None,
             window: None,
@@ -335,7 +396,7 @@ static SEEN: std::sync::Mutex<Option<toml::Table>> = std::sync::Mutex::new(None)
 pub fn load() -> Config {
     let (config, seen) = match path() {
         Some(p) => load_with_baseline(&p),
-        None => (Config::default(), toml::Table::new()),
+        None => (Config::new_install(), toml::Table::new()),
     };
     *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
     config.in_full(folders::base())
@@ -354,10 +415,13 @@ fn table_of(config: &Config) -> toml::Table {
 }
 
 pub fn load_from(path: &Path) -> Config {
-    let mut config: Config = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| toml::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut config: Config = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_default(),
+        // No file is a new install. A file that is there and does not
+        // read is not one.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Config::new_install(),
+        Err(_) => Config::default(),
+    };
     config.hold_ranges();
     config
 }
@@ -373,6 +437,59 @@ fn held(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
 }
 
 impl Config {
+    /// The settings of a new install, where no settings file exists
+    /// yet: the defaults, with the status bar on. `Config::default()`
+    /// is what a file reads as for the keys it does not have, so a
+    /// file written before the bar keeps it off.
+    pub fn new_install() -> Config {
+        Config {
+            status_bar: true,
+            ..Config::default()
+        }
+    }
+
+    /// Puts the name now of a theme a release renamed in the two
+    /// settings that name a theme, the window's and the PDF's, and
+    /// answers whether one changed. `dirs` are the theme folders: a
+    /// name that still has its file there stands (`theme::renamed`).
+    pub fn follow_theme_renames(&mut self, dirs: &[PathBuf]) -> bool {
+        let pdf = self.export.as_mut().map(|export| &mut export.theme);
+        let mut changed = false;
+        for name in std::iter::once(&mut self.theme).chain(pdf) {
+            if let Some(now) = theme::renamed(dirs, name) {
+                *name = now.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A theme renamed in the themes dialog, from `from` to `to`: the
+    /// two settings that name a theme, the window's and the PDF's,
+    /// follow it. Answers whether one changed.
+    pub fn follow_rename(&mut self, from: &str, to: &str) -> bool {
+        let pdf = self.export.as_mut().map(|export| &mut export.theme);
+        let mut changed = false;
+        for name in std::iter::once(&mut self.theme).chain(pdf) {
+            if name == from {
+                *name = to.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// What an export renders with: the saved table, or the values
+    /// seeded from the appearance settings while no row of the PDF tab
+    /// was ever changed. No reading preference is written over a saved
+    /// value: `justify` is the PDF's own, whatever `Ctrl+J` last set
+    /// for the screen.
+    pub fn export_settings(&self) -> ExportSettings {
+        self.export
+            .clone()
+            .unwrap_or_else(|| ExportSettings::seeded_from(self))
+    }
+
     /// The settings as the file holds them, for a copy whose stored
     /// paths are relative to `base`: the last folder in its stored form.
     /// The reference a save compares against is in this form too.
@@ -399,8 +516,22 @@ impl Config {
         let defaults = Config::default();
         self.body_size = held(self.body_size, defaults.body_size, SIZE_MIN, SIZE_MAX);
         self.code_size = held(self.code_size, defaults.code_size, SIZE_MIN, SIZE_MAX);
-        self.ui_scale = held(self.ui_scale, defaults.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX);
+        // The scale is a whole percent, as the dialog shows it: a file
+        // written when a step was a sum in `f32` can hold 0.99999994.
+        self.ui_scale = whole_percent(held(
+            self.ui_scale,
+            defaults.ui_scale,
+            UI_SCALE_MIN,
+            UI_SCALE_MAX,
+        ));
         self.save_after_pause = self.save_after_pause.min(crate::edit::autosave::PAUSE_MAX);
+        self.focus_lines = self.focus_lines.clamp(1, crate::edit::focus::LINES_MAX);
+        self.text_width = self
+            .text_width
+            .filter(|&chars| chars > 0)
+            .map(|chars| chars.clamp(WIDTH_MIN, WIDTH_MOST));
+        self.code_text_spacing = self.code_text_spacing.clamp(SPACING_MIN, SPACING_MAX);
+        self.markdown_spacing = self.markdown_spacing.clamp(SPACING_MIN, SPACING_MAX);
         self.sidebar_width = held(
             self.sidebar_width,
             defaults.sidebar_width,
@@ -410,6 +541,7 @@ impl Config {
         if let Some(export) = self.export.as_mut() {
             export.body_size = held(export.body_size, defaults.body_size, SIZE_MIN, SIZE_MAX);
             export.code_size = held(export.code_size, defaults.code_size, SIZE_MIN, SIZE_MAX);
+            export.line_spacing = export.line_spacing.clamp(SPACING_MIN, SPACING_MAX);
         }
     }
 }
@@ -629,10 +761,10 @@ mod tests {
         let path = temp_path("unreadable.toml");
         std::fs::write(&path, "theme = [broken").unwrap();
         let (mut config, seen) = load_with_baseline(&path);
-        config.word_count = true;
+        config.status_bar = true;
         let _ = save_changes(&path, &config, &seen);
         let on_disk = load_from(&path);
-        assert!(on_disk.word_count);
+        assert!(on_disk.status_bar);
         assert_eq!(on_disk.theme, Config::default().theme);
         std::fs::remove_file(&path).unwrap();
     }
@@ -642,7 +774,7 @@ mod tests {
         let path = temp_path("newer.toml");
         std::fs::write(&path, "from_a_newer_oryx = 3\nword_count = false\n").unwrap();
         let (mut config, seen) = load_with_baseline(&path);
-        config.word_count = true;
+        config.status_bar = true;
         let _ = save_changes(&path, &config, &seen);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("from_a_newer_oryx = 3"), "{text}");
@@ -780,10 +912,18 @@ mod tests {
             justify_markdown: true,
             ui_scale: 1.15,
             line_numbers: true,
-            word_count: true,
+            status_bar: true,
             save_on_focus_loss: true,
             save_after_pause: 5,
             input_method: true,
+            copy_on_right_click: true,
+            typewriter_mode: true,
+            focus_mode: true,
+            focus_lines: 7,
+            text_width: Some(70),
+            code_text_spacing: 130,
+            markdown_spacing: 70,
+            front_matter: FrontMatterLook::Text,
             tip: 7,
             export: None,
             window: None,
@@ -821,6 +961,60 @@ mod tests {
             crate::ui::sidebar::Tab::Files,
             "a config predating the tab field defaults to Files"
         );
+    }
+
+    /// The PDF's "Justify" is its own value: on with no table, and the
+    /// saved one with a table, whatever the two reading preferences
+    /// say.
+    #[test]
+    fn the_justification_of_an_export_is_the_pdf_s_own_value() {
+        for (books, markdown) in [(false, false), (true, false), (false, true), (true, true)] {
+            let reading = Config {
+                justify: books,
+                justify_markdown: markdown,
+                ..Config::default()
+            };
+            assert!(
+                reading.export_settings().justify,
+                "on with no table, reading at {books} and {markdown}"
+            );
+            for saved in [false, true] {
+                let config = Config {
+                    export: Some(ExportSettings {
+                        justify: saved,
+                        ..ExportSettings::default()
+                    }),
+                    ..reading.clone()
+                };
+                assert_eq!(config.export_settings().justify, saved);
+            }
+        }
+    }
+
+    /// With no table an export follows the appearance settings, and
+    /// with one it is the table.
+    #[test]
+    fn an_export_reads_the_saved_table_or_the_seed() {
+        let config = Config {
+            theme: "nord".to_string(),
+            body_size: 19.0,
+            ..Config::default()
+        };
+        assert_eq!(
+            config.export_settings(),
+            ExportSettings::seeded_from(&config)
+        );
+        let table = ExportSettings {
+            theme: "black-and-white".to_string(),
+            body_size: 11.0,
+            page: PageSize::Letter,
+            ..ExportSettings::default()
+        };
+        let saved = Config {
+            export: Some(table.clone()),
+            ..config
+        };
+        assert_eq!(saved.export_settings(), table);
     }
 
     #[test]
@@ -868,10 +1062,12 @@ mod tests {
                 code_family: "Courier Prime".to_string(),
                 body_size: 11.0,
                 code_size: 9.0,
+                line_spacing: 130,
                 page: PageSize::Letter,
                 orientation: Orientation::Landscape,
                 page_numbers: false,
                 justify: true,
+                front_matter: FrontMatterLook::Hidden,
             }),
             window: Some(WindowState {
                 width: 1280,
@@ -1004,6 +1200,24 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A scale that steps in `f32` left a hair off its percent, in a
+    /// file written before the steps were whole percents, is read as
+    /// the percent the dialog shows for it.
+    #[test]
+    fn a_scale_a_hair_off_its_percent_is_read_as_the_percent() {
+        let path = temp_path("percent");
+        for (written, read) in [
+            ("0.9999999403953552", 1.0),
+            ("1.0499999523162842", 1.05),
+            ("1.2000000476837158", 1.2),
+            ("1.033", 1.03),
+        ] {
+            std::fs::write(&path, format!("ui_scale = {written}\n")).unwrap();
+            assert_eq!(load_from(&path).ui_scale, read, "{written}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn a_save_leaves_only_the_file_beside_itself() {
         let dir = std::env::temp_dir().join(format!("oryx-cfg-save-{}", std::process::id()));
@@ -1028,9 +1242,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_gives_defaults() {
+    fn missing_file_gives_the_settings_of_a_new_install() {
         let loaded = load_from(Path::new("/nonexistent/oryx-config.toml"));
-        assert_eq!(loaded, Config::default());
+        assert_eq!(loaded, Config::new_install());
         assert_eq!(loaded.theme, "dracula");
     }
 
@@ -1096,6 +1310,75 @@ mod tests {
         assert!(!loaded.line_numbers);
     }
 
+    #[test]
+    fn copy_on_right_click_starts_off_and_a_save_keeps_it_on() {
+        assert!(!Config::default().copy_on_right_click);
+        let path = temp_path("no-right-click-key.toml");
+        std::fs::write(&path, "theme = \"nord\"\n").unwrap();
+        let (mut config, seen) = load_with_baseline(&path);
+        assert!(!config.copy_on_right_click, "an older config reads off");
+        config.copy_on_right_click = true;
+        let _ = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let on_disk = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.contains("copy_on_right_click = true"), "{text}");
+        assert!(on_disk.copy_on_right_click, "the choice is kept");
+        assert_eq!(on_disk.theme, "nord");
+    }
+
+    #[test]
+    fn typewriter_mode_starts_off_and_a_save_keeps_it_on() {
+        assert!(!Config::default().typewriter_mode);
+        let path = temp_path("no-typewriter-key.toml");
+        std::fs::write(&path, "theme = \"nord\"\n").unwrap();
+        let (mut config, seen) = load_with_baseline(&path);
+        assert!(!config.typewriter_mode, "an older config reads off");
+        config.typewriter_mode = true;
+        let _ = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let on_disk = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.contains("typewriter_mode = true"), "{text}");
+        assert!(on_disk.typewriter_mode, "the choice is kept");
+        assert_eq!(on_disk.theme, "nord");
+    }
+
+    #[test]
+    fn focus_mode_starts_off_at_three_lines_and_a_save_keeps_both() {
+        let defaults = Config::default();
+        assert!(!defaults.focus_mode);
+        assert_eq!(defaults.focus_lines, 3);
+        let path = temp_path("no-focus-key.toml");
+        std::fs::write(&path, "theme = \"nord\"\n").unwrap();
+        let (mut config, seen) = load_with_baseline(&path);
+        assert!(!config.focus_mode, "an older config reads off");
+        assert_eq!(config.focus_lines, 3, "an older config reads three lines");
+        config.focus_mode = true;
+        config.focus_lines = 5;
+        let _ = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let on_disk = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.contains("focus_mode = true"), "{text}");
+        assert!(text.contains("focus_lines = 5"), "{text}");
+        assert!(
+            on_disk.focus_mode && on_disk.focus_lines == 5,
+            "the choice is kept"
+        );
+        assert_eq!(on_disk.theme, "nord");
+    }
+
+    #[test]
+    fn the_lines_of_focus_mode_are_held_from_one_to_nine() {
+        let path = temp_path("focus-lines.toml");
+        for (written, read) in [(0, 1), (1, 1), (4, 4), (9, 9), (40, 9)] {
+            std::fs::write(&path, format!("focus_lines = {written}\n")).unwrap();
+            assert_eq!(load_from(&path).focus_lines, read, "{written} in the file");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// This fork starts the input method on, as it was always on before
     /// upstream's setting came: a config from before the setting reads
     /// on, and turning it off is kept where the next launch reads it.
@@ -1119,14 +1402,149 @@ mod tests {
         assert_eq!(on_disk.theme, "nord");
     }
 
+    /// A new install has no settings file, and shows the status bar.
+    /// A file that exists keeps the bar as it has it: off with no key,
+    /// the file of an Oryx older than the bar, and off when it is
+    /// empty or does not parse.
     #[test]
-    fn the_word_count_starts_off_and_an_older_config_keeps_it_so() {
-        assert!(!Config::default().word_count);
+    fn the_status_bar_is_on_at_a_new_install_and_an_older_config_keeps_it_off() {
+        assert!(Config::new_install().status_bar);
+        assert_eq!(
+            Config {
+                status_bar: false,
+                ..Config::new_install()
+            },
+            Config::default(),
+            "a new install differs by the bar alone"
+        );
         let path = temp_path("no-word-count-key.toml");
-        std::fs::write(&path, "theme = \"nord\"\n").unwrap();
-        let loaded = load_from(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(load_from(&path).status_bar, "no file");
+        for text in [
+            "theme = \"nord\"\n",
+            "",
+            "word_count = false\n",
+            "theme = [broken",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(!load_from(&path).status_bar, "{text:?}");
+        }
         std::fs::remove_file(&path).unwrap();
-        assert!(!loaded.word_count);
+    }
+
+    /// The first save of a new install writes the bar's key, so the
+    /// next launch reads a file that has it.
+    #[test]
+    fn a_new_install_saves_the_status_bar_on_and_keeps_it_off_once_turned_off() {
+        let path = temp_path("new-install.toml");
+        let _ = std::fs::remove_file(&path);
+        let (mut config, seen) = load_with_baseline(&path);
+        config.tip = 1;
+        let seen = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("word_count = true"), "{text}");
+        let (mut config, _) = load_with_baseline(&path);
+        assert!(config.status_bar, "the second launch");
+        config.status_bar = false;
+        let _ = save_changes(&path, &config, &seen);
+        let on_disk = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("lock")).ok();
+        assert!(!on_disk.status_bar);
+    }
+
+    /// A settings file that names a theme by the name it had before a
+    /// release renamed it takes the new name, for the window and for
+    /// the PDF. A file under the old name keeps both as they are.
+    #[test]
+    fn the_settings_follow_a_renamed_theme_unless_its_old_file_is_there() {
+        let dir = std::env::temp_dir().join(format!("oryx-cfg-renamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let light = "[surface]\nbackground = \"#ffffff\"\n";
+        std::fs::write(dir.join("be-vocal.toml"), light).unwrap();
+        let dirs = [dir.clone()];
+        let named = |theme: &str, pdf: &str| Config {
+            theme: theme.to_string(),
+            export: Some(ExportSettings {
+                theme: pdf.to_string(),
+                ..ExportSettings::seeded_from(&Config::default())
+            }),
+            ..Config::default()
+        };
+        let mut config = named("be-vendible", "be-vendible");
+        assert!(config.follow_theme_renames(&dirs));
+        assert_eq!(config, named("be-vocal", "be-vocal"));
+        assert!(
+            !config.follow_theme_renames(&dirs),
+            "nothing left to follow"
+        );
+        let mut config = named("dracula", "be-vendible");
+        assert!(config.follow_theme_renames(&dirs));
+        assert_eq!(config, named("dracula", "be-vocal"));
+        let mut config = Config {
+            theme: "be-vendible".to_string(),
+            ..Config::default()
+        };
+        assert!(config.follow_theme_renames(&dirs), "no export table");
+        assert_eq!(config.theme, "be-vocal");
+        assert_eq!(config.export, None);
+        std::fs::write(dir.join("be-vendible.toml"), light).unwrap();
+        let mut config = named("be-vendible", "be-vendible");
+        assert!(!config.follow_theme_renames(&dirs));
+        assert_eq!(config, named("be-vendible", "be-vendible"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A theme renamed in the themes dialog takes the window's setting
+    /// and the PDF's with it (the hunt of Task 577, claim B2). The
+    /// PDF's was left on the old name, and the next PDF was written in
+    /// the window's theme, with "theme mine is gone".
+    #[test]
+    fn the_settings_follow_a_theme_renamed_in_the_dialog() {
+        let named = |theme: &str, pdf: &str| Config {
+            theme: theme.to_string(),
+            export: Some(ExportSettings {
+                theme: pdf.to_string(),
+                ..ExportSettings::seeded_from(&Config::default())
+            }),
+            ..Config::default()
+        };
+        let mut config = named("mine", "mine");
+        assert!(config.follow_rename("mine", "ours"));
+        assert_eq!(config, named("ours", "ours"));
+        let mut config = named("dracula", "mine");
+        assert!(config.follow_rename("mine", "ours"), "the PDF's alone");
+        assert_eq!(config, named("dracula", "ours"));
+        let mut config = named("mine", "nord");
+        assert!(config.follow_rename("mine", "ours"), "the window's alone");
+        assert_eq!(config, named("ours", "nord"));
+        let mut config = named("dracula", "nord");
+        assert!(!config.follow_rename("mine", "ours"), "neither");
+        assert_eq!(config, named("dracula", "nord"));
+        let mut config = Config {
+            theme: "mine".to_string(),
+            ..Config::default()
+        };
+        assert!(config.follow_rename("mine", "ours"), "no export table");
+        assert_eq!(config.theme, "ours");
+        assert_eq!(config.export, None);
+    }
+
+    /// The bar took the key of the corner word count: a file written
+    /// with the count on shows the bar, and the key keeps its name.
+    #[test]
+    fn a_file_with_the_word_count_on_shows_the_status_bar() {
+        let path = temp_path("word-count-on.toml");
+        std::fs::write(&path, "word_count = true\n").unwrap();
+        let (mut config, seen) = load_with_baseline(&path);
+        assert!(config.status_bar);
+        config.status_bar = false;
+        let _ = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.contains("word_count = false"), "{text}");
+        assert!(!text.contains("status_bar"), "{text}");
     }
 
     #[test]
@@ -1154,6 +1572,249 @@ mod tests {
         let loaded = load_from(&path);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(loaded.save_after_pause, 7, "kept as written");
+    }
+
+    #[test]
+    fn the_text_width_has_no_key_until_it_is_set() {
+        assert_eq!(Config::default().text_width, None);
+        let path = temp_path("no-text-width.toml");
+        std::fs::write(&path, "theme = \"nord\"\n").unwrap();
+        let mut config = load_from(&path);
+        assert_eq!(config.text_width, None);
+        save_to(&path, &config);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("text_width"), "{text}");
+        config.text_width = Some(70);
+        save_to(&path, &config);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("text_width = 70"), "{text}");
+        assert_eq!(load_from(&path).text_width, Some(70));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_text_width_back_at_max_leaves_the_file() {
+        let path = temp_path("text-width-max.toml");
+        let mut config = Config {
+            text_width: Some(85),
+            ..Config::default()
+        };
+        let seen = save_changes(&path, &config, &toml::Table::new());
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("text_width = 85"));
+        config.text_width = None;
+        save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        assert!(!text.contains("text_width"), "{text}");
+    }
+
+    #[test]
+    fn a_hand_edited_text_width_is_held_to_its_range() {
+        for (written, read) in [
+            ("72", Some(72)),
+            ("40", Some(40)),
+            ("12", Some(40)),
+            ("0", None),
+            ("1000", Some(1000)),
+            ("250000", Some(1000)),
+        ] {
+            let path = temp_path("odd-text-width.toml");
+            std::fs::write(&path, format!("text_width = {written}\n")).unwrap();
+            let loaded = load_from(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(loaded.text_width, read, "text_width = {written}");
+        }
+    }
+
+    /// A file with no key reads 100, and a save of another setting
+    /// leaves it without the key. A step of the row is kept.
+    #[test]
+    fn the_code_text_spacing_is_100_with_no_key_and_a_save_keeps_a_step() {
+        assert_eq!(Config::default().code_text_spacing, 100);
+        let path = temp_path("no-spacing-key.toml");
+        std::fs::write(&path, "theme = \"nord\"\n").unwrap();
+        let (mut config, seen) = load_with_baseline(&path);
+        assert_eq!(config.code_text_spacing, 100, "an older config reads 100");
+        config.line_numbers = true;
+        let seen = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("code_text_spacing"), "{text}");
+        config.code_text_spacing = 130;
+        let _ = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let on_disk = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        assert!(text.contains("code_text_spacing = 130"), "{text}");
+        assert_eq!(on_disk.code_text_spacing, 130, "the step is kept");
+        assert_eq!(on_disk.theme, "nord");
+    }
+
+    #[test]
+    fn a_hand_edited_code_text_spacing_is_held_to_its_range() {
+        for (written, read) in [
+            ("100", 100),
+            ("115", 115),
+            ("40", 40),
+            ("39", 40),
+            ("0", 40),
+            ("200", 200),
+            ("201", 200),
+            ("4000000000", 200),
+        ] {
+            let path = temp_path("odd-spacing.toml");
+            std::fs::write(&path, format!("code_text_spacing = {written}\n")).unwrap();
+            let loaded = load_from(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                loaded.code_text_spacing, read,
+                "code_text_spacing = {written}"
+            );
+        }
+    }
+
+    /// The key of the pages is read as the key of the files of lines
+    /// is: 100 with no key, a step kept, and neither key written for
+    /// the other.
+    #[test]
+    fn the_markdown_spacing_is_100_with_no_key_and_a_save_keeps_a_step() {
+        assert_eq!(Config::default().markdown_spacing, 100);
+        let path = temp_path("no-markdown-spacing-key.toml");
+        std::fs::write(&path, "theme = \"nord\"\ncode_text_spacing = 90\n").unwrap();
+        let (mut config, seen) = load_with_baseline(&path);
+        assert_eq!(config.markdown_spacing, 100, "an older config reads 100");
+        assert_eq!(config.code_text_spacing, 90);
+        config.line_numbers = true;
+        let seen = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("markdown_spacing"), "{text}");
+        config.markdown_spacing = 70;
+        let _ = save_changes(&path, &config, &seen);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let on_disk = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        assert!(text.contains("markdown_spacing = 70"), "{text}");
+        assert_eq!(on_disk.markdown_spacing, 70, "the step is kept");
+        assert_eq!(on_disk.code_text_spacing, 90, "the other row's value stays");
+    }
+
+    #[test]
+    fn a_hand_edited_markdown_spacing_is_held_to_its_range() {
+        for (written, read) in [
+            ("100", 100),
+            ("65", 65),
+            ("40", 40),
+            ("39", 40),
+            ("0", 40),
+            ("200", 200),
+            ("201", 200),
+            ("4000000000", 200),
+        ] {
+            let path = temp_path("odd-markdown-spacing.toml");
+            std::fs::write(&path, format!("markdown_spacing = {written}\n")).unwrap();
+            let loaded = load_from(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                loaded.markdown_spacing, read,
+                "markdown_spacing = {written}"
+            );
+        }
+    }
+
+    /// The front matter is a table with no key. A word the file does
+    /// not know, or a value that is no word, reads as the table and
+    /// leaves the other settings as the file has them.
+    #[test]
+    fn a_front_matter_the_file_does_not_know_reads_as_the_table() {
+        assert_eq!(Config::default().front_matter, FrontMatterLook::Table);
+        for (written, read) in [
+            ("\"table\"", FrontMatterLook::Table),
+            ("\"text\"", FrontMatterLook::Text),
+            ("\"hidden\"", FrontMatterLook::Hidden),
+            ("\"tabel\"", FrontMatterLook::Table),
+            ("\"Hidden\"", FrontMatterLook::Table),
+            ("3", FrontMatterLook::Table),
+            ("true", FrontMatterLook::Table),
+            ("[1, 2]", FrontMatterLook::Table),
+        ] {
+            let path = temp_path("odd-front-matter.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "front_matter = {written}\nmarkdown_spacing = 70\n\n\
+                     [export]\nbody_size = 11.0\nfront_matter = {written}\n"
+                ),
+            )
+            .unwrap();
+            let loaded = load_from(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(loaded.front_matter, read, "front_matter = {written}");
+            assert_eq!(loaded.markdown_spacing, 70, "front_matter = {written}");
+            let export = loaded.export.expect("the table is read");
+            assert_eq!(export.front_matter, read, "the export's = {written}");
+            assert_eq!(export.body_size, 11.0, "the export's = {written}");
+        }
+        // An export table written before the row shows the table.
+        let path = temp_path("export-no-front-matter.toml");
+        std::fs::write(
+            &path,
+            "front_matter = \"hidden\"\n\n[export]\nbody_size = 11.0\n",
+        )
+        .unwrap();
+        let loaded = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.front_matter, FrontMatterLook::Hidden);
+        assert_eq!(
+            loaded.export.expect("the table is read").front_matter,
+            FrontMatterLook::Table
+        );
+    }
+
+    /// An export table written before the row reads the standard, and
+    /// not a spacing row of the settings dialog.
+    #[test]
+    fn an_export_table_without_a_line_spacing_reads_100() {
+        let path = temp_path("export-no-spacing.toml");
+        std::fs::write(
+            &path,
+            "markdown_spacing = 70\ncode_text_spacing = 130\n\n\
+             [export]\ntheme = \"nord\"\nbody_size = 11.0\n",
+        )
+        .unwrap();
+        let loaded = load_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        let export = loaded.export.expect("the table is read");
+        assert_eq!(export.line_spacing, 100);
+        assert_eq!(export.body_size, 11.0);
+        assert_eq!(loaded.markdown_spacing, 70);
+    }
+
+    #[test]
+    fn a_hand_edited_export_line_spacing_is_held_to_its_range() {
+        for (written, read) in [
+            ("100", 100),
+            ("65", 65),
+            ("40", 40),
+            ("39", 40),
+            ("0", 40),
+            ("200", 200),
+            ("201", 200),
+            ("4000000000", 200),
+        ] {
+            let path = temp_path("odd-export-spacing.toml");
+            std::fs::write(&path, format!("[export]\nline_spacing = {written}\n")).unwrap();
+            let loaded = load_from(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                loaded.export.expect("the table is read").line_spacing,
+                read,
+                "line_spacing = {written}"
+            );
+        }
     }
 
     #[test]

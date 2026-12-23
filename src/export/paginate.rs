@@ -98,7 +98,7 @@ fn group_into(
         match take {
             Take::Run => {
                 let piece = &layout.runs[run];
-                let bottom = piece.y + DocY::from(metrics::LINE_HEIGHT * piece.size);
+                let bottom = piece.y + DocY::from(layout.measures().row(piece.size));
                 match out.last_mut() {
                     Some(item) if piece.y < item.bottom - SLACK => {
                         item.runs.end = run + 1;
@@ -159,6 +159,12 @@ fn group_into(
     *math_seen = math;
 }
 
+/// The block an item is in: its own, or for a picture alone the block
+/// that stands at its top.
+fn block_around(layout: &LayoutDoc, item: &Item) -> Option<usize> {
+    item.block(layout).or_else(|| layout.block_at(item.top))
+}
+
 /// Grows each item to cover the decoration that belongs to it and hangs
 /// below its text: a table row's stripe carries padding under its cells,
 /// and a code block's panel closes one padding below its last line. The
@@ -167,14 +173,22 @@ fn group_into(
 /// alone: it can never travel whole, so its lines flow like a
 /// paragraph's instead of dripping one to a page.
 fn extend_items(doc: &Document, layout: &LayoutDoc, content: f32, items: &mut [Item]) {
-    for item in items.iter_mut() {
-        item.bottom = extended_bottom(doc, layout, content, item);
+    for index in 0..items.len() {
+        let bottom = extended_bottom(doc, layout, content, &items[index], items.get(index + 1));
+        items[index].bottom = bottom;
     }
 }
 
 /// One item's extended bottom over its raw shaped one, the value the
-/// fit is measured against.
-fn extended_bottom(doc: &Document, layout: &LayoutDoc, content: f32, item: &Item) -> DocY {
+/// fit is measured against. `next` is the item after it, none for the
+/// document's last item.
+fn extended_bottom(
+    doc: &Document,
+    layout: &LayoutDoc,
+    content: f32,
+    item: &Item,
+    next: Option<&Item>,
+) -> DocY {
     let block = item.block(layout);
     let mut bottom = item.bottom;
     let row = layout
@@ -202,6 +216,15 @@ fn extended_bottom(doc: &Document, layout: &LayoutDoc, content: f32, item: &Item
         block.is_some_and(|block| matches!(doc.blocks[block].kind, BlockKind::Image { .. }));
     if placeholder {
         bottom += DocY::from(metrics::PLACEHOLDER_PAD);
+    }
+    // The last item of a quote's panel reaches the panel's end, a pad
+    // under it: the pad travels with the line it closes, and stays out
+    // of the margin. The item after it starts under that end.
+    if let Some(end) = block_around(layout, item).and_then(|block| layout.panel_end(block)) {
+        let last = next.is_none_or(|next| next.top >= end - SLACK);
+        if last && end > bottom {
+            bottom = end;
+        }
     }
     bottom
 }
@@ -267,6 +290,20 @@ fn forced_break(
     j
 }
 
+/// The row band an item is in, when the band fits the content box:
+/// such a row travels whole. None for an item outside a table, and in
+/// a row taller than the box, whose lines flow. The band is read as
+/// `extended_bottom` reads it.
+fn whole_row(layout: &LayoutDoc, item: &Item, content: f32) -> Option<usize> {
+    let row = layout
+        .table_rows
+        .partition_point(|band| band.top <= item.top + SLACK)
+        .checked_sub(1)?;
+    let band = &layout.table_rows[row];
+    let fits = band.bottom - band.top <= DocY::from(content) + SLACK;
+    (fits && item.top >= band.top - SLACK && item.top < band.bottom).then_some(row)
+}
+
 /// Whether a break before item `k` is one of the ones that read badly.
 /// The page currently starts at item `i`.
 fn rejected(
@@ -274,9 +311,18 @@ fn rejected(
     layout: &LayoutDoc,
     items: &[Item],
     spans: &HashMap<usize, (usize, usize)>,
+    content: f32,
     i: usize,
     k: usize,
 ) -> bool {
+    // A row that fits a page is not cut. The fit never ends a page
+    // inside one, since each line of the row reaches the band's bottom
+    // (`extended_bottom`). A break that the rule of the lone line moves
+    // back, a line at a time, can fall there.
+    let row = whole_row(layout, &items[k], content);
+    if row.is_some() && row == whole_row(layout, &items[k - 1], content) {
+        return true;
+    }
     let (Some(previous), Some(next)) = (items[k - 1].block(layout), items[k].block(layout)) else {
         return false;
     };
@@ -300,10 +346,12 @@ fn rejected(
 
 /// Where a page starts, given the first item it carries. Decoration that
 /// sits above that item and belongs to it comes too: a continued code
-/// panel keeps its inner padding, and a table row starts at its band so
-/// the stripe is not left behind on the page before. `first` marks the
+/// panel keeps its inner padding, a table row starts at its band so
+/// the stripe is not left behind on the page before, and the first
+/// item of a quote's panel starts at the panel's top. `first` marks the
 /// document's own first page, whose top backs up over everything drawn
-/// above its first item.
+/// above its first item. `before` is the top of the item before this
+/// one, none for the document's first item.
 fn page_top(
     doc: &Document,
     layout: &LayoutDoc,
@@ -311,8 +359,37 @@ fn page_top(
     content: f32,
     i: usize,
     first: bool,
+    before: Option<DocY>,
 ) -> DocY {
     let item = &items[i];
+    let (mut top, boxed) = item_top(doc, layout, item, content);
+    // The first item of a quote's panel is a pad under the panel's top,
+    // where the panel's rectangle begins: the page starts there, or the
+    // pad is left as a strip of the panel on the page before. The item
+    // before this one is above that top.
+    if let Some(panel) = block_around(layout, item).and_then(|block| layout.panel_top(block)) {
+        let opens = before.is_none_or(|before| before < panel - SLACK);
+        if opens && panel < top {
+            top = panel;
+        }
+    }
+    if first && !boxed {
+        // Everything above the first item belongs to the first page: a
+        // document can open on a panel whose padding sits above its text,
+        // and trimming to the item would push it off the sheet.
+        top = layout
+            .rects
+            .iter()
+            .map(|rect| rect.y)
+            .filter(|y| *y < top)
+            .fold(top, DocY::min);
+    }
+    top
+}
+
+/// Where an item's own decoration begins, and whether the item is in a
+/// box that opens there, a code panel or the box of a missing picture.
+fn item_top(doc: &Document, layout: &LayoutDoc, item: &Item, content: f32) -> (DocY, bool) {
     if let Some(block) = item.block(layout) {
         // A code line starts its page one padding up whether the panel
         // continues or opens fresh here: the rect begins there either
@@ -320,12 +397,12 @@ fn page_top(
         // of it on the page before. A frameless file has no rect to
         // open, so its page starts at the line.
         if code_framed(doc) && matches!(doc.blocks[block].kind, BlockKind::CodeBlock { .. }) {
-            return item.top - DocY::from(metrics::CODE_PAD);
+            return (item.top - DocY::from(metrics::CODE_PAD), true);
         }
         // A placeholder's alt text brings its whole box: the border
         // opens one padding above the text.
         if matches!(doc.blocks[block].kind, BlockKind::Image { .. }) {
-            return item.top - DocY::from(metrics::PLACEHOLDER_PAD);
+            return (item.top - DocY::from(metrics::PLACEHOLDER_PAD), true);
         }
     }
     let row = layout
@@ -341,18 +418,7 @@ fn page_top(
             top = band.top;
         }
     }
-    if first {
-        // Everything above the first item belongs to the first page: a
-        // document can open on a panel whose padding sits above its text,
-        // and trimming to the item would push it off the sheet.
-        top = layout
-            .rects
-            .iter()
-            .map(|rect| rect.y)
-            .filter(|y| *y < top)
-            .fold(top, DocY::min);
-    }
-    top
+    (top, false)
 }
 
 /// Cuts the column into pages. A page holds as many whole items as its
@@ -369,7 +435,8 @@ pub fn paginate(doc: &Document, layout: &LayoutDoc, geometry: &PageGeometry) -> 
     let mut cursor = 0;
     let mut math_cursor = 0;
     while i < items.len() {
-        let top = page_top(doc, layout, &items, content, i, i == 0);
+        let before = i.checked_sub(1).map(|k| items[k].top);
+        let top = page_top(doc, layout, &items, content, i, i == 0, before);
         let mut j = i;
         while j < items.len() && items[j].bottom - top <= DocY::from(content) + SLACK {
             j += 1;
@@ -387,7 +454,7 @@ pub fn paginate(doc: &Document, layout: &LayoutDoc, geometry: &PageGeometry) -> 
         } else if j < items.len() {
             let mut candidate = j;
             loop {
-                if !rejected(doc, layout, &items, &spans, i, candidate) {
+                if !rejected(doc, layout, &items, &spans, content, i, candidate) {
                     j = candidate;
                     break;
                 }
@@ -472,6 +539,9 @@ pub struct Paginator {
     /// Whether the document's first page has closed, whose top alone
     /// backs up over everything drawn above its first item.
     started: bool,
+    /// The top of the last item of the page that closed last, which a
+    /// drain may drop: the top of the open page is read against it.
+    before: Option<DocY>,
     emitted: usize,
 }
 
@@ -533,7 +603,13 @@ impl Paginator {
             self.items.len().saturating_sub(1)
         };
         for index in self.settled..done {
-            let bottom = extended_bottom(doc, layout, content, &self.items[index]);
+            let bottom = extended_bottom(
+                doc,
+                layout,
+                content,
+                &self.items[index],
+                self.items.get(index + 1),
+            );
             self.items[index].bottom = bottom;
             if let Some(block) = self.items[index].block(layout) {
                 self.spans
@@ -583,7 +659,15 @@ impl Paginator {
         if !complete && i >= self.settled {
             return None;
         }
-        let top = page_top(doc, layout, &self.items, content, i, !self.started);
+        let top = page_top(
+            doc,
+            layout,
+            &self.items,
+            content,
+            i,
+            !self.started,
+            self.before,
+        );
         let mut j = i;
         while j < self.settled && self.items[j].bottom - top <= DocY::from(content) + SLACK {
             j += 1;
@@ -621,7 +705,7 @@ impl Paginator {
             }
             let mut candidate = j;
             loop {
-                if !rejected(doc, layout, &self.items, &self.spans, i, candidate) {
+                if !rejected(doc, layout, &self.items, &self.spans, content, i, candidate) {
                     j = candidate;
                     break;
                 }
@@ -644,8 +728,9 @@ impl Paginator {
                 self.images_done = self.images_done.max(image + 1);
             }
         }
+        let before = Some(self.items[j - 1].top);
         let (bottom, next_top) = if j < self.items.len() {
-            let next_top = page_top(doc, layout, &self.items, content, j, false);
+            let next_top = page_top(doc, layout, &self.items, content, j, false, before);
             let mut last = self.close_at;
             while last + 1 < self.items.len() && self.items[last + 1].top < next_top - SLACK {
                 last += 1;
@@ -661,6 +746,7 @@ impl Paginator {
         let math = layout.math_glyphs[self.math_cursor..math_end].to_vec();
         self.math_cursor = math_end;
         self.started = true;
+        self.before = before;
         let start = self.cursor;
         self.cursor = end;
         self.next_item = j;
@@ -1537,6 +1623,60 @@ mod rules {
         }
     }
 
+    /// A row of several lines stays whole where the rule of the lone
+    /// line moves a break back. Above a last row of one line the break
+    /// went back one line, into the row, and the next page started at
+    /// the row's band with the row's last lines (Task 512). A front
+    /// matter's rows are rows of this kind. The sweep puts a break at
+    /// each place of the table: paragraphs above it, keys above the
+    /// long value in the front matter.
+    #[test]
+    fn a_row_above_a_last_row_of_one_line_stays_whole() {
+        let g = geometry();
+        let long = "A cell written long enough that it wraps over several lines inside its \
+                    column and makes the row band tall, with a few words more so that it \
+                    takes three lines of the page at this size.";
+        let mut cut = Vec::new();
+        let mut pages_seen = 0;
+        for above in 0..80 {
+            let mut table = "Filler paragraph here.\n\n".repeat(above);
+            table.push_str("| Setting | What it does |\n|---|---|\n| first | short |\n");
+            table.push_str(&format!("| second | {long} |\n| last | x |\n"));
+            let mut front = String::from("---\n");
+            for key in 0..above {
+                front.push_str(&format!("key{key}: value {key}\n"));
+            }
+            front.push_str(&format!("second: {long}\nlast: x\n---\n\nA paragraph.\n"));
+            for (name, src) in [("table", table), ("front matter", front)] {
+                let doc = markdown::parse(src.as_str());
+                let l = laid_out(&doc);
+                let pages = paginate(&doc, &l, &g);
+                pages_seen = pages_seen.max(pages.len());
+                for (n, row) in l.table_rows.iter().enumerate() {
+                    if row.bottom - row.top > DocY::from(g.content_height()) {
+                        continue;
+                    }
+                    let on = pages
+                        .iter()
+                        .filter(|page| {
+                            l.runs[page.runs.clone()]
+                                .iter()
+                                .any(|run| run.baseline > row.top && run.baseline < row.bottom)
+                        })
+                        .count();
+                    if on > 1 {
+                        cut.push((name, above, n));
+                    }
+                }
+            }
+        }
+        assert!(pages_seen > 1, "the sweep crosses a page");
+        assert!(
+            cut.is_empty(),
+            "rows on two pages (document, lines above, row): {cut:?}"
+        );
+    }
+
     /// A row taller than the page cannot stay atomic, so it flows like
     /// a paragraph: pages fill with its lines, the grid clips at the
     /// content box with a closing edge, and the number's margin stays
@@ -1610,5 +1750,265 @@ mod rules {
             consumed.math,
         );
         assert!(l.math_glyphs.is_empty(), "the drain drops what pages carry");
+    }
+
+    /// The paginator takes the height of a row from the layout it cuts:
+    /// under measures other than the standard ones, no row of text
+    /// reaches past the end of its page.
+    #[test]
+    fn no_page_ends_inside_a_row_under_other_measures() {
+        let measures = metrics::Measures {
+            line: 2.0,
+            gap: 2.0,
+        };
+        // Paragraphs of one to four rows and a heading now and then, so
+        // that the pages do not all end at the same place.
+        let text: String = (0..400)
+            .map(|i| {
+                let rows = 1 + (i * 7) % 4;
+                let mut block = vec![format!("Paragraph {i}"); rows].join("\\\n");
+                block.push_str("\n\n");
+                if i % 9 == 4 {
+                    block.push_str("## A heading\n\n");
+                }
+                block
+            })
+            .collect();
+        let doc = markdown::parse(text.as_str());
+        let mut fonts = FontStore::new();
+        let mut media = MediaCache::offline(PathBuf::from("tests/fixtures"));
+        let cfg = ViewConfig {
+            body_size: 11.0,
+            code_size: 9.0,
+            measures,
+            ..ViewConfig::default()
+        };
+        let l = layout(
+            &doc,
+            &Theme::default_dark(),
+            &mut fonts,
+            &mut media,
+            &cfg,
+            PageSize::A4.points().0,
+        );
+        let g = PageGeometry::new(PageSize::A4, Orientation::Portrait, 11.0);
+        let pages = paginate(&doc, &l, &g);
+        assert!(pages.len() > 10, "{} pages", pages.len());
+        let content = DocY::from(g.content_height());
+        for (number, page) in pages.iter().enumerate() {
+            for run in &l.runs[page.runs.clone()] {
+                let bottom = run.y + DocY::from(measures.row(run.size));
+                assert!(
+                    bottom <= page.top + content + SLACK,
+                    "page {number}: a row ends at {bottom}, its page at {}",
+                    page.top + content
+                );
+            }
+        }
+    }
+
+    /// Panels of each shape under some paragraphs, so that a sweep of
+    /// the paragraphs puts a page break at each place of each panel: an
+    /// alert of two paragraphs, a quote that holds a quote, a quote
+    /// that opens on a line of code alone, a quote that is a code
+    /// block, a quote that opens on a formula.
+    fn panels(filler: usize, rows: usize) -> Document {
+        let mut src = "Filler paragraph here.\n\n".repeat(filler);
+        if rows > 0 {
+            src.push_str(&vec!["A row"; rows].join("\\\n"));
+            src.push_str("\n\n");
+        }
+        src.push_str(
+            "> [!NOTE]\n> The first paragraph of the note, written long enough that it wraps \
+             over several lines of an A4 page and can be cut between two of them, which \
+             takes a few more words than one would think at this width.\n>\n\
+             > The second paragraph of the note.\n\n\
+             Between.\n\n\
+             > A quote.\n>\n> > A quote inside the quote.\n>\n> Back in the quote.\n\n\
+             Between.\n\n\
+             > `code alone`\n>\n> Then text.\n\n\
+             Between.\n\n\
+             > ```\n> one\n> two\n> three\n> four\n> five\n> ```\n\n\
+             Between.\n\n\
+             > ```math\n> \\sum_{i=1}^{n} \\frac{1}{i^2}\n> ```\n>\n> Under the formula.\n\n\
+             The end.\n",
+        );
+        markdown::parse(src.as_str())
+    }
+
+    /// The rectangles of a quote's panel among `rects`, top and bottom:
+    /// those that touch are one piece.
+    fn quote_pieces(rects: &[DecoRect]) -> Vec<(DocY, DocY)> {
+        let background = Theme::default_dark().blocks.quote_bg;
+        let mut spans: Vec<(DocY, DocY)> = rects
+            .iter()
+            .filter(|rect| rect.color == background)
+            .map(|rect| (rect.y, rect.y + rect.height))
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut pieces: Vec<(DocY, DocY)> = Vec::new();
+        for (top, bottom) in spans {
+            match pieces.last_mut() {
+                Some(last) if top <= last.1 + SLACK => last.1 = last.1.max(bottom),
+                _ => pieces.push((top, bottom)),
+            }
+        }
+        pieces
+    }
+
+    /// What a page carries, each with its top, its bottom and whether
+    /// it is in a quote: its rows of text and the glyphs of its
+    /// formulas.
+    fn carried(doc: &Document, l: &LayoutDoc, page: &Page) -> Vec<(DocY, DocY, bool)> {
+        let quoted = |block: usize| doc.blocks[block].quote_depth > 0;
+        let mut things: Vec<(DocY, DocY, bool)> = l.runs[page.runs.clone()]
+            .iter()
+            .map(|run| {
+                let bottom = run.y + DocY::from(l.measures().row(run.size));
+                (run.y, bottom, quoted(run.block))
+            })
+            .collect();
+        things.extend(
+            page.math
+                .iter()
+                .map(|glyph| (glyph.top, glyph.bottom, quoted(glyph.block))),
+        );
+        things.sort_by(|a, b| a.0.total_cmp(&b.0));
+        things
+    }
+
+    /// A panel keeps the pad of its two ends in the PDF wherever a page
+    /// break falls. A page that opens on a panel starts at the panel's
+    /// top, so no strip of it is left at the foot of the page before.
+    /// A panel that ends a page ends inside the page's content box. A
+    /// panel cut by the break is cut at a line, on both pages.
+    #[test]
+    fn a_panel_keeps_its_pad_wherever_the_break_falls() {
+        let g = geometry();
+        let content = DocY::from(g.content_height());
+        // The body size of `laid_out`.
+        let pad = DocY::from(metrics::QUOTE_PAD * 11.0);
+        assert!(pad > 0.0, "the pad is some room");
+        // How often the sweep met each case, so that none passes
+        // without being seen.
+        let (mut opened, mut ended, mut cut, mut on_a_formula) = (0, 0, 0, 0);
+        for filler in 0..60 {
+            for rows in 0..3 {
+                let doc = panels(filler, rows);
+                let l = laid_out(&doc);
+                let whole = quote_pieces(&l.rects);
+                assert_eq!(whole.len(), 5, "five panels");
+                let pages = paginate(&doc, &l, &g);
+                let what = format!("{filler} fillers and {rows} rows");
+                // The pages that show the top of each panel, and its end.
+                let mut tops = vec![0; whole.len()];
+                let mut ends_of = vec![0; whole.len()];
+                for (index, page) in pages.iter().enumerate() {
+                    let things = carried(&doc, &l, page);
+                    for (top, bottom, quoted) in &things {
+                        assert!(
+                            !quoted
+                                || quote_pieces(&page.rects).iter().any(|piece| {
+                                    piece.0 <= *top + SLACK && *bottom <= piece.1 + SLACK
+                                }),
+                            "page {index}: a line of a quote outside its panel, {what}"
+                        );
+                    }
+                    for piece in quote_pieces(&page.rects) {
+                        let inside: Vec<&(DocY, DocY, bool)> = things
+                            .iter()
+                            .filter(|(top, bottom, _)| *top < piece.1 && *bottom > piece.0)
+                            .collect();
+                        assert!(
+                            !inside.is_empty(),
+                            "page {index} has a piece of a panel with no line, {what}"
+                        );
+                        let which = whole
+                            .iter()
+                            .position(|panel| {
+                                panel.0 <= piece.0 + SLACK && piece.1 <= panel.1 + SLACK
+                            })
+                            .expect("a piece is a part of a panel");
+                        let panel = whole[which];
+                        let opens = (piece.0 - panel.0).abs() <= SLACK;
+                        let ends = (piece.1 - panel.1).abs() <= SLACK;
+                        tops[which] += usize::from(opens);
+                        ends_of[which] += usize::from(ends);
+                        let above = inside
+                            .iter()
+                            .map(|thing| thing.0)
+                            .fold(DocY::MAX, DocY::min);
+                        let under = inside
+                            .iter()
+                            .map(|thing| thing.1)
+                            .fold(DocY::MIN, DocY::max);
+                        if opens {
+                            assert!(
+                                above - piece.0 >= pad - SLACK,
+                                "page {index}: a first line {} under the top of its panel, {what}",
+                                above - piece.0
+                            );
+                        }
+                        if ends {
+                            assert!(
+                                piece.1 - under >= pad - SLACK,
+                                "page {index}: a last line {} above the end of its panel, {what}",
+                                piece.1 - under
+                            );
+                            assert!(
+                                piece.1 - page.top <= content + SLACK,
+                                "page {index}: the end of a panel is in the bottom margin, {what}"
+                            );
+                        }
+                        if index > 0 && opens && (page.top - piece.0).abs() <= SLACK {
+                            opened += 1;
+                            if page.math.iter().any(|glyph| glyph.top == above) {
+                                on_a_formula += 1;
+                            }
+                        }
+                        let last_of_page = things.last().is_some_and(|last| last.1 == under);
+                        if ends && index + 1 < pages.len() && last_of_page {
+                            ended += 1;
+                        }
+                        if !ends {
+                            cut += 1;
+                        }
+                    }
+                }
+                assert_eq!(tops, vec![1; whole.len()], "the top of a panel, {what}");
+                assert_eq!(ends_of, vec![1; whole.len()], "the end of a panel, {what}");
+            }
+        }
+        assert!(opened > 0, "no page opened on a panel");
+        assert!(ended > 0, "no page ended on a panel");
+        assert!(cut > 0, "no break cut a panel");
+        assert!(on_a_formula > 0, "no page opened on a panel's formula");
+    }
+
+    /// A panel longer than a page is cut at its lines, as a paragraph
+    /// of the page is: the pad under its last line is reserved by that
+    /// line alone, not by each line of its last block.
+    #[test]
+    fn a_panel_longer_than_a_page_is_cut_at_its_lines() {
+        let lines = vec!["A line of a long quote, one of many."; 160];
+        let plain = markdown::parse(lines.join("\\\n").as_str());
+        let quoted = markdown::parse(format!("> {}", lines.join("\\\n> ")).as_str());
+        let g = geometry();
+        let plain_pages = paginate(&plain, &laid_out(&plain), &g);
+        let l = laid_out(&quoted);
+        let pages = paginate(&quoted, &l, &g);
+        assert!(plain_pages.len() > 2, "{} pages", plain_pages.len());
+        assert!(
+            pages.len() <= plain_pages.len() + 1,
+            "{} pages for the quote, {} for the same lines on the page",
+            pages.len(),
+            plain_pages.len()
+        );
+        for page in &pages {
+            for run in &l.runs[page.runs.clone()] {
+                let bottom = run.y + DocY::from(l.measures().row(run.size));
+                assert!(bottom - page.top <= DocY::from(g.content_height()) + SLACK);
+            }
+        }
     }
 }

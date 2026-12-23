@@ -14,10 +14,11 @@ use oryx::edit::{
     self,
     autosave::{self, Verdict},
     caret::{self, Caret, CaretBox, Face, Motion},
+    focus,
     splice::{self, Ledger, Placed, Replay},
     undo::{Kind, Undo},
 };
-use oryx::export::{self, ExportPass, ExportSettings};
+use oryx::export::{self, ExportPass};
 use oryx::input::{
     self,
     keymap::{self, Command, KeyOwner},
@@ -47,11 +48,16 @@ use oryx::style::theme::{self, Rgba, Theme};
 use oryx::ui::busy::{self, Busy};
 use oryx::ui::compose;
 use oryx::ui::confirm;
-use oryx::ui::export::{ExportDialog, ExportProgress};
+use oryx::ui::export::ExportProgress;
 use oryx::ui::goto::{self, GotoState};
 use oryx::ui::help;
 use oryx::ui::history::{self, History};
-use oryx::ui::notice::{self, Notice};
+use oryx::ui::icons::{self, Icon};
+use oryx::ui::notice::{
+    self,
+    Kind::{Done, Failed, Info},
+    Notice,
+};
 use oryx::ui::occurrences::{self, Occurrences};
 use oryx::ui::outline::{entry_offset, heading_anchor, heading_by_anchor, OutlineTree};
 use oryx::ui::overlay::{Action, Overlay, OverlayResult};
@@ -62,6 +68,7 @@ use oryx::ui::selection::{self, window_rects, ModelPos, Selection};
 use oryx::ui::settings::{self, Settings};
 use oryx::ui::sidebar::{self, Sidebar};
 use oryx::ui::sidebar_search::{self, FilesView, SearchStatus};
+use oryx::ui::statusbar;
 use oryx::ui::tabs;
 use oryx::ui::textfield::{Edit, TextField};
 use oryx::ui::theme_browser::ThemeBrowser;
@@ -82,7 +89,10 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 mod view;
 
-use view::{click_on_picture, waiting_place, wanted_scroll, Page, Place, PressReads, View};
+use view::{
+    click_on_picture, match_after_caret, match_place, open_on_picture, waiting_place,
+    wanted_scroll, By, ClickMark, Page, Place, PressReads, View, Wanted,
+};
 // The tests of the plain parts of the view are in this file.
 #[cfg(test)]
 use view::{
@@ -293,6 +303,9 @@ pub fn run(
             changed = true;
         }
     }
+    if config.follow_theme_renames(&theme_dirs()) {
+        changed = true;
+    }
     if changed {
         config::save(&config);
     }
@@ -302,6 +315,8 @@ pub fn run(
         body_size: config.body_size,
         code_size: config.code_size,
         justify: justify_pref(&config, &document),
+        measures: line_measures(&config, spaced_as(&document, refused_at_start)),
+        front_matter: config.front_matter,
         ..ViewConfig::default()
     };
     let theme_choice = theme_name.as_deref().unwrap_or(&config.theme);
@@ -353,6 +368,8 @@ pub fn run(
         pass_spent: Duration::ZERO,
         view: View::default(),
         preview: None,
+        page_picture: None,
+        page_shown: false,
         history: History::default(),
         pending_step: None,
         held: route::Held::default(),
@@ -373,6 +390,7 @@ pub fn run(
         mute_mouse_until: None,
         pinch_base: 1.0,
         band: None,
+        band_rows: Vec::new(),
         modifiers: ModifiersState::empty(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         drag: None,
@@ -405,7 +423,6 @@ pub fn run(
         occurrences_at: None,
         goto: None,
         path_ask: None,
-        pending_export: None,
         pending_goto: launch_target,
         tabs,
         tabs_canvas: None,
@@ -450,6 +467,7 @@ pub fn run(
         crlf: opened_crlf,
         cr: opened_cr,
         bom: opened_bom,
+        focus_lifted: false,
         blink_visible: true,
         blink_flip: Instant::now(),
         caret_was: None,
@@ -458,6 +476,7 @@ pub fn run(
         input_method_on: false,
         composition: method::Composition::default(),
         text_caret: None,
+        shown_rows: Rows::default(),
         caret_sent: method::Sent::default(),
         caret_point: false,
         input_log: open_input_log(),
@@ -470,20 +489,25 @@ pub fn run(
         piped_at_start,
         piped_file: None,
         count_line: None,
+        bar: statusbar::Kept::default(),
         count_key: None,
         count_at: None,
         count_inbox: std::sync::mpsc::channel(),
         count_asked: 0,
         count_live: Arc::new(()),
         busy: Busy::default(),
-        dot_shown: false,
+        busy_shown: false,
+        page_bar: scrollbar::Bar::default(),
+        page_scroll_asked: None,
+        pointer_in: false,
         open_failed: refused_at_start,
         gutter_measured: None,
+        column_measured: None,
         // A portable copy whose `data` folder refuses a file says at
         // each launch where the settings go.
         notice: folders::get()
             .notice()
-            .map(|text| Notice::new(text, Instant::now())),
+            .map(|text| Notice::new(Info, text, Instant::now())),
         notice_canvas: None,
         display_lost: None,
     };
@@ -575,11 +599,29 @@ fn hidden_notice(shown: bool) -> &'static str {
     }
 }
 
+/// The corner notice after `F9`, naming the new state.
+fn typewriter_notice(on: bool) -> &'static str {
+    if on {
+        "Typewriter mode on"
+    } else {
+        "Typewriter mode off"
+    }
+}
+
+/// The corner notice after `F8`, naming the new state.
+fn focus_notice(on: bool) -> &'static str {
+    if on {
+        "Focus mode on"
+    } else {
+        "Focus mode off"
+    }
+}
+
 fn direction_notice(mode: DirectionMode) -> &'static str {
     match mode {
-        DirectionMode::Auto => "reading direction: automatic",
-        DirectionMode::Rtl => "reading direction: right to left",
-        DirectionMode::Ltr => "reading direction: left to right",
+        DirectionMode::Auto => "Reading direction: automatic",
+        DirectionMode::Rtl => "Reading direction: right to left",
+        DirectionMode::Ltr => "Reading direction: left to right",
     }
 }
 
@@ -802,6 +844,23 @@ struct PreviewFrame {
     pixels: Vec<u32>,
 }
 
+/// The picture of a place of a page (`paint::preview::build_page`),
+/// kept while the view asks for the same place in the same window.
+struct PagePicture {
+    place: scroll::TopPlace,
+    /// The width of the layout, the width of the page in the window
+    /// and the height of the view it was made for.
+    laid: f32,
+    width: u32,
+    height: u32,
+    /// The blocks of the page it shows, in the order of the source: a
+    /// color that arrives for one of them makes it stale.
+    blocks: Vec<usize>,
+    /// None when no picture could be built for the place: the frame
+    /// is the layout's.
+    pixels: Option<Vec<u32>>,
+}
+
 /// The caret the editor takes when it opens while a landing waits: the
 /// remembered offset when it lies on the line the landing shows, which
 /// is a jump with its column, else the offset of the landing.
@@ -846,15 +905,51 @@ fn row_height(doc: &Document, cfg: &ViewConfig) -> f32 {
     } else {
         cfg.body_size * cfg.zoom
     };
-    metrics::LINE_HEIGHT * size
+    cfg.measures.row(size)
+}
+
+/// What a document set aside takes back from its stash before its
+/// kept layout is weighed: its direction, which `Ctrl+D` can change on
+/// the help page, and what its layout was made with and the help page
+/// has none of, the room for line numbers and the cap on the text
+/// column. The next frame weighs both against the settings of the
+/// moment (`sync_gutter`, `sync_column`) and lays nothing out again
+/// when they agree.
+fn give_view_back(cfg: &mut ViewConfig, stashed: &ViewConfig) {
+    cfg.direction = stashed.direction;
+    cfg.gutter = stashed.gutter;
+    cfg.column = stashed.column;
+}
+
+/// Whether a row of the settings dialog asks for fonts, sizes or an
+/// interface scale other than those in use. A step that changes
+/// nothing, a size or the scale at its end, or a font chosen again in
+/// its list, lays nothing out again: on the 8 MB page a new layout is
+/// seconds of processor.
+fn view_changes(
+    cfg: &ViewConfig,
+    ui_scale: f32,
+    fonts: (&str, &str),
+    sizes: (f32, f32),
+    asked_scale: f32,
+) -> bool {
+    cfg.body_family != fonts.0
+        || cfg.code_family != fonts.1
+        || cfg.body_size != sizes.0
+        || cfg.code_size != sizes.1
+        || ui_scale != asked_scale
 }
 
 /// Whether two view settings lay a page out the same: the fonts, their
-/// sizes, the zoom, the reading direction and the justification. Each
-/// can change while a page is set aside: the fonts in the settings
-/// dialog, the direction with `Ctrl+D` in the editor, the justification
-/// with `Ctrl+J` on the help page. The comic's fit does not move while
-/// the page is away, and the room for line numbers is the editor's.
+/// sizes, the zoom, the reading direction, the justification and the
+/// measures. Each can change while a page is set aside: the fonts in
+/// the settings dialog, the direction with `Ctrl+D` in the editor, the
+/// justification with `Ctrl+J` on the help page. A layout is read with
+/// the measures it was made with, so a page set aside under other ones
+/// is laid out again. The comic's fit does not move while the page is
+/// away. The room for line numbers and the cap on the text column reach
+/// a file of lines alone, and come back with the layout they made
+/// (`give_view_back`).
 fn same_layout(a: &ViewConfig, b: &ViewConfig) -> bool {
     a.body_family == b.body_family
         && a.code_family == b.code_family
@@ -863,6 +958,8 @@ fn same_layout(a: &ViewConfig, b: &ViewConfig) -> bool {
         && a.zoom == b.zoom
         && a.direction == b.direction
         && a.justify == b.justify
+        && a.measures == b.measures
+        && a.front_matter == b.front_matter
 }
 
 /// A page set aside, behind the editor or the help page, keeps its
@@ -972,6 +1069,50 @@ fn line_count(doc: &Document) -> usize {
     }
 }
 
+/// The lines that a key leaves on screen with colors older than the
+/// model's, beside its own lines.
+#[derive(Debug, PartialEq)]
+struct StaleAfterKey {
+    /// Shaped again in the window at the next flush.
+    owed: Vec<(usize, std::ops::Range<usize>)>,
+    /// Their rows are painted again in a band that is kept.
+    band: Vec<(usize, std::ops::Range<usize>)>,
+    /// Whether the flush is made at the key.
+    flush: bool,
+}
+
+/// What a key that the layout took leaves to repaint beside its own
+/// lines: the recolors still `owed`, and the lines `above` the key
+/// that its walk recolored. A window kept still has their old runs:
+/// they are owed, and when the key itself recolored some the flush is
+/// made at once, since no arrival will name them. A window cleared is
+/// filled again from the model, so they are owed nothing there, and
+/// only a band that is kept has their old pixels.
+fn stale_after_key(
+    window_kept: bool,
+    owed: Vec<(usize, std::ops::Range<usize>)>,
+    above: std::ops::Range<usize>,
+) -> StaleAfterKey {
+    let walked = !above.is_empty();
+    let mut lines = owed;
+    if walked {
+        lines.push((0, above));
+    }
+    if window_kept {
+        StaleAfterKey {
+            owed: lines,
+            band: Vec::new(),
+            flush: walked,
+        }
+    } else {
+        StaleAfterKey {
+            owed: Vec::new(),
+            band: lines,
+            flush: false,
+        }
+    }
+}
+
 /// Whether the first chunk of a resumed sweep has landed: an exact
 /// chunk whose rows reach the end of the key's lines. The chunks above
 /// it, from a walk that fell short, and a caret seam landing first do
@@ -1066,6 +1207,59 @@ fn justify_pref(config: &Config, doc: &Document) -> bool {
         }
 }
 
+/// Whether the "Text width" setting caps the text column: on a text
+/// file, read or edited, and in the editor of a markdown file. A text
+/// file shows the same lines in the same face either way, so it has
+/// one column and nothing is laid out again between the two. A
+/// markdown page that is read keeps the page's width, and so does a
+/// code file, where a cap would wrap the lines. The notice of a file
+/// that did not open is a text of Oryx, not that file.
+fn column_capped(markdown_source: bool, text_file: bool, notice: bool) -> bool {
+    !notice && (markdown_source || text_file)
+}
+
+/// What a document is, for the space between its lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spaced {
+    /// A file of lines: a code file, a text file or the editor of a
+    /// markdown file.
+    Lines,
+    /// A page: a markdown page, a book, the help page, the welcome
+    /// page, and the notice of a file that did not open, a page of
+    /// Oryx and not that file.
+    Page,
+    /// A comic: pictures, and no line of text.
+    Pictures,
+}
+
+/// How `document` is spaced (`line_measures`).
+fn spaced_as(document: &Document, notice: bool) -> Spaced {
+    if notice {
+        Spaced::Page
+    } else if document.comic_file {
+        Spaced::Pictures
+    } else if paint::gutter::numbered(document) {
+        Spaced::Lines
+    } else {
+        Spaced::Page
+    }
+}
+
+/// The measures a document is laid out with. A file of lines takes the
+/// "Plain text spacing" setting, read or edited: it shows the same lines
+/// in the same face either way, so nothing is laid out again between
+/// the two. A page takes the "Markdown spacing" setting. A comic has
+/// the standard measures: it has no line to space, and the step of the
+/// wheel and of the arrows, which is counted in rows (`line_step`),
+/// stays what it was whatever the two settings.
+fn line_measures(config: &Config, kind: Spaced) -> metrics::Measures {
+    match kind {
+        Spaced::Lines => metrics::Measures::spaced(config.code_text_spacing),
+        Spaced::Page => metrics::Measures::spaced(config.markdown_spacing),
+        Spaced::Pictures => metrics::Measures::STANDARD,
+    }
+}
+
 /// The comic display ladder, ordered by magnification: page width,
 /// full page, two pages. Down shows more at smaller size, up shows
 /// less at larger size, and the ends stand still.
@@ -1130,6 +1324,14 @@ fn disk_verdict(seen: DiskState, now: Option<DiskState>, misses: u8, deleted: bo
         Some(state) if state == seen => DiskVerdict::Same,
         Some(_) => DiskVerdict::Changed,
     }
+}
+
+/// The size the status bar shows for the open file: the one the disk
+/// gave at the last look (`disk_seen`). None for a file deleted on the
+/// disk, and for the note, whose file is a copy Oryx keeps and not a
+/// save.
+fn shown_size(seen: Option<DiskState>, deleted: bool, note: bool) -> Option<u64> {
+    seen.filter(|_| !deleted && !note).map(|(_, len)| len)
 }
 
 /// What the disk answers for a file: its identity, `None` when the file
@@ -1327,6 +1529,132 @@ fn deleted_notice(folder_exists: bool) -> &'static str {
     }
 }
 
+/// The status bar's height in physical pixels, a whole number of
+/// them, in a window `window_h` rows high: none while the setting is
+/// off, and none in a window under three bars high, which has no rows
+/// to give.
+fn bar_rows(on: bool, scale: f32, window_h: u32) -> u32 {
+    let bar = (statusbar::HEIGHT * scale).round() as u32;
+    if on && window_h >= 3 * bar {
+        bar
+    } else {
+        0
+    }
+}
+
+/// The margin above and under the page, in logical pixels: the pad the
+/// sidebar has under its list. A row the view cuts then ends before the
+/// title bar and before the status bar, not against them.
+const PAGE_MARGIN: f32 = 10.0;
+
+/// A window's rows from top to bottom: a margin, the page, a margin,
+/// the status bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Rows {
+    /// Each of the two margins, filled with the page's color.
+    margin: u32,
+    /// The page's rows: the view's height.
+    view: u32,
+    bar: u32,
+}
+
+impl Rows {
+    /// The rows of a window `window_h` rows high. `margins` is false
+    /// for a comic, whose pictures take the height. A window with
+    /// fewer than eight margins above its status bar has none: it
+    /// keeps its rows for the page.
+    fn of(status_bar: bool, margins: bool, scale: f32, window_h: u32) -> Rows {
+        let bar = bar_rows(status_bar, scale, window_h);
+        let above = window_h - bar;
+        let margin = (PAGE_MARGIN * scale).round() as u32;
+        let margin = if margins && above >= 8 * margin {
+            margin
+        } else {
+            0
+        };
+        Rows {
+            margin,
+            view: above - 2 * margin,
+            bar,
+        }
+    }
+
+    /// The rows above the status bar: the sidebar's height, and where
+    /// a notice and the status bar's top are counted from.
+    fn above_bar(self) -> u32 {
+        self.view + 2 * self.margin
+    }
+}
+
+/// Whether a press of the right button copies the selection, as
+/// `Ctrl+C` does: the row "Copy on right click" is on, the document
+/// has a selection, and the press is on the page, wherever on it.
+/// `target` is where a wheel step at the pointer would land
+/// (`pan_target`), and `on_field` whether the pointer is on the search
+/// bar, the go to line field or the path field. With nothing selected
+/// nothing is copied: in the editor `Ctrl+C` then copies the caret's
+/// line, and a right click does not.
+fn right_click_copies(setting: bool, selected: bool, target: PanTarget, on_field: bool) -> bool {
+    setting && selected && target == PanTarget::Document && !on_field
+}
+
+/// What the notice of a copy by right click says.
+const COPIED: &str = "Copied";
+
+/// Whether a copy by right click shows its notice: when no notice is
+/// up, or when the one up is its own, which starts over. Another
+/// notice stays. One that warns, a file changed on disk for one, is
+/// told once, and a press of the mouse must not take it away.
+fn copied_is_told(up: Option<&str>) -> bool {
+    up.is_none_or(|text| text == COPIED)
+}
+
+/// The text of the notice that is up at `now`. A notice whose time is
+/// over is not up, whether or not the loop has taken it away yet.
+fn notice_up(notice: Option<&Notice>, now: Instant) -> Option<&str> {
+    notice
+        .filter(|notice| notice.shown(now))
+        .map(|notice| notice.text())
+}
+
+/// Whether a place of the pointer, in the window's pixels, is inside
+/// a window of `size`. While a button is held, winit reports the moves
+/// outside the window too, on X11, Windows and macOS.
+fn inside(position: PhysicalPosition<f64>, size: PhysicalSize<u32>) -> bool {
+    position.x >= 0.0
+        && position.y >= 0.0
+        && position.x < f64::from(size.width)
+        && position.y < f64::from(size.height)
+}
+
+/// The pointer's height on the page, from its height in the window:
+/// less the margin above the page, and held on the page's rows, so
+/// that a press in a margin acts on the nearest row.
+fn page_y(pointer_y: f32, margin: f32, view_h: f32) -> f32 {
+    (pointer_y - margin).clamp(0.0, (view_h - 1.0).max(0.0))
+}
+
+/// What the wheel or a swipe acts on, by where it is. An open dialog
+/// takes each of them. The status bar takes none, and shows nothing of
+/// the sidebar or of the page under it. Then the sidebar, or the page.
+fn pan_target(dialog: bool, on_bar: bool, on_sidebar: bool) -> PanTarget {
+    if dialog {
+        PanTarget::Overlay
+    } else if on_bar {
+        PanTarget::Nothing
+    } else if on_sidebar {
+        PanTarget::Sidebar
+    } else {
+        PanTarget::Document
+    }
+}
+
+/// The reader's home folder, asked once: the status bar writes it `~`.
+fn home_folder() -> Option<&'static Path> {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(std::env::home_dir).as_deref()
+}
+
 fn window_title(book: Option<&str>, path: Option<&Path>, dirty: bool, editing: bool) -> String {
     let dot = if dirty { "\u{25CF} " } else { "" };
     let mode = if editing { "editing \u{00B7} " } else { "" };
@@ -1512,6 +1840,13 @@ struct App {
     /// The picture shown in the page's place while a big file is
     /// measured (`preview_frame`).
     preview: Option<PreviewFrame>,
+    /// The picture shown in the page's place while a step lays a big
+    /// page out again (`page_frame`).
+    page_picture: Option<PagePicture>,
+    /// The last frame painted that picture. A color or pixels that
+    /// arrive drop `page_picture` between two frames, and the screen
+    /// shows the picture until the next one.
+    page_shown: bool,
     /// The places jumps left behind, in this file and in the ones open
     /// before it; Alt+Left and Alt+Right walk them as a browser does.
     history: History,
@@ -1556,6 +1891,11 @@ struct App {
     /// The reader zoom captured when a pinch began.
     pinch_base: f32,
     band: Option<BandCache>,
+    /// Rows of the band to paint again at the next frame: the lines an
+    /// edit or a recolor changed, where no row moved. The frame paints
+    /// them once the layout holds the band's rows again, which an edit
+    /// drops, and a band that cannot take them is dropped.
+    band_rows: Vec<std::ops::Range<DocY>>,
     modifiers: ModifiersState,
     cursor: PhysicalPosition<f64>,
     /// Pointer gesture on the app's own chrome, if any.
@@ -1626,8 +1966,9 @@ struct App {
     /// The document's heading outline, behind the sidebar's second tab.
     /// Rebuilt with the document, extended as the parse worker delivers.
     outline: OutlineTree,
-    /// Reused sidebar canvas, mirroring the overlay canvas mechanics.
-    sidebar_canvas: Option<OverlayCanvas>,
+    /// The sidebar's canvas, with what it holds: a frame where the
+    /// panel shows what it showed paints nothing on it.
+    sidebar_canvas: Option<sidebar::Kept>,
     /// Find session while the search bar is open.
     search: Option<SearchState>,
     /// The other places a double-clicked word stands at, lit while the
@@ -1643,8 +1984,6 @@ struct App {
     /// appear asks for the path in the window instead. Never beside the
     /// search bar or the go to line field, which take the same corner.
     path_ask: Option<PathState>,
-    /// The export whose target the path field asks for, until it answers.
-    pending_export: Option<ExportSettings>,
     /// A line asked for while the file's text was still arriving, from
     /// the command line or the field: the jump waits for the whole
     /// source, since a line is counted from the top of it.
@@ -1785,6 +2124,13 @@ struct App {
     /// The open file began with a byte order mark, which the ledger
     /// writes back first.
     bom: bool,
+    /// Focus mode: the reader's hand had the page last, the wheel, the
+    /// scrollbar or a selection with the mouse, and the caret has not
+    /// moved since. The page is then in full color (`focus::Frame`).
+    /// Set with the editor open alone (`focus_lift`). Cleared when the
+    /// caret moves (`focus_back`), when the editor opens and when the
+    /// mode comes on.
+    focus_lifted: bool,
     /// The blink's current half and when it flips, driven by the timer;
     /// every caret action restarts the visible half.
     blink_visible: bool,
@@ -1808,6 +2154,9 @@ struct App {
     /// The text caret's bar in the last frame drawn, for the system's
     /// input method. None when that frame placed no text caret.
     text_caret: Option<method::Area>,
+    /// The rows of the last frame drawn: where its page began and how
+    /// many rows it had. A place of the pointer is read against them.
+    shown_rows: Rows,
     /// The caret's area the system was last given.
     caret_sent: method::Sent,
     /// The window's display takes a point for the caret and no area:
@@ -1847,9 +2196,12 @@ struct App {
     /// at its next turn so the settings and positions are saved as at
     /// any quit.
     display_lost: Option<String>,
-    /// The corner word count's text, while the setting is on and the
-    /// open file is one that gets a count.
+    /// The count's text for the status bar, while the bar is on and
+    /// the open file is one that gets a count.
     count_line: Option<String>,
+    /// What the status bar keeps between two frames: its icons, and
+    /// the place of its texts.
+    bar: statusbar::Kept,
     /// What the shown count was taken from; a frame that finds it
     /// changed schedules the next count.
     count_key: Option<CountKey>,
@@ -1866,24 +2218,41 @@ struct App {
     /// Each count that is out holds a clone, and lets it go when its
     /// figures are ready: more than one owner means a count runs.
     count_live: Arc<()>,
-    /// Since when work has run in the background, for the corner's dot.
+    /// Since when work has run in the background, for the busy sign.
     busy: Busy,
-    /// Whether the dot showed at the last frame, or at the last frame
+    /// Whether the busy sign showed at the last frame, or at the last frame
     /// asked for it: a frame is asked once when the answer changes.
-    dot_shown: bool,
+    busy_shown: bool,
+    /// When the page's scrollbar shows and how wide: the pointer over
+    /// the page and over the bar's strip, and the page's last scroll.
+    page_bar: scrollbar::Bar,
+    /// The page's scroll when the reader last asked for a scroll
+    /// (`reader_scrolls`), until the next frame takes it: the bar's
+    /// time starts there when the scroll then differs. A note no frame
+    /// took is dropped when the window goes idle (`about_to_wait`).
+    /// Another file, a zoom step, a landing and the view that follows
+    /// typing show no bar.
+    page_scroll_asked: Option<DocY>,
+    /// Whether the pointer is in the window, at `cursor`. Set by a move
+    /// inside the window and by `CursorEntered`, cleared by
+    /// `CursorLeft` and by a move outside the window.
+    pointer_in: bool,
     /// The page shows an open error's message, not the file's text.
     open_failed: bool,
     /// The room the line numbers were last measured to need, with what
     /// it was measured for: the face, the size and the digits. The
     /// measure shapes text, so a frame repeats it only on a change.
     gutter_measured: Option<((String, u32, usize), f32)>,
+    /// The width of a character of the editor's column, with the face
+    /// and the size it was measured for (`column_char`).
+    column_measured: Option<((String, u32), f32)>,
 }
 
 /// A finished count: the number of the count that asked, and the
 /// corner's line, None for a page that shows no count.
 type CountResult = (u64, Option<String>);
 
-/// What a corner count was taken from. The source's address and length
+/// What a count was taken from. The source's address and length
 /// stand for its text: an open or an edit allocates the new text while
 /// the old still lives, so the address moves with it.
 #[derive(Debug, Clone, PartialEq)]
@@ -1992,11 +2361,19 @@ enum PanTarget {
     Document,
     Sidebar,
     Overlay,
+    /// The status bar: a wheel or a swipe on it moves nothing.
+    Nothing,
 }
 
 struct Gfx {
     window: Arc<Window>,
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    /// The window's size in pixels, read at its creation, at each
+    /// `Resized` and `ScaleFactorChanged`, and once by each frame. Under
+    /// X11 a read of the window's size is a request to the server and
+    /// its answer: the events and the helpers read this one
+    /// (`App::window_size`).
+    size: PhysicalSize<u32>,
 }
 
 /// Reused overlay pixmap plus the region the last frame painted.
@@ -2004,7 +2381,7 @@ type OverlayCanvas = (tiny_skia::Pixmap, Option<(f32, f32, f32, f32)>);
 
 impl App {
     fn line_step(&self) -> f32 {
-        metrics::LINE_HEIGHT * self.cfg.body_size * self.cfg.zoom
+        self.cfg.measures.row(self.cfg.body_size) * self.cfg.zoom
     }
 
     fn row_h(&self) -> f32 {
@@ -2015,13 +2392,180 @@ impl App {
         self.layout.as_ref().map(|l| l.height).unwrap_or(0.0)
     }
 
-    /// The height of the document area: the window's, less the tab strip
-    /// that stands above the document (`top_px`).
+    /// The window's size as last read (`Gfx::size`). None before the
+    /// window exists.
+    fn window_size(&self) -> Option<PhysicalSize<u32>> {
+        self.gfx.as_ref().map(|g| g.size)
+    }
+
+    /// The page's rows: the view's height.
     fn viewport_h(&self) -> f32 {
-        self.gfx
-            .as_ref()
-            .map(|g| g.window.inner_size().height.saturating_sub(self.top_px()) as f32)
-            .unwrap_or(0.0)
+        self.window_size()
+            .map_or(0.0, |size| self.rows(size.height).view as f32)
+    }
+
+    /// The rows of a window `window_h` rows high, under the tab strip
+    /// that stands over the document (`top_px`): the strip's rows are
+    /// its own, and belong to none of them.
+    fn rows(&self, window_h: u32) -> Rows {
+        Rows::of(
+            self.config.status_bar,
+            !self.document.comic_file,
+            self.scale,
+            window_h.saturating_sub(self.top_px()),
+        )
+    }
+
+    /// The tab strip and the margin above the page: the page's first
+    /// row in the window, as the last frame drew it. The pointer is
+    /// read against that frame, which is what it points at.
+    fn page_top(&self) -> f32 {
+        self.top_px() as f32 + self.shown_rows.margin as f32
+    }
+
+    /// The pointer's height on the page of the last frame (`page_y`).
+    fn pointer_y(&self) -> f32 {
+        let rows = self.shown_rows;
+        page_y(self.cursor.y as f32, rows.margin as f32, rows.view as f32)
+    }
+
+    /// The status bar's rows in a window `window_h` rows high.
+    fn bar_px(&self, window_h: u32) -> u32 {
+        bar_rows(self.config.status_bar, self.scale, window_h)
+    }
+
+    /// Whether the pointer is on the status bar, which takes no click
+    /// and shows nothing of the page or of the sidebar under it.
+    fn over_status_bar(&self) -> bool {
+        self.on_status_bar(self.cursor.y)
+    }
+
+    /// Whether a height of the window is on the status bar.
+    fn on_status_bar(&self, y: f64) -> bool {
+        let Some(height) = self.window_size().map(|size| size.height) else {
+            return false;
+        };
+        let bar = self.bar_px(height);
+        bar > 0 && y >= f64::from(height - bar)
+    }
+
+    /// Whether a press of the right button at the pointer copies the
+    /// selection (`right_click_copies`). A dialog owns the mouse as it
+    /// does for the other buttons, and a touch pan mutes it. With the
+    /// setting off nothing else is read.
+    fn right_press_copies(&self) -> bool {
+        if !self.config.copy_on_right_click || self.mouse_muted() {
+            return false;
+        }
+        let selected = self.selection.is_some_and(|sel| !sel.is_empty());
+        let on_sidebar = self.sidebar.is_some() && (self.cursor.x as f32) < self.inset();
+        let target = pan_target(
+            self.overlay.is_some() || self.confirm.is_some(),
+            self.over_status_bar(),
+            on_sidebar,
+        );
+        // The bars stand over the document, from under the tab strip,
+        // and are hit there.
+        let (x, _) = self.ui_cursor();
+        let y = self.view_ui_y();
+        let on_field = self.logical_width().is_some_and(|width| {
+            let search = self.search.as_ref().is_some_and(|state| {
+                search::bar_hit(width, state.replace.is_some(), x, y).is_some()
+            });
+            search
+                || (self.goto.is_some() && goto::bar_hit(width, x, y))
+                || (self.path_ask.is_some() && pathfield::bar_hit(width, x, y))
+        });
+        right_click_copies(self.config.copy_on_right_click, selected, target, on_field)
+    }
+
+    /// The caret's line, and its column when it is counted, both from
+    /// 1, for the status bar. None when the editor is closed.
+    fn caret_place(&self) -> Option<(usize, Option<usize>)> {
+        if self.mode != edit::Mode::Edit {
+            return None;
+        }
+        let offset = self.caret?.offset;
+        let BlockKind::CodeBlock { lines, .. } = &self.document.blocks.first()?.kind else {
+            return None;
+        };
+        let source = &self.document.source;
+        let row = lines.row_at(source, offset)?;
+        // The row after the last line break has no line of its own:
+        // it starts at the text's end.
+        let start = lines.line_start(row).unwrap_or(source.len());
+        Some((row + 1, statusbar::column(source, start, offset)))
+    }
+
+    /// What the status bar shows, but for the path, the count and the
+    /// sign, which the frame hands over.
+    fn bar_facts(&self) -> statusbar::Facts<'static> {
+        let active = if self.sidebar.is_none() {
+            statusbar::Active::Alone
+        } else if self.key_pane == KeyPane::Sidebar && self.mode == edit::Mode::Read {
+            statusbar::Active::Sidebar
+        } else {
+            statusbar::Active::Document
+        };
+        let modified = self.undo.as_ref().is_some_and(Undo::is_dirty)
+            || (self.file_deleted && self.writable());
+        let direction = match self.cfg.direction {
+            DirectionMode::Auto => None,
+            DirectionMode::Ltr => Some(statusbar::Forced::Ltr),
+            DirectionMode::Rtl => Some(statusbar::Forced::Rtl),
+        };
+        let percent = (self.user_zoom * 100.0).round() as u32;
+        // The room of the count, by the file's name alone: the frame
+        // builds no count job, which would copy a selection's text.
+        let counted = self.help_stash.is_none() && !self.open_failed;
+        let count_scope = self
+            .path
+            .as_deref()
+            .filter(|_| counted)
+            .and_then(|path| count::scope(load::detect(path)));
+        statusbar::Facts {
+            active,
+            editing: self.mode == edit::Mode::Edit,
+            modified,
+            path: "",
+            size: shown_size(self.disk_seen, self.file_deleted, self.on_note()),
+            focus: self.config.focus_mode,
+            typewriter: self.config.typewriter_mode,
+            direction,
+            zoom: (percent != 100).then_some(percent),
+            caret: self.caret_place(),
+            count: None,
+            count_scope,
+            busy: false,
+        }
+    }
+
+    /// Notes a scroll the reader asked for, from the scroll the page
+    /// stands at: the next frame shows the page's bar when the view
+    /// moved (`page_scroll_asked`).
+    fn reader_scrolls(&mut self) {
+        self.page_scroll_asked.get_or_insert(self.view.scroll_y);
+    }
+
+    /// Reads what is under the pointer after an event that can change
+    /// it and draws no frame of its own, and asks for a frame when the
+    /// answer changed. A tooltip follows the pointer, so each event
+    /// with one up asks for a frame.
+    fn point(&mut self) {
+        if self.read_pointer() || self.tooltip.is_some() {
+            self.request_redraw();
+        }
+    }
+
+    /// Whether nothing holds the mouse: no dialog, no drag, no
+    /// selection and no touch.
+    fn hover_free(&self) -> bool {
+        !self.mouse_muted()
+            && self.confirm.is_none()
+            && self.overlay.is_none()
+            && !self.search_drag
+            && self.drag.is_none()
+            && !self.selecting()
     }
 
     /// The height of the tab strip in physical pixels: the room the
@@ -2057,13 +2601,10 @@ impl App {
     }
 
     /// What a rule of the view that scrolled the page leaves to the
-    /// window: the hover under the pointer, and a frame.
+    /// window: a frame, which reads what came under the pointer.
     fn after_scroll(&mut self) {
         if !std::mem::take(&mut self.view.moved) {
             return;
-        }
-        if self.drag.is_none() {
-            self.update_hover();
         }
         if let Some(gfx) = self.gfx.as_ref() {
             gfx.window.request_redraw();
@@ -2101,11 +2642,26 @@ impl App {
                 exporting: self.export.is_some(),
                 searching: self.search.is_some(),
                 gesture,
+                on_dialog: self.overlay_mouse,
+                typewriter: self.config.typewriter_mode,
             },
         )
     }
 
+    /// The height the scroll is held against in a view `view_h` tall
+    /// (`Page::limit`): the page's, and in typewriter mode the empty
+    /// space under it. The caller gives the view's height.
+    fn scroll_limit(&mut self, view_h: f32) -> DocY {
+        self.page_at(view_h).1.limit()
+    }
+
     fn scroll_by(&mut self, delta: f32) {
+        self.reader_scrolls();
+        // A sideways step of the wheel or of a touchpad comes as a step
+        // of zero: the view does not move, and the band stays.
+        if delta != 0.0 {
+            self.focus_lift();
+        }
         let (view, page) = self.page();
         view.scroll_by(&page, delta);
         self.after_scroll();
@@ -2120,7 +2676,6 @@ impl App {
         match cmd {
             Command::OpenFile => self.open_dialog(),
             Command::Export => self.export_now(),
-            Command::ExportSettings => self.toggle_export_settings(),
             Command::Reload => self.reload(),
             Command::Refetch => self.refetch(),
             Command::Sidebar => self.toggle_sidebar(),
@@ -2158,9 +2713,25 @@ impl App {
             }
             Command::Justify => self.toggle_justify(),
             Command::Direction => self.cycle_direction(),
+            Command::Typewriter => {
+                let on = !self.config.typewriter_mode;
+                self.set_typewriter(on);
+                config::save(&self.config);
+                self.show_notice(Info, typewriter_notice(on));
+            }
+            Command::Focus => {
+                let on = !self.config.focus_mode;
+                self.set_focus(on, self.config.focus_lines);
+                config::save(&self.config);
+                self.show_notice(Info, focus_notice(on));
+            }
             Command::SelectAll => self.select_all(),
-            Command::CopyText => self.copy_selection(false),
-            Command::CopyMarkdown => self.copy_selection(true),
+            Command::CopyText => {
+                self.copy_selection(false);
+            }
+            Command::CopyMarkdown => {
+                self.copy_selection(true);
+            }
             Command::Find => self.open_search(),
             Command::SearchInFiles => self.open_sidebar_search(FilesView::ContentSearch),
             Command::FindNext => self.step_search(true),
@@ -2184,7 +2755,17 @@ impl App {
                     self.scroll_by(self.line_step());
                 }
             }
-            Command::PaneLeft => self.move_ownership(PaneAct::Left),
+            Command::PaneLeft => {
+                self.move_ownership(PaneAct::Left);
+                // The keyboard's row comes into view: the sign that the
+                // keys are in the panel, beside the status bar's pill.
+                if self.sidebar_owns_keys() {
+                    if let Some(side) = self.sidebar.as_mut() {
+                        side.reveal_keys(&mut self.outline);
+                    }
+                    self.request_redraw();
+                }
+            }
             Command::PaneRight => self.move_ownership(PaneAct::Right),
             Command::SidebarTab => self.switch_sidebar_tab(),
             Command::PageUp => {
@@ -2205,12 +2786,14 @@ impl App {
             Command::Forward => self.step_history(true),
             Command::Top => {
                 self.push_jump();
+                self.reader_scrolls();
                 let (view, page) = self.page();
                 view.go_top(&page);
                 self.after_scroll();
             }
             Command::Bottom => {
                 self.push_jump();
+                self.reader_scrolls();
                 let (view, page) = self.page();
                 view.go_bottom(&page);
                 self.after_scroll();
@@ -2302,7 +2885,7 @@ impl App {
         match edit::toggle(self.mode, load::detect(&path), self.lossy) {
             Ok(edit::Mode::Edit) => self.enter_edit(),
             Ok(edit::Mode::Read) => self.leave_edit(),
-            Err(refusal) => self.show_notice(refusal.message()),
+            Err(refusal) => self.show_notice(Failed, refusal.message()),
         }
     }
 
@@ -2334,13 +2917,21 @@ impl App {
         // A jump to the end that still waits is the reader's last
         // movement, and opening the editor is not one.
         let end_waits = self.view.end_waits();
+        // The picture of the wait shows rows the layout does not hold:
+        // the caret is read on it, as a click there is.
+        let pictured = if sel.is_none() {
+            self.caret_on_picture(remembered, view_h)
+        } else {
+            None
+        };
         self.view.drop_waits_keep_steps();
-        let (offset, below, image_bottom) = match (waiting, self.layout.as_ref()) {
-            (Some(place), _) => {
+        let (offset, below, image_bottom) = match (pictured, waiting, self.layout.as_ref()) {
+            (Some((caret, mark)), ..) => (caret.offset, mark.place.below, None),
+            (None, Some(place), _) => {
                 let caret = waiting_caret(&self.document.source, place, remembered);
                 (caret::clamp(&self.document, caret), place.below, None)
             }
-            (None, Some(lay)) => {
+            (None, None, Some(lay)) => {
                 let offset = caret::landing(
                     lay,
                     &self.document,
@@ -2356,7 +2947,7 @@ impl App {
             }
             // The path a reload and a file switch take: the layout is
             // fresh and the file may have shrunk since the mark was set.
-            (None, None) => (
+            (None, None, None) => (
                 caret::clamp(&self.document, remembered.unwrap_or(0)),
                 0.0,
                 None,
@@ -2365,6 +2956,8 @@ impl App {
         let page_scroll = self.view.scroll_y;
         self.mode = edit::Mode::Edit;
         self.caret = Some(Caret::at(offset));
+        // The editor opens on its caret: focus mode shows its band.
+        self.focus_lifted = false;
         self.ensure_ledger();
         self.refresh_title();
         let text = Arc::clone(&self.document.source);
@@ -2380,8 +2973,10 @@ impl App {
                 theme: self.theme.clone(),
             };
             self.edit_park = Some(Box::new(parked));
-            // The justification is the page's: the source view has none.
+            // The justification is the page's: the source view has none,
+            // and its rows are those of a file of lines.
             self.cfg.justify = justify_pref(&self.config, &self.document);
+            self.cfg.measures = self.wanted_measures();
             self.swapped_document(None, None);
             // The reading scroll means nothing in the source view: the
             // two documents share no coordinate but the bytes. The row
@@ -2399,6 +2994,12 @@ impl App {
                 below,
                 line: false,
             });
+        } else if let Some((_, mark)) = pictured {
+            // The caret's row is seated where the picture shows it,
+            // and the picture stays until the measure reaches the row.
+            let (view, mut page) = self.page();
+            view.opened_on_picture(&mut page, mark);
+            self.after_scroll();
         } else if waiting.is_some() {
             // A code or text file keeps its document, and the landing
             // that waited is now the caret's.
@@ -2426,6 +3027,25 @@ impl App {
         self.move_ownership(PaneAct::Right);
         self.wake_caret();
         self.request_redraw();
+    }
+
+    /// The caret and the seat of its row when `Ctrl+E` is read on the
+    /// picture of the wait the last frame painted
+    /// (`View::opens_on_picture`, `open_on_picture`). `remembered` is
+    /// the caret the file was left with. None when the editor opens on
+    /// the layout or on a place that waits.
+    fn caret_on_picture(
+        &mut self,
+        remembered: Option<usize>,
+        view_h: f32,
+    ) -> Option<(Caret, ClickMark)> {
+        let painted = self.preview.as_ref().and_then(|frame| frame.painted);
+        let opens = {
+            let (view, page) = self.page();
+            view.opens_on_picture(&page, painted.is_some())
+        };
+        let (frame, (top, _)) = (self.preview.as_ref()?, painted.filter(|_| opens)?);
+        open_on_picture(&frame.preview, remembered, DocY::from_bits(top), view_h)
     }
 
     /// The state that belongs to a document rather than to the file,
@@ -2557,9 +3177,11 @@ impl App {
                 // it here would cost a parse of the whole page for nothing.
                 self.document = parked.document;
                 self.layout_width = parked.layout_width;
-                // The page takes its justification back before its kept
-                // layout is weighed against the settings of the moment.
+                // The page takes its justification and its measures back
+                // before its kept layout is weighed against the settings
+                // of the moment.
                 self.cfg.justify = justify_pref(&self.config, &self.document);
+                self.cfg.measures = self.wanted_measures();
                 let (layout, pass) = kept_layout(
                     parked.layout,
                     parked.pass,
@@ -2577,6 +3199,7 @@ impl App {
                     self.document = edit::rendered_document(kind, &text);
                 }
                 self.cfg.justify = justify_pref(&self.config, &self.document);
+                self.cfg.measures = self.wanted_measures();
                 self.swapped_document(None, None);
                 self.outline = OutlineTree::build(&self.document);
             }
@@ -2610,8 +3233,11 @@ impl App {
         } else {
             // No parked page: a code or text file, which keeps its
             // document, or an editor left for another file or a
-            // reload. A row that waits still lands while reading.
-            self.view.caret_left();
+            // reload. A row that waits still lands while reading, and
+            // so does the row of a caret kept at its height.
+            let (view, mut page) = self.page();
+            view.caret_left(&mut page, left_at);
+            self.after_scroll();
         }
         self.request_redraw();
     }
@@ -2781,6 +3407,7 @@ impl App {
         {
             self.fling = None;
             self.view.owe_caret();
+            self.focus_back();
         }
         if let Some((to, text)) = outcome.commit {
             self.type_commit(to, text, event_loop);
@@ -2940,8 +3567,8 @@ impl App {
         }
     }
 
-    fn show_notice(&mut self, text: &str) {
-        self.notice = Some(Notice::new(text, Instant::now()));
+    fn show_notice(&mut self, kind: notice::Kind, text: &str) {
+        self.notice = Some(Notice::new(kind, text, Instant::now()));
         self.request_redraw();
     }
 
@@ -2955,7 +3582,7 @@ impl App {
         let stepped = caret.step(motion, lay, &self.document, &mut self.fonts, page);
         self.caret = Some(stepped);
         self.wake_caret();
-        self.show_caret();
+        self.show_caret(By::Key);
         self.request_redraw();
     }
 
@@ -2965,10 +3592,82 @@ impl App {
     /// its line is seated like a jump, and the frame that lays its rows
     /// out finishes on the caret's own row (`caret_snap`). A snap that
     /// an edit still owes the frame stays owed (`snap_still_owed`).
-    fn show_caret(&mut self) {
+    /// While a caret's row kept at its height waits (`Kept::Caret`),
+    /// that landing is the caret's: the view stays owed until it has
+    /// landed. `by` says what moved the caret: in typewriter mode a key
+    /// puts its row at the middle of the window, and the mouse moves no
+    /// view.
+    fn show_caret(&mut self, by: By) {
+        // A key moved the caret: focus mode shows its band there. The
+        // mouse put it at the end of a selection: the page is in full
+        // color, as while the selection was made. A Shift+click on the
+        // caret's own place selects nothing, and lights the line as a
+        // click does.
+        match by {
+            By::Mouse if self.selection.is_some_and(|sel| !sel.is_empty()) => self.focus_lift(),
+            By::Key | By::Mouse => self.focus_back(),
+        }
         let (view, mut page) = self.page();
-        view.show_caret(&mut page);
+        view.show_caret(&mut page, by);
         self.after_scroll();
+    }
+
+    /// Focus mode: the reader's hand has the page, the wheel, the
+    /// scrollbar or a selection with the mouse. The page is in full
+    /// color until the caret moves (`focus_back`). Nothing is written
+    /// with the editor closed: the wheel on the help page lifts
+    /// nothing of the editor behind it.
+    fn focus_lift(&mut self) {
+        if self.mode == edit::Mode::Edit && !self.focus_lifted {
+            self.focus_lifted = true;
+            if self.config.focus_mode {
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// Focus mode: the caret moved, by a key that types or moves it,
+    /// a click, a jump to a line or to a place. The band shows around
+    /// its row again.
+    fn focus_back(&mut self) {
+        if self.focus_lifted {
+            self.focus_lifted = false;
+            if self.config.focus_mode {
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// `F8` and the row "Focus mode" of the settings: the mode on or
+    /// off, with the rows it leaves in full color. When it comes on,
+    /// the band shows at once, whatever had the page last. No view
+    /// moves and nothing is laid out: the frame dims the page as it
+    /// copies it to the window.
+    fn set_focus(&mut self, on: bool, lines: u32) {
+        self.config.focus_mode = on;
+        self.config.focus_lines = lines;
+        if on {
+            self.focus_lifted = false;
+        }
+        self.request_redraw();
+    }
+
+    /// `F9` and the row "Typewriter mode" of the settings: the mode on
+    /// or off. When it comes on in the editor, the caret's row goes to
+    /// the middle of the window at once, as at a key. When it goes
+    /// off, the frame holds the view inside the page again
+    /// (`View::clamp`), and nothing else moves.
+    fn set_typewriter(&mut self, on: bool) {
+        self.config.typewriter_mode = on;
+        if self.mode == edit::Mode::Edit {
+            // The row can move in the frame that follows: the caret
+            // is lit there, as after a caret key.
+            self.wake_caret();
+            if on {
+                self.show_caret(By::Key);
+            }
+        }
+        self.request_redraw();
     }
 
     /// Bare keys the caret owns while editing. Chords fall through and
@@ -3119,7 +3818,7 @@ impl App {
             .unwrap_or_default()
             .to_string();
         let caret_before = self.caret.map_or(range.start, |c| c.offset);
-        if !self.apply_edit(&Replay::single(range.clone(), text)) {
+        if !self.apply_edit(&Replay::single(range.clone(), text), caret_after) {
             return;
         }
         if let Some(hist) = self.undo.as_mut() {
@@ -3262,7 +3961,7 @@ impl App {
         };
         match self.mode {
             edit::Mode::Edit => {
-                if self.apply_edit(&step) {
+                if self.apply_edit(&step, caret) {
                     self.seat_caret_after_edit(caret);
                 }
             }
@@ -3322,7 +4021,7 @@ impl App {
         };
         match self.mode {
             edit::Mode::Edit => {
-                if self.apply_edit(&step) {
+                if self.apply_edit(&step, caret) {
                     self.seat_caret_after_edit(caret);
                 }
             }
@@ -3341,6 +4040,7 @@ impl App {
         self.caret = Some(Caret::at(offset));
         self.wake_caret();
         self.view.owe_caret();
+        self.focus_back();
         self.refresh_title();
     }
 
@@ -3352,8 +4052,10 @@ impl App {
     /// pass still measuring, or a splice the model declines, where the
     /// worker colors the touched lines too. An edit of several pieces
     /// (Replace All) reaches the ledger as its pieces and the page as the
-    /// one range that covers them. False when no ledger stands.
-    fn apply_edit(&mut self, step: &Replay) -> bool {
+    /// one range that covers them. `caret` is where the edit leaves the
+    /// caret, in the text after it: the view an edit keeps shows the
+    /// caret's row (`View::edit_view`). False when no ledger stands.
+    fn apply_edit(&mut self, step: &Replay, caret: usize) -> bool {
         let (range, text) = (step.range.clone(), step.text.as_str());
         let Some(path) = self.path.clone() else {
             return false;
@@ -3369,7 +4071,7 @@ impl App {
         // Read before the text changes under the layout.
         let edit_view = {
             let (view, page) = self.page();
-            view.edit_view(&page, range.start)
+            view.edit_view(&page, range.start, text, caret)
         };
         let Some(ledger) = self.ledger.as_mut() else {
             return false;
@@ -3397,10 +4099,18 @@ impl App {
         let owed = match spliced {
             Some((old_lines, new_lines)) => {
                 self.key_lines = new_lines.clone();
-                let owed = self.color_on_key(exact0, &old_lines, &new_lines);
+                let colors = self.color_on_key(exact0, &old_lines, &new_lines);
                 // The model spliced; the layout follows in place, or a
                 // restart re-measures the already-correct model.
                 let lay = self.layout.as_mut().expect("settled layout");
+                // Where the edit's lines stood, read before the layout
+                // follows: the band keeps its place when they stand
+                // there still and no line came or went, since the
+                // numbers of the lines below would change.
+                let count = line_count(&self.document);
+                let same_lines = old_lines.len() == new_lines.len();
+                let stood = (lay.height, lay.code_rows(0, old_lines.clone(), count));
+                let edited = new_lines.clone();
                 let placed = layout::edit_code_lines(
                     lay,
                     &self.document,
@@ -3412,17 +4122,43 @@ impl App {
                     new_lines,
                     range.start..range.start + text.len(),
                 );
-                if placed {
-                    // The next frame's window slide re-materializes the
-                    // band from the corrected table.
-                    self.band = None;
+                if placed != layout::KeySplice::Declined {
+                    // The layout holds the edit's rows, shaped in place,
+                    // or the next frame's window slide re-materializes
+                    // the band's rows from the corrected table. That
+                    // frame paints the edit's rows into the band.
+                    let stand = lay.code_rows(0, edited, count);
+                    match stand {
+                        Some(rows)
+                            if same_lines
+                                && self.band.is_some()
+                                && stood == (lay.height, Some(rows.clone())) =>
+                        {
+                            self.band_rows.push(rows);
+                        }
+                        _ => {
+                            self.band = None;
+                            self.band_rows.clear();
+                        }
+                    }
                     self.pending_band_for = None;
-                    self.pending_recolor.clear();
+                    let stale = stale_after_key(
+                        placed == layout::KeySplice::InPlace,
+                        std::mem::take(&mut self.pending_recolor),
+                        colors.above.clone(),
+                    );
+                    self.pending_recolor = stale.owed;
+                    if self.band.is_some() && !stale.band.is_empty() {
+                        self.recolor_band(&stale.band);
+                    }
+                    if stale.flush {
+                        self.flush_recolor();
+                    }
                     self.request_redraw();
                 } else {
                     self.restart_layout();
                 }
-                owed
+                colors.owed
             }
             None => {
                 let old_len = line_count(&self.document);
@@ -3540,24 +4276,136 @@ impl App {
         }
     }
 
+    /// The width of a character of the text column
+    /// (`layout::average_char`), in the face and at the size the lines
+    /// of the open file are drawn in. A markdown page that is read has
+    /// the face of its editor, the code face. Measured once per face
+    /// and size.
+    fn column_char(&mut self) -> f32 {
+        let (family, size) = layout::line_face(&self.document, &self.cfg);
+        let measured = self
+            .column_measured
+            .as_ref()
+            .filter(|((face, bits), _)| face == family && *bits == size.to_bits())
+            .map(|(_, width)| *width);
+        match measured {
+            Some(width) => width,
+            None => {
+                let width = layout::average_char(&mut self.fonts, family, size);
+                self.column_measured = Some(((family.to_string(), size.to_bits()), width));
+                width
+            }
+        }
+    }
+
+    /// The whole characters a row of the text column holds at the
+    /// page's width, with no cap: what the "Text width" row counts its steps
+    /// from. A cap of that many characters leaves each row as it is, so
+    /// the part of a character the page has beside them is not counted.
+    /// Zero for a face that shapes nothing, where the row offers `max`
+    /// alone. `avail` is the page's width: a frame has it, and the
+    /// opening of the dialog asks `page_width`.
+    fn column_fits(&mut self, avail: f32) -> f32 {
+        let character = self.column_char();
+        if character <= 0.0 {
+            return 0.0;
+        }
+        let (_, width) = layout::column_geometry(true, self.cfg.gutter, None, avail);
+        (width / character).floor()
+    }
+
+    /// Keeps the layout's cap on the text column in step with the
+    /// "Text width" setting, the kind of the file, the editor of a
+    /// markdown file, the face and the zoom: the setting's characters
+    /// as pixels, where the cap applies (`column_capped`). The layout
+    /// is restarted only when the cap moves the text of a file of
+    /// lines, and the view keeps its place as it does at a new width of
+    /// the window. Called in each frame before a pass starts, and
+    /// `layout_begin` alone reads the cap: a pass has the cap of the
+    /// frame that starts it.
+    fn sync_column(&mut self, avail: f32) {
+        // With the setting at `max`, nothing is asked of the file.
+        let text_file = self.document.plain_file;
+        let wanted = match self.config.text_width {
+            Some(chars) if column_capped(self.markdown_source(), text_file, self.open_failed) => {
+                let character = self.column_char();
+                (character > 0.0).then_some(chars as f32 * character + layout::COLUMN_SLACK)
+            }
+            _ => None,
+        };
+        if wanted == self.cfg.column {
+            return;
+        }
+        let lines = paint::gutter::numbered(&self.document);
+        let gutter = self.cfg.gutter;
+        let geometry = |cap| layout::column_geometry(lines, gutter, cap, avail);
+        if geometry(wanted) != geometry(self.cfg.column) {
+            self.keep_view();
+            self.layout = None;
+            self.band = None;
+        }
+        self.cfg.column = wanted;
+    }
+
+    /// The measures the document on screen is laid out with
+    /// (`line_measures`).
+    fn wanted_measures(&self) -> metrics::Measures {
+        line_measures(&self.config, spaced_as(&self.document, self.open_failed))
+    }
+
+    /// Keeps the rows of the document in step with its spacing setting,
+    /// "Plain text spacing" or "Markdown spacing". A document gets its
+    /// measures where it takes the screen, so what this finds is a step
+    /// of the dialog's row. It is a zoom step for the view, by the
+    /// ratio of the two heights of a row: the caret's row keeps its
+    /// height on the screen in the editor, and the line or the block at
+    /// the top of the view stays there while reading. Called in each
+    /// frame before a pass starts, and `layout_begin` takes the
+    /// measures for the layout: a pass has those of the frame that
+    /// starts it.
+    ///
+    /// A step waits while the view is kept as a distance
+    /// (`View::step_waits`), and the answer is then true: the measures
+    /// stay as they are, the pass under way lands the distance, and
+    /// the frame after the landing makes the step (`redraw` asks for
+    /// it).
+    fn sync_measures(&mut self) -> bool {
+        let wanted = self.wanted_measures();
+        if wanted == self.cfg.measures {
+            return false;
+        }
+        if self.view.step_waits() {
+            return true;
+        }
+        if self.layout.is_some() {
+            let ratio = wanted.line / self.cfg.measures.line;
+            let (view, page) = self.page();
+            view.zoom_step(&page, ratio);
+            self.layout = None;
+            self.band = None;
+        }
+        self.cfg.measures = wanted;
+        false
+    }
+
     /// An edit schedules its count itself. Two edits inside one frame
     /// can hand the second text the first one's address, which the
     /// frame's own check would read as no change; and a count still out
     /// read the older text, so its figures are not for this page.
     fn count_after_edit(&mut self) {
-        if self.config.word_count {
+        if self.config.status_bar {
             self.count_asked += 1;
             self.count_at = Some(Instant::now() + wordcount::REST);
         }
     }
 
-    /// Schedules the corner count when what it was taken from changed:
+    /// Schedules the count when what it was taken from changed:
     /// the file, its text, the selection or the surface. The same file
     /// rests first and keeps its figures meanwhile. Another file's
     /// figures never stand over this one: they clear, and the count
     /// runs right after the frame, so the frame itself stays cheap.
     fn watch_count(&mut self) {
-        if !self.config.word_count {
+        if !self.config.status_bar {
             return;
         }
         let source = (
@@ -3624,7 +4472,7 @@ impl App {
             });
     }
 
-    /// The work that runs in the background, for the corner's dot.
+    /// The work that runs in the background, for the busy sign.
     fn work(&self) -> busy::Work {
         busy::Work {
             parse: self.parse_pending,
@@ -3632,7 +4480,7 @@ impl App {
             // A key cancels the sweep and the loop's next turn starts
             // it again: the coloring it owes is work between the two.
             // This holds while `REHIGHLIGHT_REST` is shorter than the
-            // dot's delay: a longer rest would light the dot after a
+            // sign's delay: a longer rest would light the sign after a
             // key in a small file, with nothing running.
             coloring: self.highlighter.is_running() || self.rehighlight_at.is_some(),
             count: Arc::strong_count(&self.count_live) > 1,
@@ -3640,10 +4488,10 @@ impl App {
         }
     }
 
-    /// What the corner counts. Books, comics, the welcome page, the
+    /// What the status bar counts. Books, comics, the welcome page, the
     /// help page and an open error's message get no count.
     fn count_job(&self) -> Option<count::Job> {
-        if !self.config.word_count || self.help_stash.is_some() || self.open_failed {
+        if !self.config.status_bar || self.help_stash.is_some() || self.open_failed {
             return None;
         }
         let kind = load::detect(self.path.as_ref()?);
@@ -3664,7 +4512,7 @@ impl App {
     /// another file has overtaken is dropped.
     fn fold_count(&mut self) {
         while let Ok((asked, line)) = self.count_inbox.1.try_recv() {
-            if asked == self.count_asked && self.config.word_count {
+            if asked == self.count_asked && self.config.status_bar {
                 self.count_line = line;
                 self.request_redraw();
             }
@@ -3715,7 +4563,7 @@ impl App {
             return false;
         };
         if !self.edits_unsaved() && on_disk {
-            self.show_notice("No unsaved changes");
+            self.show_notice(Info, "No unsaved changes");
             return true;
         }
         let back = self.file_deleted;
@@ -3731,11 +4579,11 @@ impl App {
                 } else {
                     format!("Saved, {lines} lines changed")
                 };
-                self.show_notice(&receipt);
+                self.show_notice(Done, &receipt);
                 true
             }
             Err(err) => {
-                self.show_notice(&format!("Save failed: {err}"));
+                self.show_notice(Failed, &format!("Save failed: {err}"));
                 false
             }
         }
@@ -3759,6 +4607,11 @@ impl App {
         self.refresh_parked_page();
         self.note_disk_state();
         self.refresh_title();
+        // The status bar shows the dot of modified and the size of the
+        // file, so a save needs a frame. A save after a pause comes
+        // from `about_to_wait` with none, and in a window in the
+        // background no caret blinks.
+        self.request_redraw();
         Ok(())
     }
 
@@ -3811,7 +4664,7 @@ impl App {
             }
             Verdict::Write => {
                 if let Err(err) = self.write_edits(&path) {
-                    self.show_notice(&format!("Autosave failed: {err}"));
+                    self.show_notice(Failed, &format!("Autosave failed: {err}"));
                 }
             }
         }
@@ -3831,11 +4684,14 @@ impl App {
     fn tell_disk_conflict(&mut self) {
         self.disk_conflict = true;
         let autosaving = self.config.save_on_focus_loss || self.config.save_after_pause > 0;
-        self.show_notice(if autosaving {
-            "The file changed on disk, autosave waits for your Ctrl+S"
-        } else {
-            "The file changed on disk"
-        });
+        self.show_notice(
+            Info,
+            if autosaving {
+                "The file changed on disk, autosave waits for your Ctrl+S"
+            } else {
+                "The file changed on disk"
+            },
+        );
     }
 
     /// Ctrl+Shift+S: the current text written to a chosen path, which
@@ -3853,9 +4709,12 @@ impl App {
         }
         if self.ledger.is_none() {
             if self.document.book_id.is_some() {
-                self.show_notice("A book cannot be saved as a text file");
+                self.show_notice(Failed, "A book cannot be saved as a text file");
             } else if self.path.is_some() {
-                self.show_notice("This file did not read cleanly, so Oryx will not write it back");
+                self.show_notice(
+                    Failed,
+                    "This file did not read cleanly, so Oryx will not write it back",
+                );
             }
             return false;
         }
@@ -3942,11 +4801,11 @@ impl App {
                 // A file the app itself created or named is one the
                 // standing index has never walked.
                 self.workspace.refresh();
-                self.show_notice("Saved");
+                self.show_notice(Done, "Saved");
                 true
             }
             Err(err) => {
-                self.show_notice(&format!("Save as failed: {err}"));
+                self.show_notice(Failed, &format!("Save as failed: {err}"));
                 false
             }
         }
@@ -3979,7 +4838,7 @@ impl App {
     /// sidebar on its folder. False when the file could not be written.
     fn create_new_file(&mut self, target: PathBuf) -> bool {
         if let Err(err) = save::write_atomic(&target, b"") {
-            self.show_notice(&format!("Could not create the file: {err}"));
+            self.show_notice(Failed, &format!("Could not create the file: {err}"));
             return false;
         }
         self.open_file(&target, true);
@@ -4018,7 +4877,7 @@ impl App {
     /// was typed.
     fn open_piped(&mut self, bytes: &[u8], kind: Option<&str>) {
         let Some(root) = notes_root() else {
-            self.show_notice("No folder for the piped text");
+            self.show_notice(Failed, "No folder for the piped text");
             return;
         };
         let seat = match self.note_seat.take() {
@@ -4028,7 +4887,7 @@ impl App {
         let seat = match seat {
             Ok(seat) => seat,
             Err(err) => {
-                self.show_notice(&format!("Could not keep the piped text: {err}"));
+                self.show_notice(Failed, &format!("Could not keep the piped text: {err}"));
                 return;
             }
         };
@@ -4038,7 +4897,7 @@ impl App {
         let path = seat.file(&load::piped_name(kind, &head));
         self.note_seat = Some(seat);
         if let Err(err) = save::write_atomic(&path, bytes) {
-            self.show_notice(&format!("Could not keep the piped text: {err}"));
+            self.show_notice(Failed, &format!("Could not keep the piped text: {err}"));
             return;
         }
         self.note_from = std::env::current_dir().ok();
@@ -4069,7 +4928,7 @@ impl App {
     fn open_note(&mut self) {
         self.close_path_ask();
         let Some(root) = notes_root() else {
-            self.show_notice("No folder for a note");
+            self.show_notice(Failed, "No folder for a note");
             return;
         };
         let seat = match self.note_seat.take() {
@@ -4083,12 +4942,12 @@ impl App {
                 path
             }
             Err(err) => {
-                self.show_notice(&format!("Could not create the note: {err}"));
+                self.show_notice(Failed, &format!("Could not create the note: {err}"));
                 return;
             }
         };
         if let Err(err) = save::write_atomic(&path, b"") {
-            self.show_notice(&format!("Could not create the note: {err}"));
+            self.show_notice(Failed, &format!("Could not create the note: {err}"));
             return;
         }
         if !self.on_note() {
@@ -4162,7 +5021,7 @@ impl App {
             Err(err) => {
                 if !self.note_copy_failed {
                     self.note_copy_failed = true;
-                    self.show_notice(&format!("Could not keep a copy of the note: {err}"));
+                    self.show_notice(Failed, &format!("Could not keep a copy of the note: {err}"));
                 }
                 false
             }
@@ -4232,7 +5091,7 @@ impl App {
         // stays for the next launch to offer again.
         if self.copy_note() {
             leftover.discard();
-            self.show_notice("Note recovered");
+            self.show_notice(Done, "Note recovered");
         }
     }
 
@@ -4247,11 +5106,11 @@ impl App {
             .and_then(|g| g.window.outer_position().ok())
             .map(|p| beside_step((p.x, p.y)));
         let Some(exe) = own_executable() else {
-            self.show_notice("Cannot open a second window: no program path");
+            self.show_notice(Failed, "Cannot open a second window: no program path");
             return;
         };
         if let Err(err) = start_second(&exe, recover_args(&folder, at)) {
-            self.show_notice(&format!("Cannot open a second window: {err}"));
+            self.show_notice(Failed, &format!("Cannot open a second window: {err}"));
         }
     }
 
@@ -4355,11 +5214,11 @@ impl App {
             .and_then(|g| g.window.outer_position().ok())
             .map(|p| beside_step((p.x, p.y)));
         let Some(exe) = own_executable() else {
-            self.show_notice("Cannot open a second window: no program path");
+            self.show_notice(Failed, "Cannot open a second window: no program path");
             return;
         };
         if let Err(err) = start_second(&exe, beside_args(path, at)) {
-            self.show_notice(&format!("Cannot open a second window: {err}"));
+            self.show_notice(Failed, &format!("Cannot open a second window: {err}"));
         }
     }
 
@@ -4379,9 +5238,9 @@ impl App {
         if self.writable() {
             let folder = path.parent().is_some_and(Path::is_dir);
             self.refresh_title();
-            self.show_notice(deleted_notice(folder));
+            self.show_notice(Info, deleted_notice(folder));
         } else {
-            self.show_notice("The file was deleted on disk");
+            self.show_notice(Info, "The file was deleted on disk");
         }
     }
 
@@ -4578,7 +5437,7 @@ impl App {
         exact0: usize,
         old: &std::ops::Range<usize>,
         new: &std::ops::Range<usize>,
-    ) -> bool {
+    ) -> oryx::style::seams::KeyColors {
         let source = Arc::clone(&self.document.source);
         let Some(BlockKind::CodeBlock {
             language,
@@ -4587,7 +5446,10 @@ impl App {
             exact,
         }) = self.document.blocks.first_mut().map(|b| &mut b.kind)
         else {
-            return false;
+            return oryx::style::seams::KeyColors {
+                owed: false,
+                above: new.start..new.start,
+            };
         };
         self.seams.entry(0).or_default().on_key(
             &source,
@@ -4743,7 +5605,7 @@ impl App {
         if !outdent && self.markdown_source() {
             let (start, end) = self.line_span();
             if let Some(refusal) = edit::manners::nest_refusal(&self.document.source, start, end) {
-                self.show_notice(refusal.message());
+                self.show_notice(Failed, refusal.message());
                 return;
             }
         }
@@ -4811,7 +5673,7 @@ impl App {
         // A step over a closing mark changes no text: the caret moves,
         // and the file is as clean, the undo history as long, as before.
         if edit.replace.is_empty() && edit.text.is_empty() {
-            self.place_caret_at(edit.caret);
+            self.place_caret_at(edit.caret, By::Key);
             return;
         }
         self.type_edit_at(edit.replace, &edit.text, Kind::Structural, edit.caret);
@@ -5032,7 +5894,7 @@ impl App {
             text: joined,
             pieces,
         };
-        if !self.apply_edit(&step) {
+        if !self.apply_edit(&step, caret_after) {
             return;
         }
         if let Some(hist) = self.undo.as_mut() {
@@ -5112,10 +5974,11 @@ impl App {
     }
 
     /// Seats the caret at an offset, blink restarted, view snapped.
-    fn place_caret_at(&mut self, offset: usize) {
+    /// `by` says what put it there (`show_caret`).
+    fn place_caret_at(&mut self, offset: usize, by: By) {
         self.caret = Some(Caret::at(offset));
         self.wake_caret();
-        self.show_caret();
+        self.show_caret(by);
         self.request_redraw();
     }
 
@@ -5123,6 +5986,7 @@ impl App {
     /// otherwise collapsing it, plain Left and Right to its edges the
     /// way every editor does.
     fn move_caret(&mut self, motion: Motion, shift: bool) {
+        self.reader_scrolls();
         if shift {
             let anchor = self
                 .selection_anchor_offset()
@@ -5146,8 +6010,8 @@ impl App {
             self.sel_anchor = None;
             self.band = None;
             match motion {
-                Motion::Left => self.place_caret_at(range.start),
-                Motion::Right => self.place_caret_at(range.end),
+                Motion::Left => self.place_caret_at(range.start, By::Key),
+                Motion::Right => self.place_caret_at(range.end, By::Key),
                 _ => self.step_caret(motion),
             }
         } else {
@@ -5155,11 +6019,13 @@ impl App {
         }
     }
 
-    /// After a mouse selection, the caret takes the active end.
+    /// After a mouse selection, the caret takes the active end. The
+    /// mouse moves no view in typewriter mode: the view makes the
+    /// smallest move that shows the caret, as with the mode off.
     fn caret_to_selection_edge(&mut self) {
         if let Some(sel) = self.selection {
             if let Some(off) = caret::model_offset(&self.document, &sel.end) {
-                self.place_caret_at(off);
+                self.place_caret_at(off, By::Mouse);
             }
         }
     }
@@ -5248,17 +6114,20 @@ impl App {
         // that puts only a JPEG there gives nothing here, and the reader
         // is told rather than left with a key that did nothing.
         let Some(picture) = self.clipboard.as_mut().and_then(|c| c.get_image().ok()) else {
-            self.show_notice("The clipboard holds no text and no picture Oryx can paste");
+            self.show_notice(
+                Failed,
+                "The clipboard holds no text and no picture Oryx can paste",
+            );
             return;
         };
         if !self.markdown_source() {
-            self.show_notice("A picture pastes into a markdown file");
+            self.show_notice(Failed, "A picture pastes into a markdown file");
             return;
         }
         let Some(file) = self.pictures_home() else {
             return;
         };
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M").to_string();
+        let stamp = edit::attach::stamp(std::time::SystemTime::now());
         let saved = edit::attach::save_pasted(
             &file,
             &stamp,
@@ -5272,7 +6141,7 @@ impl App {
                 self.link_picture(&saved.relative, true);
                 // A paste writes a file the reader did not name, and a
                 // reduced one has lost pixels for good: both are said.
-                self.show_notice(&match saved.resized {
+                self.show_notice(Done, &match saved.resized {
                     Some((_, to)) => format!(
                         "Oryx made the picture smaller ({}x{}). Ctrl+Shift+V pastes it without resizing.",
                         to.0, to.1
@@ -5280,7 +6149,9 @@ impl App {
                     None => format!("Picture saved as {}", saved.relative.display()),
                 });
             }
-            Err(err) => self.show_notice(&format!("Oryx could not save the picture: {err}")),
+            Err(err) => {
+                self.show_notice(Failed, &format!("Oryx could not save the picture: {err}"))
+            }
         }
     }
 
@@ -5296,13 +6167,15 @@ impl App {
             Ok(saved) => {
                 self.link_picture(&saved.relative, false);
                 if let Some((_, to)) = saved.resized {
-                    self.show_notice(&format!(
+                    self.show_notice(Done, &format!(
                         "Oryx saved a smaller copy ({}x{}) in images. The source file was not changed.",
                         to.0, to.1
                     ));
                 }
             }
-            Err(err) => self.show_notice(&format!("Oryx could not copy the picture: {err}")),
+            Err(err) => {
+                self.show_notice(Failed, &format!("Oryx could not copy the picture: {err}"))
+            }
         }
     }
 
@@ -5312,6 +6185,7 @@ impl App {
     fn pictures_home(&mut self) -> Option<PathBuf> {
         if self.unnamed() {
             self.show_notice(
+                Failed,
                 "Save this file first with Ctrl+S, so Oryx knows where to keep its pictures.",
             );
             return None;
@@ -5339,13 +6213,15 @@ impl App {
     /// A click while editing places the caret at the character.
     fn place_caret(&mut self) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.view_y()) + self.view.scroll_y;
+        let y = DocY::from(self.pointer_y()) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
         if let Some(placed) = caret::place(lay, &self.document, &mut self.fonts, x, y) {
             self.caret = Some(placed);
             self.view.caret_clicked();
+            // Focus mode lights the clicked row.
+            self.focus_back();
             if self.selection.take().is_some() {
                 self.band = None;
             }
@@ -5368,7 +6244,7 @@ impl App {
     /// on the layout as ever.
     fn press_on_picture(&mut self) -> bool {
         let x = self.cursor.x as f32 - self.inset();
-        let y = self.view_y();
+        let y = self.pointer_y();
         let painted = self.preview.as_ref().and_then(|frame| frame.painted);
         let reads = {
             let (view, page) = self.page();
@@ -5395,6 +6271,7 @@ impl App {
                 self.document.source.len()
             );
             self.caret = Some(placed);
+            self.focus_back();
             let (view, mut page) = self.page();
             view.caret_clicked_on_picture(&mut page, mark);
             if self.selection.take().is_some() {
@@ -5405,6 +6282,20 @@ impl App {
             self.wake_caret();
             self.request_redraw();
         }
+        true
+    }
+
+    /// A press on a page that is read while the frame shows the
+    /// picture of a place (`page_pictured`). The layout holds another
+    /// place of the page under the pointer, so the press is read on
+    /// nothing: it starts no selection, joins no chain of clicks, and
+    /// its release follows no link. Answers false when the frame is
+    /// the layout's.
+    fn press_on_page_picture(&mut self) -> bool {
+        if !self.page_pictured() {
+            return false;
+        }
+        self.last_click = None;
         true
     }
 
@@ -5542,7 +6433,6 @@ impl App {
 
     fn close_path_ask(&mut self) {
         if self.path_ask.take().is_some() {
-            self.pending_export = None;
             self.search_mouse = false;
             self.request_redraw();
         }
@@ -5667,20 +6557,23 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.show_notice(&format!("{name} exists. Press Enter again to replace it"));
+                self.show_notice(
+                    Info,
+                    &format!("{name} exists. Press Enter again to replace it"),
+                );
             }
             pathfield::Verdict::Go(path) => match ask {
                 Ask::Open => {
                     if path.is_dir() {
-                        self.show_notice("This path is a folder: add the file's name");
+                        self.show_notice(Failed, "This path is a folder: add the file's name");
                         return;
                     }
                     if !path.exists() {
-                        self.show_notice("Nothing is at this path");
+                        self.show_notice(Failed, "Nothing is at this path");
                         return;
                     }
                     if load::not_a_file(&path) {
-                        self.show_notice("This path is not a file");
+                        self.show_notice(Failed, "This path is not a file");
                         return;
                     }
                     self.close_path_ask();
@@ -5707,11 +6600,8 @@ impl App {
                     }
                 }
                 Ask::Export => {
-                    let settings = self.pending_export.take();
                     self.close_path_ask();
-                    if let Some(settings) = settings {
-                        self.export_to(settings, path);
-                    }
+                    self.export_to(path);
                 }
             },
         }
@@ -5761,6 +6651,7 @@ impl App {
                 let target = self.goto.as_ref().and_then(GotoState::target);
                 self.close_goto();
                 if let Some(target) = target {
+                    self.reader_scrolls();
                     self.go_to(target);
                 }
                 true
@@ -5833,6 +6724,7 @@ impl App {
             self.sel_anchor = None;
             self.band = None;
             self.caret = Some(Caret::at(offset));
+            self.focus_back();
             self.wake_caret();
         } else {
             // The editor opened after the jump puts its caret on the
@@ -5864,7 +6756,8 @@ impl App {
                 return;
             }
         }
-        self.seat_editor_on(Place::centered(offset, self.viewport_h(), self.row_h()));
+        let place = self.page().1.jump_place(offset);
+        self.seat_editor_on(place);
         self.request_redraw();
     }
 
@@ -5934,6 +6827,7 @@ impl App {
     fn apply_replacements(
         &mut self,
         edits: Vec<(std::ops::Range<usize>, String)>,
+        next: bool,
     ) -> Option<usize> {
         let count = edits.len();
         let source = self.document.source.clone();
@@ -5948,14 +6842,17 @@ impl App {
             text,
             pieces: edits,
         };
-        if self.apply_edit(&step) {
+        if self.apply_edit(&step, after) {
             if let Some(hist) = self.undo.as_mut() {
                 hist.record_each(&source, &step.pieces, (caret_before, after), Instant::now());
             }
             self.seat_caret_after_edit(after);
         }
         if let Some(state) = self.search.as_mut() {
-            state.seek = Some(after);
+            state.seek = Some(search::Seek {
+                offset: after,
+                next,
+            });
             state.doc_intent = true;
         }
         self.request_redraw();
@@ -5966,7 +6863,10 @@ impl App {
     /// after the splice.
     fn replace_current(&mut self) {
         if let Some(edits) = self.replacement_edits(false) {
-            self.apply_replacements(edits);
+            // The view goes on to the next match: the reader's act, as
+            // a step of the search is.
+            self.reader_scrolls();
+            self.apply_replacements(edits, true);
         }
     }
 
@@ -5975,8 +6875,8 @@ impl App {
     /// corner notice.
     fn replace_all(&mut self) {
         if let Some(edits) = self.replacement_edits(true) {
-            if let Some(count) = self.apply_replacements(edits) {
-                self.show_notice(&format!("{count} replaced"));
+            if let Some(count) = self.apply_replacements(edits, false) {
+                self.show_notice(Done, &format!("{count} replaced"));
             }
         }
     }
@@ -6044,9 +6944,8 @@ impl App {
 
     /// Window width in logical units, the space bar geometry lives in.
     fn logical_width(&self) -> Option<f32> {
-        self.gfx
-            .as_ref()
-            .map(|g| g.window.inner_size().width as f32 / self.scale)
+        self.window_size()
+            .map(|size| size.width as f32 / self.scale)
     }
 
     /// Moves to the neighboring match; with the bar closed, reopens it.
@@ -6060,21 +6959,24 @@ impl App {
             return;
         }
         state.current = search::step(state.current, state.matches.len(), forward);
-        let block = state.matches[state.current].ordered().0.block;
+        let found = state.matches[state.current];
         // The first hit taken leaves the place the search began at; the
         // hits after it are steps of the search, not places.
         if let Some(origin) = self.search_origin.take() {
             self.history.jump(origin);
         }
         self.band = None;
-        if self.document.reveal(block) {
-            // The match sits inside a folded details group: open the
-            // chain, restart the pass, and let the settle path center it
-            // once the region is placed.
+        if self.document.reveal(found.ordered().0.block) {
+            // The match is inside a closed details group, which opens.
+            // The view lands on it once the new pass places it, as a
+            // link into a closed group does.
+            self.reader_scrolls();
             if let Some(state) = self.search.as_mut() {
                 state.settle = true;
             }
+            let place = match_place(&self.document, &found, self.viewport_h(), self.row_h());
             self.restart_layout();
+            self.view.land_at(place);
         } else {
             // A step of the search is the reader's movement, whether
             // or not the match is already in view. A match that the
@@ -6251,10 +7153,11 @@ impl App {
     /// the reading position: the current match becomes the first at or
     /// below the viewport top. Runs inside redraw once layout exists, so
     /// query edits and relayouts from zoom, resize, or reload all land
-    /// here.
-    fn sync_search(&mut self) {
+    /// here. True when the current match is the one after a replace of
+    /// one match (`search::Seek::next`).
+    fn sync_search(&mut self) -> bool {
         if !self.search.as_ref().is_some_and(|s| s.stale) {
-            return;
+            return false;
         }
         // The picture of the wait says where the last view starts
         // while the end of the text waits.
@@ -6265,7 +7168,7 @@ impl App {
         };
         self.preview = picture;
         let Some(lay) = self.layout.as_ref() else {
-            return;
+            return false;
         };
         let scroll = self.view.scroll_y;
         let state = self.search.as_mut().expect("search open");
@@ -6282,7 +7185,10 @@ impl App {
         // A query the reader typed while a request waits for the layout
         // is looked for from the place that request names: the view has
         // not moved yet. The place of a replace comes first.
-        let seek = state.seek.take().or(waiting.filter(|_| asked));
+        let replaced = state.seek.take();
+        let seek = replaced
+            .map(|seek| seek.offset)
+            .or(waiting.filter(|_| asked));
         // When the recompute yields the same match (a recolor or layout
         // growth went stale, not the text or the query), the current one
         // keeps its identity and the view stays put. Otherwise a replace
@@ -6296,42 +7202,18 @@ impl App {
             state.current = index;
         } else {
             let document = &self.document;
-            // The first match at the view's top or below it. In a file
-            // that is one code block the tops never decrease down the
-            // matches, so a binary search finds it; a page's matches
-            // (two cells of a table row) need each top.
-            let below = |matches: &[Selection]| {
-                if search::sole_code_block(document) {
-                    let found = selection::first_match_from(lay, document, matches, scroll);
-                    debug_assert_eq!(
-                        found,
-                        selection::match_tops(lay, document, matches)
-                            .iter()
-                            .position(|top| *top >= scroll)
-                    );
-                    found
-                } else {
-                    selection::match_tops(lay, document, matches)
-                        .iter()
-                        .position(|top| *top >= scroll)
-                }
-            };
             state.current = match seek {
-                Some(offset) => state
-                    .matches
-                    .iter()
-                    .position(|sel| {
-                        caret::model_offset(document, &sel.ordered().0)
-                            .is_some_and(|at| at >= offset)
-                    })
-                    .unwrap_or(0),
-                None => below(&state.matches).unwrap_or(0),
+                Some(offset) => {
+                    search::first_from_offset(lay, document, &state.matches, offset).unwrap_or(0)
+                }
+                None => search::first_from_view(lay, document, &state.matches, scroll).unwrap_or(0),
             };
             // A query the reader typed is a movement of theirs, as a
             // step of the search is (`View::show_match`).
             self.scroll_match_into_view(asked);
         }
         self.refresh_search_rects();
+        replaced.is_some_and(|seek| seek.next)
     }
 
     /// Recomputes the highlight rects for the matches inside the band
@@ -6440,10 +7322,13 @@ impl App {
     /// the layout does not hold is placed by the block table, and
     /// `settle_search_anchor` centers it once its rows are drawn.
     fn scroll_match_into_view(&mut self, asked: bool) {
+        if asked {
+            self.reader_scrolls();
+        }
         let Some((top, size, exact)) = self.match_top() else {
             return;
         };
-        let line_h = metrics::LINE_HEIGHT * size;
+        let line_h = self.cfg.measures.row(size);
         let (view, page) = self.page();
         if !view.show_match(&page, top, line_h, asked) {
             return;
@@ -6488,10 +7373,23 @@ impl App {
             return;
         };
         let Some((top, size)) = selection::match_anchor(lay, &self.document, m) else {
+            // The rows of the match are drawn once the view is at it.
+            // With nothing that waits and the view elsewhere, the reader
+            // has moved on, and the match is not to pull the view back
+            // when they come near it.
+            let pos = m.ordered().0;
+            let near = lay
+                .approx_top_at(pos.block, pos.span, pos.byte)
+                .is_some_and(|top| {
+                    (top - self.view.scroll_y).abs() <= DocY::from(self.viewport_h())
+                });
+            if !near && !self.view.waits() {
+                self.search.as_mut().expect("search open").settle = false;
+            }
             return;
         };
         self.search.as_mut().expect("search open").settle = false;
-        let line_h = metrics::LINE_HEIGHT * size;
+        let line_h = self.cfg.measures.row(size);
         let vh = self.viewport_h();
         if top < self.view.scroll_y
             || top + DocY::from(line_h) > self.view.scroll_y + DocY::from(vh)
@@ -6507,8 +7405,8 @@ impl App {
     /// ends.
     fn thumb(&mut self) -> Option<(f32, f32)> {
         let vh = self.viewport_h();
-        let (y, height) =
-            scrollbar::thumb(self.doc_height(), vh, self.view.scroll_y, vh, self.scale)?;
+        let limit = self.scroll_limit(vh);
+        let (y, height) = scrollbar::thumb(limit, vh, self.view.scroll_y, vh, self.scale)?;
         match self.measured_share() {
             Some(share) => Some((share * (vh - height).max(0.0), height)),
             None => Some((y, height)),
@@ -6540,9 +7438,7 @@ impl App {
     }
 
     fn drag_to(&mut self, cursor_y: f32) {
-        // The thumb's y is counted from under the strip, as the pointer
-        // that grabbed it is read.
-        let cursor_y = cursor_y - self.top_px() as f32;
+        self.reader_scrolls();
         let (Some(Drag::Scrollbar(grab)), Some((_, thumb_h))) = (self.drag, self.thumb()) else {
             return;
         };
@@ -6567,8 +7463,8 @@ impl App {
             self.request_redraw();
             return;
         }
-        let target =
-            scrollbar::scroll_for_thumb(cursor_y - grab, thumb_h, vh, self.doc_height(), vh);
+        let limit = self.scroll_limit(vh);
+        let target = scrollbar::scroll_for_thumb(cursor_y - grab, thumb_h, vh, limit, vh);
         let (view, page) = self.page();
         view.jump_to(&page, target);
         self.after_scroll();
@@ -6604,7 +7500,7 @@ impl App {
     /// a following cursor move does not re-extend character-wise.
     fn select_unit(&mut self, paragraph: bool) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.view_y()) + self.view.scroll_y;
+        let y = DocY::from(self.pointer_y()) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6643,7 +7539,7 @@ impl App {
     /// selection.
     fn begin_selection(&mut self) {
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.view_y()) + self.view.scroll_y;
+        let y = DocY::from(self.pointer_y()) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6666,8 +7562,10 @@ impl App {
             return;
         };
         let x = self.cursor.x as f32 - self.inset();
-        let y =
-            DocY::from(scroll::edge_clamp(self.view_y(), self.viewport_h())) + self.view.scroll_y;
+        let y = DocY::from(scroll::edge_clamp(
+            self.cursor.y as f32 - self.page_top(),
+            self.viewport_h(),
+        )) + self.view.scroll_y;
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -6678,6 +7576,11 @@ impl App {
         if self.selection != Some(sel) {
             self.selection = Some(sel);
             self.band = None;
+            // A selection made with the mouse: focus mode shows the
+            // page in full color while the hand looks for its end.
+            if !sel.is_empty() {
+                self.focus_lift();
+            }
             if let Some(gfx) = self.gfx.as_ref() {
                 gfx.window.request_redraw();
             }
@@ -6761,9 +7664,16 @@ impl App {
             Release::Click => {
                 self.sel_anchor = None;
                 self.selection = None;
+                // Focus mode: a drag that came back to its press and
+                // selected nothing is a click, which lights the line of
+                // the caret it placed.
+                if self.mode == edit::Mode::Edit {
+                    self.focus_back();
+                }
                 // While editing, a click already placed the caret; a link
-                // never follows.
-                if self.mode == edit::Mode::Read {
+                // never follows. Nor does it under the picture of a
+                // place, for a press made before the picture showed.
+                if self.mode == edit::Mode::Read && !self.page_pictured() {
                     self.link_press();
                 }
             }
@@ -6805,7 +7715,11 @@ impl App {
             self.close_search();
             self.close_goto();
             self.close_path_ask();
-            if self.sidebar_edge_press() || self.sidebar_search_field_press() {
+            if self.over_status_bar() {
+                // The status bar takes no click, and a press on it
+                // reaches nothing of the sidebar or of the page under
+                // it.
+            } else if self.sidebar_edge_press() || self.sidebar_search_field_press() {
             } else if (self.cursor.x as f32) < self.inset() && self.sidebar.is_some() {
                 let (x, y) = self.ui_cursor();
                 self.sidebar_click(x, y);
@@ -6824,8 +7738,11 @@ impl App {
                 // While the view asks for the picture of the wait, a
                 // press is read on what the frame shows, before any
                 // reading of the layout.
-                let on_picture =
-                    self.drag.is_none() && self.mode == edit::Mode::Edit && self.press_on_picture();
+                let on_picture = self.drag.is_none()
+                    && match self.mode {
+                        edit::Mode::Edit => self.press_on_picture(),
+                        edit::Mode::Read => self.press_on_page_picture(),
+                    };
                 let taken = on_picture
                     || (self.drag.is_none() && self.modifiers.shift_key() && self.shift_press());
                 if taken {
@@ -6919,14 +7836,12 @@ impl App {
         match act {
             touch::Act::None => {}
             touch::Act::PanStart => {
-                let start_x = self.touch.start().map_or(x, |(sx, _)| sx);
-                self.pan_target = if self.overlay.is_some() {
-                    PanTarget::Overlay
-                } else if self.sidebar.is_some() && start_x < self.inset() {
-                    PanTarget::Sidebar
-                } else {
-                    PanTarget::Document
-                };
+                let (start_x, start_y) = self.touch.start().unwrap_or((x, y));
+                self.pan_target = pan_target(
+                    self.overlay.is_some(),
+                    self.on_status_bar(f64::from(start_y)),
+                    self.sidebar.is_some() && start_x < self.inset(),
+                );
                 // The pre-slop tail of the gesture may have pressed the
                 // emulated mouse button; a swipe selects nothing, and the
                 // button counts as up, its release being muted.
@@ -6937,7 +7852,7 @@ impl App {
                 match self.pan_target {
                     PanTarget::Sidebar => self.move_ownership(PaneAct::WheelSidebar),
                     PanTarget::Document => self.move_ownership(PaneAct::WheelDocument),
-                    PanTarget::Overlay => {}
+                    PanTarget::Overlay | PanTarget::Nothing => {}
                 }
             }
             touch::Act::Pan { dy } => match self.pan_target {
@@ -6956,6 +7871,7 @@ impl App {
                         self.overlay_result(result);
                     }
                 }
+                PanTarget::Nothing => {}
             },
             touch::Act::Tap { x, y } => {
                 // Windows emulates a mouse click for every tap;
@@ -7321,6 +8237,18 @@ impl App {
             }
             return;
         }
+        // The picture of a place holds copies of its blocks: a color
+        // for one of them makes it stale, and the next frame builds it
+        // again.
+        let pictured = self.page_picture.as_ref().is_some_and(|kept| {
+            arrivals
+                .iter()
+                .any(|arrival| kept.blocks.binary_search(&arrival.block).is_ok())
+        });
+        if pictured {
+            self.page_picture = None;
+            self.request_redraw();
+        }
         // The lines each arrival draws otherwise, read before its fold:
         // only those are shaped again.
         let mut changed: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
@@ -7404,8 +8332,7 @@ impl App {
                     state.stale = true;
                 }
                 self.occurrences_moved();
-                self.band = None;
-                self.pending_band_for = None;
+                self.recolor_band(&patches);
             }
         }
         // Seeded jobs cloned the model before the fold; the reseed reads
@@ -7416,14 +8343,48 @@ impl App {
         self.request_redraw();
     }
 
+    /// After a recolor, which moves no row: the band keeps its place,
+    /// and the rows of the recolored lines are painted into it at the
+    /// next frame. The band is dropped when a line has no rows to name,
+    /// and when the rows are taller than the view, where a whole paint
+    /// costs no more.
+    fn recolor_band(&mut self, patches: &[(usize, std::ops::Range<usize>)]) {
+        let lines_of = |block: usize| match self.document.blocks.get(block).map(|b| &b.kind) {
+            Some(BlockKind::CodeBlock { lines, .. }) => lines.len(),
+            _ => 0,
+        };
+        let rows: Option<Vec<std::ops::Range<DocY>>> = match (&self.band, &self.layout) {
+            (Some(_), Some(lay)) => patches
+                .iter()
+                .map(|(block, lines)| lay.code_rows(*block, lines.clone(), lines_of(*block)))
+                .collect(),
+            _ => None,
+        };
+        let limit = DocY::from(self.viewport_h());
+        match rows {
+            Some(rows) if rows.iter().map(|r| r.end - r.start).sum::<DocY>() <= limit => {
+                self.band_rows.extend(rows);
+            }
+            _ => {
+                self.band = None;
+                self.band_rows.clear();
+                self.pending_band_for = None;
+            }
+        }
+    }
+
     fn request_redraw(&self) {
         if let Some(gfx) = self.gfx.as_ref() {
             gfx.window.request_redraw();
         }
     }
 
-    /// Opens the theme browser, or closes the active overlay.
+    /// Opens the theme browser, or closes the active overlay. Nothing
+    /// while a PDF is written (`export_runs`).
     fn toggle_theme_browser(&mut self) {
+        if self.export_runs() {
+            return;
+        }
         if self.overlay.is_some() {
             self.overlay_result(OverlayResult::Close);
         } else {
@@ -7437,11 +8398,27 @@ impl App {
         }
     }
 
-    /// Opens the settings dialog, or closes the active overlay.
+    /// Whether a PDF is being written. The overlay is then the
+    /// export's progress, and closing it cancels the export: Escape
+    /// does, as the progress says. The chord of another dialog would
+    /// cancel it with no word, minutes into a long file.
+    fn export_runs(&self) -> bool {
+        self.export.is_some()
+    }
+
+    /// Opens the settings dialog, or closes the active overlay. Nothing
+    /// while a PDF is written (`export_runs`).
     fn toggle_settings(&mut self) {
+        if self.export_runs() {
+            return;
+        }
         if self.overlay.is_some() {
             self.overlay_result(OverlayResult::Close);
         } else {
+            // A window with no size offers `max` alone.
+            let fits = self
+                .page_width()
+                .map_or(0.0, |avail| self.column_fits(avail));
             self.overlay = Some(Box::new(Settings::new(
                 self.fonts.families(),
                 settings::Values {
@@ -7451,10 +8428,22 @@ impl App {
                     code_size: self.cfg.code_size,
                     ui_scale: self.config.ui_scale,
                     line_numbers: self.config.line_numbers,
-                    word_count: self.config.word_count,
+                    status_bar: self.config.status_bar,
                     input_method: self.config.input_method,
+                    copy_on_right_click: self.config.copy_on_right_click,
+                    typewriter_mode: self.config.typewriter_mode,
+                    focus_mode: self.config.focus_mode,
+                    focus_lines: self.config.focus_lines,
                     save_on_focus_loss: self.config.save_on_focus_loss,
                     save_after_pause: self.config.save_after_pause,
+                    markdown_spacing: self.config.markdown_spacing,
+                    code_text_spacing: self.config.code_text_spacing,
+                    text_width: self.config.text_width,
+                    front_matter: self.config.front_matter,
+                    theme: self.config.theme.clone(),
+                    pdf: self.config.export.clone(),
+                    theme_dirs: theme_dirs(),
+                    fits,
                 },
             )));
             self.request_redraw();
@@ -7492,9 +8481,8 @@ impl App {
     /// document under it.
     fn resize_sidebar(&mut self, want: f32) {
         let window_w = self
-            .gfx
-            .as_ref()
-            .map(|g| g.window.inner_size().width as f32 / self.scale)
+            .window_size()
+            .map(|size| size.width as f32 / self.scale)
             .unwrap_or(want + sidebar::MIN_WIDTH);
         let before = self.inset();
         if let Some(side) = self.sidebar.as_mut() {
@@ -7585,6 +8573,15 @@ impl App {
                 config::save(&self.config);
             }
             sidebar::SideClick::Thumb => self.drag = Some(Drag::SidebarThumb),
+            sidebar::SideClick::Show(place) => {
+                let dir = match place {
+                    sidebar::Place::Here => self.document_dir(),
+                    sidebar::Place::Home => config::home_dir(),
+                };
+                if let Some(dir) = dir {
+                    self.show_folder(&dir);
+                }
+            }
             sidebar::SideClick::None => {}
         }
         self.request_redraw();
@@ -7617,7 +8614,11 @@ impl App {
             sidebar::Tab::Files => side.move_selection(delta),
             sidebar::Tab::Outline => {
                 let list_h = side.list_h();
+                let before = self.outline.scroll;
                 self.outline.move_selection(delta, sidebar::ROW_H, list_h);
+                if self.outline.scroll != before {
+                    side.note_scroll();
+                }
             }
         }
         self.request_redraw();
@@ -7696,6 +8697,7 @@ impl App {
         };
         if target.file == self.path {
             self.history.step(forward, here);
+            self.reader_scrolls();
             self.land_on(&target);
             return;
         }
@@ -7723,6 +8725,7 @@ impl App {
             self.sel_anchor = None;
             self.band = None;
             self.caret = Some(Caret::at(offset));
+            self.focus_back();
             self.seat_editor_on(Place::returned(
                 offset, below, place.away, view_h, row_h, true,
             ));
@@ -7781,6 +8784,7 @@ impl App {
     /// Scrolls to a heading block: a placed anchor jumps now; a folded
     /// or unplaced one reveals and lands through the pending target.
     fn jump_to_heading(&mut self, block: usize) {
+        self.reader_scrolls();
         // While the source is on screen the outline still describes the
         // page parked behind it: the entry resolves against that model,
         // and the edits since the park place its offset in the current
@@ -7816,6 +8820,7 @@ impl App {
                 self.push_jump();
                 self.view.drop_waits();
                 self.caret = Some(Caret::at(offset));
+                self.focus_back();
                 self.seat_editor_on(Place::top(offset));
                 self.wake_caret();
             }
@@ -8070,11 +9075,16 @@ impl App {
         self.run_current_search();
     }
 
-    /// Moves the search results' selection.
+    /// Moves the search results' selection. A list that scrolled shows
+    /// the panel's bar, as a scroll of the tree does.
     fn search_move(&mut self, delta: i32) {
         if let Some(side) = self.sidebar.as_mut() {
             let list_h = side.list_h();
+            let before = side.search.scroll;
             side.search.move_selection(delta, list_h);
+            if side.search.scroll != before {
+                side.note_scroll();
+            }
         }
         self.request_redraw();
     }
@@ -8083,7 +9093,11 @@ impl App {
     fn search_page(&mut self, down: bool) {
         if let Some(side) = self.sidebar.as_mut() {
             let list_h = side.list_h();
+            let before = side.search.scroll;
             side.search.page(down, list_h);
+            if side.search.scroll != before {
+                side.note_scroll();
+            }
         }
         self.request_redraw();
     }
@@ -8153,7 +9167,7 @@ impl App {
                 Ok(edit::Mode::Edit) => self.enter_edit(),
                 Ok(edit::Mode::Read) => return,
                 Err(refusal) => {
-                    self.show_notice(refusal.message());
+                    self.show_notice(Failed, refusal.message());
                     return;
                 }
             }
@@ -8449,7 +9463,7 @@ impl App {
         if let Some(side) = self.sidebar.as_mut() {
             side.set_show_hidden(self.config.show_hidden);
         }
-        self.show_notice(hidden_notice(self.config.show_hidden));
+        self.show_notice(Info, hidden_notice(self.config.show_hidden));
         self.request_redraw();
     }
 
@@ -8485,9 +9499,8 @@ impl App {
             side.set_current(path);
         }
         let window_w = self
-            .gfx
-            .as_ref()
-            .map(|g| g.window.inner_size().width as f32 / self.scale)
+            .window_size()
+            .map(|size| size.width as f32 / self.scale)
             .unwrap_or(f32::MAX);
         side.set_width(self.config.sidebar_width, window_w);
         self.sidebar = Some(side);
@@ -8510,28 +9523,40 @@ impl App {
 
     /// Shows a folder in the sidebar, opening the panel when it is
     /// closed and re-rooting it when it is open; the folder is
-    /// remembered as where the reader is browsing.
+    /// remembered as where the reader is browsing. When the folder lists
+    /// the open file, its row takes the selection and comes into view,
+    /// in a folder shown already too: the icon of the open document's
+    /// folder brings the file back. The page is laid out again only when
+    /// the panel opens, which takes its width from the page: a panel
+    /// moved to another folder keeps its width.
     fn show_folder(&mut self, dir: &Path) {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         self.remember_dir(&dir);
-        match self.sidebar.as_mut() {
-            Some(side) if side.shows(&dir) => {}
+        let opened = match self.sidebar.as_mut() {
+            Some(side) if side.shows(&dir) => false,
             Some(side) => {
                 *side = side.moved_to(&dir);
                 if let Some(path) = &self.path {
                     side.set_current(path);
                 }
+                false
             }
             None => {
                 self.sidebar_at(&dir);
                 self.move_ownership(PaneAct::OpenSidebar);
                 self.save_sidebar_state();
+                true
             }
+        };
+        if let (Some(side), Some(_)) = (self.sidebar.as_mut(), self.path.as_ref()) {
+            side.reveal_current();
+        }
+        if opened {
+            self.keep_view();
+            self.layout = None;
+            self.band = None;
         }
         self.sync_search_root();
-        self.keep_view();
-        self.layout = None;
-        self.band = None;
         self.request_redraw();
     }
 
@@ -8668,6 +9693,9 @@ impl App {
         self.outline = OutlineTree::build(&self.document);
         self.note_disk_state();
         self.cfg.justify = justify_pref(&self.config, &self.document);
+        // The row height and the gaps follow the kind of document on
+        // screen, as they do when a file opens.
+        self.cfg.measures = self.wanted_measures();
         self.cfg.direction = DirectionMode::Auto;
         self.caret = None;
         self.selection = None;
@@ -8786,6 +9814,7 @@ impl App {
         self.sel_anchor = None;
         self.pending_recolor.clear();
         self.cfg.justify = justify_pref(&self.config, &self.document);
+        self.cfg.measures = self.wanted_measures();
         // Another window may have filed this book's place since this one
         // read the list.
         if self.document.book_id.is_some() {
@@ -8915,7 +9944,10 @@ impl App {
         // the layout is still the reader's, a go to line typed while
         // the page was parsed among them, and so are the steps of the
         // history, places of this file and of the ones before it.
-        let reload = self.view.before_reload(&self.document.source);
+        let reload = {
+            let (view, page) = self.page();
+            view.before_reload(&page)
+        };
         let goto = self.pending_goto;
         let steps = self.view.steps_held;
         self.open_file(&path, false);
@@ -8961,65 +9993,19 @@ impl App {
         self.reload_now();
     }
 
-    /// Starts an export with the saved settings, or the ones seeded from
-    /// the appearance settings when nothing was ever exported. Does
+    /// Starts an export with the PDF's settings: the rows of the PDF
+    /// tab of the settings dialog, or the ones seeded from the
+    /// appearance settings while none of them was ever changed. Does
     /// nothing without a document, since there would be nothing to write.
     fn export_now(&mut self) {
         if self.path.is_none() {
             return;
         }
-        let settings = self.export_settings();
-        self.start_export(settings);
-    }
-
-    /// The saved export settings, or the ones seeded from the appearance
-    /// settings the first time anything is exported. Justification
-    /// follows the viewer's preference for the open document's kind, so
-    /// the page exports the way it reads.
-    fn export_settings(&self) -> ExportSettings {
-        let mut settings = self
-            .config
-            .export
-            .clone()
-            .unwrap_or_else(|| ExportSettings::seeded_from(&self.config));
-        settings.justify = justify_pref(&self.config, &self.document);
-        settings
-    }
-
-    /// Opens the export settings dialog on a working copy of them.
-    fn toggle_export_settings(&mut self) {
-        if self.path.is_none() {
-            return;
-        }
-        if self.overlay.is_some() {
-            self.overlay = None;
-            return;
-        }
-        let mut themes: Vec<(String, Option<(Rgba, Rgba)>)> = Vec::new();
-        for dir in theme_dirs() {
-            for entry in theme::scan(&dir) {
-                if themes.iter().any(|(name, _)| *name == entry.name) {
-                    continue;
-                }
-                let preview = theme::preview(&entry.path);
-                themes.push((entry.name, preview));
-            }
-        }
-        // The same shelves the browser shows: light first, dark after.
-        themes.sort_by(|a, b| (theme::dark_rank(&a.1), &a.0).cmp(&(theme::dark_rank(&b.1), &b.0)));
-        let settings = self.export_settings();
-        let dialog = ExportDialog::new(
-            settings,
-            self.fonts.families(),
-            themes,
-            self.document.justifiable(),
-        );
-        self.overlay = Some(Box::new(dialog));
-        self.request_redraw();
+        self.start_export();
     }
 
     /// Asks where the file goes, then starts the pass that writes it.
-    fn start_export(&mut self, settings: ExportSettings) {
+    fn start_export(&mut self) {
         let stem = self
             .path
             .as_ref()
@@ -9042,16 +10028,19 @@ impl App {
             Answer::Path(target) => target,
             Answer::Cancel => return,
             Answer::NoDialog(why) => {
-                self.pending_export = Some(settings);
                 self.open_path_ask(Ask::Export, Some(folder), Some(&name), &why);
                 return;
             }
         };
-        self.export_to(settings, target);
+        self.export_to(target);
     }
 
     /// The pass that writes the PDF at `target`, its progress shown.
-    fn export_to(&mut self, settings: ExportSettings, target: PathBuf) {
+    /// The PDF's settings are read here, when the pass is built: a row
+    /// of the PDF tab changed while the path field waited for a name
+    /// is in the PDF.
+    fn export_to(&mut self, target: PathBuf) {
+        let settings = self.config.export_settings();
         // The export steps against the document it is built for; a
         // prefix would write a truncated file.
         self.finish_parse();
@@ -9107,7 +10096,7 @@ impl App {
                 }
                 Err(err) => {
                     self.overlay = Some(Box::new(ExportProgress::settled(format!(
-                        "cannot write {target}: {err}"
+                        "Cannot write {target}: {err}"
                     ))));
                 }
             }
@@ -9142,7 +10131,7 @@ impl App {
     /// the sidebar on its folder once any unsaved edits are settled.
     fn open_chosen(&mut self, path: PathBuf) {
         if load::not_a_file(&path) {
-            self.show_notice("This path is not a file");
+            self.show_notice(Failed, "This path is not a file");
             return;
         }
         if self.guard_unsaved(confirm::Pending::Open(path.clone(), true)) {
@@ -9227,7 +10216,20 @@ impl App {
             reopen,
             seams,
         }));
+        self.pin_help_icons();
         self.show_help_document(markdown_help(), "Oryx quick reference");
+    }
+
+    /// The icons of the help page's legend, in the color of its text.
+    /// They have no file to be read from: they are pinned in the
+    /// page's pictures before its first layout, and again when the
+    /// theme changes under the page.
+    fn pin_help_icons(&mut self) {
+        for icon in Icon::ALL {
+            if let Some(picture) = icons::picture(icon, help::ICON_SIDE, self.theme.text.body) {
+                self.media.pin(help::icon_address(icon), picture);
+            }
+        }
     }
 
     /// A page of the help on the screen, the quick reference or the math
@@ -9241,6 +10243,7 @@ impl App {
         self.start_highlight(load::pending(&self.document));
         self.outline = OutlineTree::build(&self.document);
         self.cfg.justify = justify_pref(&self.config, &self.document);
+        self.cfg.measures = self.wanted_measures();
         // The help opens in automatic direction. The direction of the
         // document set aside is its own: the stash keeps it, and
         // `help_return` gives it back.
@@ -9316,11 +10319,13 @@ impl App {
         self.book_toc = stash.book_toc;
         self.disk_seen = stash.disk_seen;
         self.new_file = stash.new_file;
-        // The document takes its direction and its justification back
-        // before its kept layout is weighed against the settings of the
-        // moment.
-        self.cfg.direction = stash.cfg.direction;
+        // The document takes its direction, its justification and its
+        // measures back before its kept layout is weighed against the
+        // settings of the moment, with the room and the cap that layout
+        // was made with.
+        give_view_back(&mut self.cfg, &stash.cfg);
         self.cfg.justify = justify_pref(&self.config, &self.document);
+        self.cfg.measures = self.wanted_measures();
         // A view that the help page still kept is not this document's.
         self.view.kept_view = None;
         self.layout = stash.layout;
@@ -9465,6 +10470,7 @@ impl App {
     /// the snap in the strip. Past the last page top, down means the
     /// end of the book.
     fn comic_page_step(&mut self, dir: i32) {
+        self.reader_scrolls();
         let Some(lay) = self.layout.as_ref() else {
             return;
         };
@@ -9583,7 +10589,7 @@ impl App {
         } else if let Some(path) = self.path.clone() {
             self.direction_marks.insert(path, next);
         }
-        self.show_notice(direction_notice(next));
+        self.show_notice(Info, direction_notice(next));
         self.keep_view();
         self.layout = None;
         self.band = None;
@@ -9640,12 +10646,11 @@ impl App {
                 }
             }
             OverlayResult::Apply(Action::RenamedTheme { from, to }) => {
-                if self.config.theme == from {
-                    self.config.theme = to;
+                if self.config.follow_rename(&from, &to) {
                     config::save(&self.config);
                 }
             }
-            OverlayResult::Apply(Action::Notice(text)) => self.show_notice(&text),
+            OverlayResult::Apply(Action::Notice(text)) => self.show_notice(Failed, &text),
             OverlayResult::Apply(Action::EditTheme(path)) => {
                 if let Some(editor) = ThemeEditor::new(&path, theme::user_dir()) {
                     // Opened from the browser, the revert point is the
@@ -9659,13 +10664,12 @@ impl App {
                     self.set_live_theme(preview);
                 }
             }
-            OverlayResult::Apply(Action::Export(settings)) => {
-                // The dialog is the reader's statement of preference, so
-                // it persists whether or not the export then completes.
-                self.config.export = Some(*settings.clone());
-                config::save(&self.config);
-                self.overlay = None;
-                self.start_export(*settings);
+            OverlayResult::Apply(Action::SetExport(settings)) => {
+                // The next export reads the table (`export_now`), and
+                // so does a copy for its colors (`selection_html`). The
+                // window shows nothing of it.
+                self.config.export = Some(*settings);
+                self.view_dirty = true;
             }
             OverlayResult::Apply(Action::PreviewTheme(theme)) => {
                 self.set_live_theme(*theme);
@@ -9677,22 +10681,31 @@ impl App {
                 code_size,
                 ui_scale,
             }) => {
-                self.keep_view();
-                self.cfg.body_family = body_family.clone();
-                self.cfg.code_family = code_family.clone();
-                self.cfg.body_size = body_size;
-                self.cfg.code_size = code_size;
-                self.config.body_family = body_family;
-                self.config.code_family = code_family;
-                self.config.body_size = body_size;
-                self.config.code_size = code_size;
-                self.config.ui_scale = ui_scale;
-                self.refresh_scale();
-                // A held arrow key repeats this apply dozens of times a
-                // second; the disk write waits for the dialog to close.
-                self.view_dirty = true;
-                self.layout = None;
-                self.band = None;
+                if view_changes(
+                    &self.cfg,
+                    self.config.ui_scale,
+                    (&body_family, &code_family),
+                    (body_size, code_size),
+                    ui_scale,
+                ) {
+                    self.keep_view();
+                    self.cfg.body_family = body_family.clone();
+                    self.cfg.code_family = code_family.clone();
+                    self.cfg.body_size = body_size;
+                    self.cfg.code_size = code_size;
+                    self.config.body_family = body_family;
+                    self.config.code_family = code_family;
+                    self.config.body_size = body_size;
+                    self.config.code_size = code_size;
+                    self.config.ui_scale = ui_scale;
+                    self.refresh_scale();
+                    // A held arrow key repeats this apply dozens of
+                    // times a second; the disk write waits for the
+                    // dialog to close.
+                    self.view_dirty = true;
+                    self.layout = None;
+                    self.band = None;
+                }
             }
             OverlayResult::Apply(Action::SetLineNumbers(on)) => {
                 self.config.line_numbers = on;
@@ -9701,8 +10714,8 @@ impl App {
                 // checks whether they need more room than the margin.
                 self.band = None;
             }
-            OverlayResult::Apply(Action::SetWordCount(on)) => {
-                self.config.word_count = on;
+            OverlayResult::Apply(Action::SetStatusBar(on)) => {
+                self.config.status_bar = on;
                 self.view_dirty = true;
                 // The next frame finds no count taken and runs one; a
                 // count still out is overtaken.
@@ -9717,6 +10730,51 @@ impl App {
             }
             OverlayResult::Apply(Action::SetInputMethod(on)) => {
                 self.config.input_method = on;
+                self.view_dirty = true;
+            }
+            OverlayResult::Apply(Action::SetCopyOnRightClick(on)) => {
+                self.config.copy_on_right_click = on;
+                self.view_dirty = true;
+            }
+            OverlayResult::Apply(Action::SetTypewriterMode(on)) => {
+                self.set_typewriter(on);
+                self.view_dirty = true;
+            }
+            OverlayResult::Apply(Action::SetFocusMode { on, lines }) => {
+                self.set_focus(on, lines);
+                self.view_dirty = true;
+            }
+            OverlayResult::Apply(Action::SetTextWidth(chars)) => {
+                // The next frame gives the column its cap (`sync_column`).
+                self.config.text_width = chars;
+                self.view_dirty = true;
+            }
+            OverlayResult::Apply(Action::SetMarkdownSpacing(percent)) => {
+                // The next frame gives a page its rows and its gaps
+                // (`sync_measures`).
+                self.config.markdown_spacing = percent;
+                self.view_dirty = true;
+            }
+            OverlayResult::Apply(Action::SetFrontMatter(look)) => {
+                self.config.front_matter = look;
+                self.view_dirty = true;
+                if look != self.cfg.front_matter {
+                    // On a page with a front matter the panel changes
+                    // height or leaves the page. Any other document
+                    // looks the same and keeps its layout.
+                    let (view, page) = self.page();
+                    let changes = view.keep_across_front_matter(&page);
+                    self.cfg.front_matter = look;
+                    if changes {
+                        self.layout = None;
+                        self.band = None;
+                    }
+                }
+            }
+            OverlayResult::Apply(Action::SetCodeTextSpacing(percent)) => {
+                // The next frame gives a file of lines its rows
+                // (`sync_measures`).
+                self.config.code_text_spacing = percent;
                 self.view_dirty = true;
             }
             OverlayResult::Apply(Action::SetSaveAfterPause(seconds)) => {
@@ -9752,6 +10810,9 @@ impl App {
     fn set_live_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.band = None;
+        if self.help_stash.is_some() {
+            self.pin_help_icons();
+        }
         let settled = self.pass.as_ref().is_some_and(LayoutPass::is_complete);
         let refilled = settled
             && self
@@ -9788,13 +10849,15 @@ impl App {
     /// Puts the selection on the clipboard, as markdown or plain text.
     /// In the editor with nothing selected, the caret's line goes, the
     /// same bytes under either key since the editor shows the source.
-    fn copy_selection(&mut self, as_markdown: bool) {
+    /// True when the clipboard took a text.
+    fn copy_selection(&mut self, as_markdown: bool) -> bool {
         let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
-            if let Some(take) = self.caret_line() {
-                self.set_clipboard(take.text.clone());
-                self.line_clip = Some(take.text);
-            }
-            return;
+            let Some(take) = self.caret_line() else {
+                return false;
+            };
+            let taken = self.set_clipboard_with(take.text.clone(), None);
+            self.line_clip = Some(take.text);
+            return taken;
         };
         let text = if as_markdown {
             selection::markdown(&sel, &self.document)
@@ -9802,7 +10865,7 @@ impl App {
             selection::plain_text(&sel, &self.document)
         };
         if text.is_empty() {
-            return;
+            return false;
         }
         // The page copies with an HTML version beside the text, so a
         // mail client or a word processor pastes it with its
@@ -9810,13 +10873,13 @@ impl App {
         // the bytes it shows, text alone.
         let html =
             (!as_markdown && self.mode == edit::Mode::Read).then(|| self.selection_html(&sel));
-        self.set_clipboard_with(text, html);
+        self.set_clipboard_with(text, html)
     }
 
     /// The selection as HTML in the export theme, its pictures from the
     /// image cache and its formulas painted by the layout.
     fn selection_html(&mut self, sel: &Selection) -> String {
-        let settings = self.export_settings();
+        let settings = self.config.export_settings();
         let (theme, _) = export::resolve_theme(&theme_dirs(), &settings.theme, &self.theme);
         let mut pictures = export::html::PagePictures {
             theme: &theme,
@@ -9832,23 +10895,26 @@ impl App {
     }
 
     /// Puts the text on the clipboard, with an HTML version beside it
-    /// when there is one; the receiving program picks.
-    fn set_clipboard_with(&mut self, text: String, html: Option<String>) {
+    /// when there is one; the receiving program picks. True when the
+    /// clipboard took it.
+    fn set_clipboard_with(&mut self, text: String, html: Option<String>) -> bool {
         self.line_clip = None;
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new()
                 .map_err(|err| eprintln!("oryx: no clipboard: {err}"))
                 .ok();
         }
-        if let Some(clipboard) = self.clipboard.as_mut() {
-            let result = match html {
-                Some(html) => clipboard.set().html(html, Some(text)),
-                None => clipboard.set_text(text),
-            };
-            if let Err(err) = result {
-                eprintln!("oryx: clipboard copy failed: {err}");
-            }
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return false;
+        };
+        let result = match html {
+            Some(html) => clipboard.set().html(html, Some(text)),
+            None => clipboard.set_text(text),
+        };
+        if let Err(err) = &result {
+            eprintln!("oryx: clipboard copy failed: {err}");
         }
+        result.is_ok()
     }
 
     /// Restarts the streaming layout in place: the scroll position holds
@@ -9857,7 +10923,6 @@ impl App {
     fn restart_layout(&mut self) {
         self.layout = None;
         self.band = None;
-        self.tooltip = None;
         self.request_redraw();
     }
 
@@ -9879,7 +10944,7 @@ impl App {
             return;
         };
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.view_y()) + self.view.scroll_y;
+        let y = DocY::from(self.pointer_y()) + self.view.scroll_y;
         if let Some(block) = lay.checkbox_at(x, y) {
             self.click_checkbox(block);
             return;
@@ -9896,6 +10961,7 @@ impl App {
         };
         if let Some(anchor) = lay.anchor_y(&target) {
             self.push_jump();
+            self.reader_scrolls();
             let (view, page) = self.page();
             view.jump_to(&page, anchor);
             self.after_scroll();
@@ -9915,6 +10981,7 @@ impl App {
             };
             if let Some(offset) = epub::resolve_target(&self.document, path, fragment) {
                 self.push_jump();
+                self.reader_scrolls();
                 if let Some(block) = self.document.block_at_offset(offset) {
                     if self.document.reveal(block) {
                         self.restart_layout();
@@ -9955,6 +11022,7 @@ impl App {
             // the pass, or both. Reveal opens the chain and the pending
             // target lands once the pass places it.
             self.push_jump();
+            self.reader_scrolls();
             if self.document.reveal(block) {
                 self.restart_layout();
             }
@@ -9964,6 +11032,7 @@ impl App {
             // Not in the model yet either; the parse may still deliver
             // it, so the jump waits instead of doing nothing.
             self.push_jump();
+            self.reader_scrolls();
             self.view.land_at_anchor(target);
         }
     }
@@ -9985,47 +11054,95 @@ impl App {
         self.request_redraw();
     }
 
-    /// Track whether a link sits under the cursor and swap the pointer icon
-    /// on transitions.
-    fn update_hover(&mut self) {
+    /// Reads what is under the pointer: the row or the icon of the
+    /// sidebar, the two scrollbars, the tooltip, the button of the
+    /// confirm, the row of a dialog, and the pointer's shape. Answers
+    /// whether what a frame paints changed. Each frame calls it once
+    /// the layout, the scroll and the sidebar's list are settled, so a
+    /// change of any of them needs no call of its own.
+    ///
+    /// While something holds the mouse, no row, no icon and no tooltip
+    /// is pointed, and the bars and the shape stay as they were.
+    fn read_pointer(&mut self) -> bool {
         let (ux, uy) = self.ui_cursor();
-        let on_edge = self
-            .sidebar
-            .as_ref()
-            .is_some_and(|side| sidebar::on_edge(side.width(), ux));
-        // The panel's hover mark: a redraw only when the row or the
-        // thumb under the mouse changed.
-        let side_changed = match self.sidebar.as_mut() {
-            Some(side) if !on_edge && ux < side.width() => side.hover_at(ux, uy, &self.outline),
+        let at = self.pointer_in.then_some((ux, uy));
+        let mut changed = self
+            .confirm
+            .as_mut()
+            .is_some_and(|confirm| confirm.hover_at(at));
+        // A dialog holds the mouse, and what is under the pointer is its
+        // own. A touch points at nothing.
+        let on_dialog = at.filter(|_| !self.mouse_muted());
+        changed |= self
+            .overlay
+            .as_mut()
+            .is_some_and(|overlay| overlay.point(on_dialog));
+        if !self.pointer_in {
+            changed |= self.sidebar.as_mut().is_some_and(Sidebar::clear_hover);
+            changed |= self.page_bar.point(false, false);
+            changed |= self.tabs.leave();
+            return changed | self.tooltip.take().is_some();
+        }
+        if !self.hover_free() {
+            changed |= self.sidebar.as_mut().is_some_and(Sidebar::drop_hover);
+            // While something holds the mouse, no tab is pointed either.
+            changed |= self.tabs.leave();
+            return changed | self.tooltip.take().is_some();
+        }
+        // The status bar covers the rows under it: no edge, no row of
+        // the sidebar, no link and no word of the page is under the
+        // pointer there.
+        let barred = self.over_status_bar();
+        let on_edge = !barred
+            && self
+                .sidebar
+                .as_ref()
+                .is_some_and(|side| sidebar::on_edge(side.width(), ux));
+        changed |= match self.sidebar.as_mut() {
+            Some(side) if !on_edge && !barred && ux < side.width() => {
+                side.hover_at(ux, uy, &self.outline)
+            }
             Some(side) => side.clear_hover(),
             None => false,
         };
-        if side_changed {
-            self.request_redraw();
-        }
+        // The page's bar shows while the pointer is over the page, and
+        // is wide while it is in the bar's strip.
+        let over_page =
+            !barred && !on_edge && self.sidebar.as_ref().is_none_or(|side| ux >= side.width());
+        let in_strip = self
+            .logical_width()
+            .is_some_and(|width| ux >= width - scrollbar::STRIP_WIDTH);
+        changed |= self.page_bar.point(over_page, in_strip);
+        let side_tip = self
+            .sidebar
+            .as_ref()
+            .and_then(|side| side.pointed_place())
+            .map(|place| place.name().to_owned());
         let x = self.cursor.x as f32 - self.inset();
-        let y = DocY::from(self.view_y()) + self.view.scroll_y;
-        // The bars stand over the document, from under the strip.
-        let vy = self.view_ui_y();
+        let y = DocY::from(self.pointer_y()) + self.view.scroll_y;
+        // The bars stand over the document, from under the tab strip.
+        let view_uy = self.view_ui_y();
         let on_toggle = self.search.is_some()
             && self
                 .logical_width()
-                .is_some_and(|width| search::toggle_hit(width, ux, vy));
-        // The strip: a tab under the pointer is the pointer's hand, with
-        // its path for a tip, and shows its cross.
+                .is_some_and(|width| search::toggle_hit(width, ux, view_uy));
+        // The tab strip: a tab under the pointer is the pointer's hand,
+        // with its path for a tip, and shows its cross.
         let was_on_tab = self.tabs.hovered();
-        let on_tab = if self.on_strip() {
+        let on_tab = if over_page && self.on_strip() {
             self.tabs.hover(ux, uy)
         } else {
-            self.tabs.leave();
+            changed |= self.tabs.leave();
             None
         };
-        if on_tab != was_on_tab {
-            self.request_redraw();
-        }
+        changed |= on_tab != was_on_tab;
+        // Under the picture of a place the layout holds another place
+        // of the page: no link and no word is read there, nor under the
+        // strip, which covers the page.
+        let on_page = !on_edge && !barred && on_tab.is_none() && !self.page_pictured();
         let hovering = on_tab.is_some()
             || on_toggle
-            || (!on_edge
+            || (on_page
                 && self.layout.as_ref().is_some_and(|l| {
                     l.link_at(&self.document, x, y).is_some()
                         || l.summary_at(&self.document, x, y).is_some()
@@ -10036,7 +11153,7 @@ impl App {
             // A name cut by its tab, or one another tab shares, reads
             // whole here.
             Some(hit) => self.tabs.path(hit.index()).map(tabs::shown_path),
-            None => (!on_edge)
+            None => on_page
                 .then(|| {
                     self.layout
                         .as_ref()
@@ -10044,11 +11161,9 @@ impl App {
                 })
                 .flatten(),
         };
-        // The pill follows the cursor while it stays on the word.
-        if tip.is_some() || self.tooltip.is_some() {
-            self.tooltip = tip;
-            self.request_redraw();
-        }
+        let tip = side_tip.or(tip);
+        changed |= tip != self.tooltip;
+        self.tooltip = tip;
         if hovering != self.hover_link || on_edge != self.hover_edge {
             self.hover_link = hovering;
             self.hover_edge = on_edge;
@@ -10063,21 +11178,24 @@ impl App {
                 gfx.window.set_cursor(icon);
             }
         }
+        changed
     }
 
     fn scrollbar_press(&mut self) {
         let Some((thumb_y, thumb_h)) = self.thumb() else {
             return;
         };
-        let (x, y) = (self.cursor.x as f32, self.view_y());
+        let (x, y) = (self.cursor.x as f32, self.pointer_y());
         let width = self
-            .gfx
-            .as_ref()
-            .map(|g| g.window.inner_size().width as f32)
+            .window_size()
+            .map(|size| size.width as f32)
             .unwrap_or(0.0);
         if x < width - scrollbar::STRIP_WIDTH * self.scale {
             return;
         }
+        // The hand takes the page by its scrollbar: focus mode shows
+        // it in full color, as under the wheel.
+        self.focus_lift();
         if y >= thumb_y && y <= thumb_y + thumb_h {
             self.drag = Some(Drag::Scrollbar(y - thumb_y));
         } else {
@@ -10108,6 +11226,7 @@ impl App {
         // A new pass is a new document, a new width, a new size or a
         // new theme: a preview of the last one shows none of them.
         self.preview = None;
+        self.page_picture = None;
         self.pass_spent = Duration::ZERO;
         self.layout_width = avail;
         self.band = None;
@@ -10127,7 +11246,7 @@ impl App {
     /// sidebar's (`redraw`). None for a window with no size, which no
     /// frame draws.
     fn page_width(&self) -> Option<f32> {
-        let size = self.gfx.as_ref()?.window.inner_size();
+        let size = self.window_size()?;
         if size.width == 0 || size.height == 0 {
             return None;
         }
@@ -10322,6 +11441,85 @@ impl App {
         Some(frame.pixels.clone())
     }
 
+    /// The picture of the place the view keeps on a page that is read,
+    /// while a step lays the page out again and the pass has not
+    /// reached that place (`View::wanted_page`): a zoom step, a step of
+    /// the spacing, a new width, a font. The scroll is held inside what
+    /// the pass has placed meanwhile, so the layout shows another place
+    /// of the page. The blocks around the kept place are laid out as a
+    /// small document, at the width the layout was made for, and
+    /// painted where the landing will put them. None in any other
+    /// case, and for a place no picture can be built for: the frame is
+    /// then the layout's.
+    fn page_frame(&mut self, width: u32, height: u32) -> Option<Vec<u32>> {
+        let view_h = height as f32;
+        let place = {
+            let (view, page) = self.page_at(view_h);
+            view.wanted_page(&page)
+        };
+        let Some(place) = place else {
+            self.page_picture = None;
+            return None;
+        };
+        let laid = self.layout_width;
+        let fresh = self.page_picture.as_ref().is_some_and(|kept| {
+            kept.place == place && kept.laid == laid && kept.width == width && kept.height == height
+        });
+        if !fresh {
+            let order = self.pass.as_ref()?.order();
+            let part = paint::preview::build_page(
+                &self.document,
+                &self.theme,
+                &mut self.fonts,
+                &mut self.media,
+                &self.cfg,
+                laid,
+                order,
+                &place,
+                view_h,
+            );
+            let row_h = row_height(&self.document, &self.cfg);
+            let pixels = part.as_ref().and_then(|part| {
+                let top = Wanted::Top(place);
+                let y = wanted_scroll(&top, &part.lay, &part.doc, view_h, row_h)?;
+                Some(paint::band_numbered(
+                    &part.lay,
+                    &part.doc,
+                    &self.theme,
+                    &mut self.fonts,
+                    &mut self.media,
+                    &[],
+                    None,
+                    y,
+                    width,
+                    height,
+                ))
+            });
+            self.page_picture = Some(PagePicture {
+                place,
+                laid,
+                width,
+                height,
+                blocks: part.map(|part| part.blocks).unwrap_or_default(),
+                pixels,
+            });
+        }
+        self.page_picture.as_ref()?.pixels.clone()
+    }
+
+    /// Whether the frame shows the picture of a place of a page
+    /// (`View::page_pictured`): a press and the pointer then read
+    /// nothing of the layout.
+    fn page_pictured(&mut self) -> bool {
+        let painted = self.page_shown;
+        if !painted {
+            return false;
+        }
+        let view_h = self.shown_rows.view as f32;
+        let (view, page) = self.page_at(view_h);
+        view.page_pictured(&page, painted)
+    }
+
     /// Applies a scroll position or an anchor asked for before the pass
     /// had placed it.
     fn resolve_pending(&mut self) {
@@ -10410,8 +11608,13 @@ impl App {
         });
         let field_lit = live == Some(CaretAt::Field) && self.blink_visible && composing.is_none();
         let inset = self.inset() as u32;
-        let top = self.top_px();
-        let Some(size) = self.gfx.as_ref().map(|g| g.window.inner_size()) else {
+        // The frame reads the window's size once and keeps it: the
+        // helpers of this frame, and the events until the next one,
+        // read the kept size (`window_size`).
+        let Some(size) = self.gfx.as_mut().map(|g| {
+            g.size = g.window.inner_size();
+            g.size
+        }) else {
             return;
         };
         let (Some(width), Some(height)) =
@@ -10421,11 +11624,25 @@ impl App {
         };
         let avail_px = size.width.saturating_sub(inset).max(1);
         let avail = avail_px as f32;
-        // The document's rows: the window's below the strip. Everything
-        // drawn over the document starts at `off`, the strip's last row.
-        let view_px = size.height.saturating_sub(top).max(1);
-        let off = top as usize * size.width as usize;
+        // The tab strip stands over the top of the document's column:
+        // the rows below are the window's under it. A window shorter
+        // than the strip holds it alone.
+        let strip_px = self.top_px().min(size.height);
+        // The window's rows: a margin, the page, a margin, the status
+        // bar. Each read of the view's height in this frame takes it
+        // from here, and so does what is counted from the bar's top.
+        let rows = self.rows(size.height);
+        self.shown_rows = rows;
+        let (top_px, view_px, bar_px) = (rows.margin, rows.view, rows.bar);
+        // The rows above the status bar, the strip's included: the
+        // sidebar's height.
+        let above_px = strip_px + rows.above_bar();
         self.sync_gutter(avail);
+        self.sync_column(avail);
+        let step_waited = self.sync_measures();
+        // What the page's width holds, for a dialog whose choices count
+        // from it.
+        let column_fits = self.overlay.is_some().then(|| self.column_fits(avail));
         self.sync_comic_viewport(view_px as f32);
         let budget = if self.start_pass(avail) {
             OPEN_SLICE
@@ -10491,7 +11708,7 @@ impl App {
             }
         }
         let before_search = self.view.scroll_y;
-        self.sync_search();
+        let next_match = self.sync_search();
         self.settle_search_anchor();
         {
             let (view, page) = self.page_at(view_px as f32);
@@ -10504,8 +11721,16 @@ impl App {
         // landing uses. A landing that still waits comes first.
         if self.view.caret_snap && self.view.pending_row.is_none() {
             let (view, mut page) = self.page_at(view_px as f32);
-            view.caret_snap = !view.settle_caret(&mut page);
+            let paid = view.settle_caret(&mut page);
+            view.caret_snap = !paid;
+            let match_again = match_after_caret(&page, next_match, paid);
             self.after_scroll();
+            // A replace left the caret at the replaced place, and its
+            // view came after the search's. Where both fit, showing
+            // the match again moves nothing.
+            if match_again {
+                self.scroll_match_into_view(false);
+            }
         }
         // A search step that scrolled re-slides the window so this
         // frame paints the landing, not a cold viewport.
@@ -10521,7 +11746,7 @@ impl App {
                     lay,
                     Some(&self.pool),
                     self.view.scroll_y,
-                    size.height as f32,
+                    view_px as f32,
                     !interactive,
                 );
                 lay.index_more();
@@ -10552,10 +11777,80 @@ impl App {
             let (view, page) = self.page_at(view_px as f32);
             view.show_waiting_row(&page);
         }
-        let preview = self.preview_frame(avail_px, view_px);
+        // The distance a step of the spacing waited for has landed or
+        // was dropped in this frame. A pass that ends asks for no
+        // frame, and the step is made in the next one.
+        if step_waited && !self.view.step_waits() {
+            self.request_redraw();
+        }
+        let lines_picture = self.preview_frame(avail_px, view_px);
+        let page_picture = self.page_frame(avail_px, view_px);
+        let page_pictured = page_picture.is_some();
+        self.page_shown = page_pictured;
+        // Whether the pinned row of the sidebar has the icon of the open
+        // document's folder.
+        let here = self.document_dir().is_some();
+        // The outline's end of the page waits for a layout still pending.
+        let pending = self.layout_pending();
+        let mut outline_at = None;
+        if let (Some(side), Some(lay)) = (self.sidebar.as_mut(), self.layout.as_ref()) {
+            side.set_here(here);
+            // The outline describes the rendered page, so while the
+            // source is on screen it holds the mark it had rather than
+            // tracking a layout of a different model. It holds it too
+            // while the picture of a place shows: the scroll is then
+            // at another place of the page.
+            outline_at = if self.mode == edit::Mode::Read && !page_pictured {
+                outline_current(
+                    &mut self.outline,
+                    side,
+                    lay,
+                    self.view.scroll_y,
+                    view_px as f32,
+                    pending,
+                )
+            } else {
+                self.outline.last_current()
+            };
+            side.settle(&mut self.outline, above_px as f32 / self.scale);
+        }
+        // The layout, the scroll and the panel's list stand: what is
+        // under the pointer is read here, before anything is painted.
+        self.read_pointer();
+        let preview = lines_picture.or(page_picture);
+        let pictured = preview.is_some();
         let thumb = self.thumb();
+        // The empty space typewriter mode shows under the end of the
+        // page: the band reaches that far down.
+        let tail = self.page_at(view_px as f32).1.tail();
         let lay = self.layout.as_ref().expect("layout exists");
         let numbers = self.numbers_color();
+        // The rows an edit or a recolor changed are painted into the
+        // band, which then serves the frame as it stands. A band that
+        // cannot take them is dropped, and so is one whose rows the
+        // layout did not bring back: a live gesture fills the view alone.
+        if !self.band_rows.is_empty() {
+            let rows = std::mem::take(&mut self.band_rows);
+            let reach = self.cfg.measures.tallest_line(
+                self.cfg.body_size,
+                self.cfg.code_size,
+                self.cfg.zoom,
+            );
+            let (document, theme) = (&self.document, &self.theme);
+            let (fonts, media) = (&mut self.fonts, &mut self.media);
+            let taken = !interactive
+                && self.band.as_mut().is_some_and(|band| {
+                    band.width == avail_px
+                        && band.height == view_px * 5
+                        && rows.into_iter().all(|rows| {
+                            band.patch(lay, document, theme, fonts, media, numbers, rows, reach)
+                        })
+                });
+            if !taken {
+                self.band = None;
+                self.pending_band_for = None;
+            }
+        }
         let band_usable = self.band.as_ref().is_some_and(|b| {
             b.width == avail_px
                 && b.height == view_px * 5
@@ -10568,7 +11863,7 @@ impl App {
         // the runs are read a tallest line further, in a window of a
         // few pixels too.
         let view_h = view_px as f32;
-        let reach = view_h.max(metrics::tallest_line(
+        let reach = view_h.max(self.cfg.measures.tallest_line(
             self.cfg.body_size,
             self.cfg.code_size,
             self.cfg.zoom,
@@ -10608,7 +11903,7 @@ impl App {
             );
         }
 
-        let size_tag = (size.width, size.height);
+        let size_tag = (size.width, view_px);
         let mut direct: Option<Vec<u32>> = None;
         if !band_usable {
             let build_now = !interactive && self.pending_band_for == Some(size_tag);
@@ -10624,6 +11919,7 @@ impl App {
                     frame_y,
                     avail_px,
                     view_px,
+                    tail,
                 ));
                 self.pending_band_for = None;
             } else {
@@ -10642,8 +11938,9 @@ impl App {
                 self.pending_band_for = (!interactive).then_some(size_tag);
             }
         }
-        // While a big file is measured, the place the view is going to
-        // is shown before the layout can show it.
+        // While a big file is measured, or a big page laid out again,
+        // the place the view is going to is shown before the layout
+        // can show it.
         if preview.is_some() {
             direct = preview;
         }
@@ -10655,17 +11952,48 @@ impl App {
                 .expect("band exists")
                 .view(frame_y, view_px),
         };
+        // Focus mode: the rows of the view that stay in full color,
+        // around the caret's row. The copy of the page below dims the
+        // others. None in any other frame, whose copy is the one of a
+        // window with the mode off.
+        let frame = focus::Frame {
+            on: self.config.focus_mode,
+            editing: self.mode == edit::Mode::Edit,
+            lifted: self.focus_lifted,
+            searching: self.search.is_some(),
+            pictured,
+        };
+        let selected = frame
+            .dims()
+            .then(|| self.selection_source_range())
+            .flatten();
+        // The caret's row is read once for such a frame: the band is
+        // counted from it, and the caret's bar is drawn from it below.
+        let focus_caret = focus::caret_row(frame, self.caret, lay, &self.document, &mut self.fonts);
+        let lit = focus::lit_rows(
+            self.config.focus_lines,
+            focus_caret,
+            selected,
+            lay,
+            &self.document,
+            &mut self.fonts,
+            frame_y,
+            view_px,
+        );
 
-        // Read before the frame borrows the graphics: the outline's end
-        // of the page waits for a layout still pending.
-        let pending = self.layout_pending();
-        // The corner's dot, read here for the same reason, after the
-        // frame's slice: a pass that ended in this frame shows no dot.
+        // The busy sign, read before the frame borrows the graphics and
+        // after its slice: a pass that ended in this frame shows no sign.
         let working = self.work().any();
         let now = Instant::now();
         self.busy.note(working, now);
-        let dot = self.busy.shows(now);
-        self.dot_shown = dot;
+        let busy = self.busy.shows(now);
+        self.busy_shown = busy;
+        let bar_facts = (bar_px > 0).then(|| self.bar_facts());
+        let bar_path = self
+            .path
+            .as_deref()
+            .filter(|_| bar_px > 0 && self.help_stash.is_none())
+            .map(|path| statusbar::home_short(path, home_folder()));
         let Some(gfx) = self.gfx.as_mut() else {
             return;
         };
@@ -10682,34 +12010,74 @@ impl App {
                 return;
             }
         };
-        // The document starts under the strip, at the window's top when
-        // none shows.
-        let len = view.len().min(buffer.len().saturating_sub(off));
-        if inset == 0 {
-            buffer[off..off + len].copy_from_slice(&view[..len]);
-        } else {
-            // The band is narrower than the window: copy it row by row at
-            // the sidebar offset.
-            let bw = avail_px as usize;
-            let stride = size.width as usize;
-            for row in 0..size.height as usize {
-                let src = row * bw;
-                let dst = off + row * stride + inset as usize;
-                if src + bw > view.len() || dst + bw > buffer.len() {
-                    break;
+        // The page begins under the tab strip and the margin above it:
+        // its copy, the number strip, the scrollbar and the caret are
+        // drawn on the frame from that row, each for the page's rows
+        // alone.
+        let page_at = ((strip_px + top_px) * size.width) as usize;
+        // The document's column under the strip, margin included: where
+        // the bars standing over the document are composited.
+        let doc_at = (strip_px * size.width) as usize;
+        {
+            let page = &mut buffer[page_at..];
+            if let Some(lit) = lit {
+                // Focus mode: the same copy, the rows outside the lit
+                // ones mixed with the page's color on their way.
+                let paper = paint::paper(&self.document, &self.theme);
+                focus::copy(
+                    page,
+                    size.width as usize,
+                    inset as usize,
+                    view,
+                    avail_px as usize,
+                    lit,
+                    oryx::paint::pixel(paper.r, paper.g, paper.b),
+                    focus::KEEP,
+                );
+            } else if inset == 0 {
+                let len = view.len().min(page.len());
+                page[..len].copy_from_slice(&view[..len]);
+            } else {
+                // The band is narrower than the window: copy it row by
+                // row at the sidebar offset.
+                let bw = avail_px as usize;
+                let stride = size.width as usize;
+                for row in 0..view_px as usize {
+                    let src = row * bw;
+                    let dst = row * stride + inset as usize;
+                    if src + bw > view.len() || dst + bw > page.len() {
+                        break;
+                    }
+                    page[dst..dst + bw].copy_from_slice(&view[src..src + bw]);
                 }
-                buffer[dst..dst + bw].copy_from_slice(&view[src..src + bw]);
+            }
+        }
+        // The tab strip's rows, the two margins and the status bar's
+        // rows, in the page's color and on whole pixels, across the
+        // window. The strip, the sidebar and the bar are composited over
+        // theirs further down, the bar's top on a fraction of a pixel at
+        // some scales.
+        {
+            let paper = paint::paper(&self.document, &self.theme);
+            let value = oryx::paint::pixel(paper.r, paper.g, paper.b);
+            let stride = size.width as usize;
+            let over = (strip_px + top_px) as usize;
+            let under = over + view_px as usize;
+            for row in (0..over).chain(under..size.height as usize) {
+                if let Some(cells) = buffer.get_mut(row * stride..(row + 1) * stride) {
+                    cells.fill(value);
+                }
             }
         }
         // The tab strip, over the rows the document left for it.
-        if top > 0 {
+        if strip_px > 0 {
             let fits = self
                 .tabs_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == top);
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == strip_px);
             if !fits {
                 self.tabs_canvas =
-                    tiny_skia::Pixmap::new(size.width, top).map(|pixmap| (pixmap, None));
+                    tiny_skia::Pixmap::new(size.width, strip_px).map(|pixmap| (pixmap, None));
             }
             if let Some((canvas, stale)) = self.tabs_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
@@ -10749,7 +12117,7 @@ impl App {
             });
             if let Some(strip) = strip {
                 draw_strip(
-                    &mut buffer[off..],
+                    &mut buffer[page_at..],
                     size.width,
                     view_px,
                     inset,
@@ -10758,20 +12126,21 @@ impl App {
                 );
             }
         }
-        if let Some(thumb) = thumb {
-            let color = if matches!(self.drag, Some(Drag::Scrollbar(_))) {
-                self.theme.ui.scrollbar_hover
-            } else {
-                self.theme.ui.scrollbar
-            };
-            // The track is the document area's, from under the strip.
+        if let Some(asked) = self.page_scroll_asked.take() {
+            if self.view.scroll_y != asked {
+                self.page_bar.scrolled(Instant::now());
+            }
+        }
+        let held = matches!(self.drag, Some(Drag::Scrollbar(_)));
+        if let Some(thumb) = thumb.filter(|_| self.page_bar.shown(held, Instant::now())) {
             scrollbar::draw(
-                &mut buffer[off..],
+                &mut buffer[page_at..],
                 size.width,
                 view_px,
                 thumb,
-                color,
+                self.theme.ui.scrollbar_hover,
                 self.scale,
+                self.page_bar.wide(held),
             );
         }
         // The editing cue: a hairline in the selection role along the
@@ -10782,7 +12151,8 @@ impl App {
             let value = oryx::paint::pixel(color.r, color.g, color.b);
             let h = (self.scale as u32).max(1).min(view_px);
             for y in 0..h {
-                let row = off + (y * size.width) as usize;
+                // Along the document's top edge, under the tab strip.
+                let row = (strip_px as usize + y as usize) * size.width as usize;
                 for x in inset as usize..size.width as usize {
                     buffer[row + x] = value;
                 }
@@ -10797,18 +12167,23 @@ impl App {
         let placed = self.blink_visible || self.input_method_on || composing.is_some();
         if live == Some(CaretAt::Text) && placed {
             if let Some(c) = self.caret {
-                if let Some(b) = c.geometry(lay, &self.document, &mut self.fonts) {
-                    // The bar in the document area's own pixels, where it
-                    // is drawn; the system's input method gets it in the
-                    // window's, beside the pointer.
-                    let mut bar = caret_bar(size.width, view_px, inset, frame_y, self.scale, b);
-                    bar.y += top as i32;
-                    self.text_caret = Some(bar);
+                // A frame of focus mode has read the row of this caret.
+                let read = focus_caret.map(|(_, at)| at);
+                let at = read.or_else(|| c.geometry(lay, &self.document, &mut self.fonts));
+                if let Some(b) = at {
+                    let (w, h) = (size.width, view_px);
+                    // The bar is counted from the page's first row, and
+                    // the input method reads it in the window.
+                    let bar = caret_bar(w, h, inset, frame_y, self.scale, b);
+                    self.text_caret = Some(method::Area {
+                        y: bar.y + (strip_px + top_px) as i32,
+                        ..bar
+                    });
                     if composing.is_some() {
                         composing_at = Some((c, b));
                     } else if self.blink_visible {
                         draw_caret(
-                            &mut buffer[off..],
+                            &mut buffer[page_at..],
                             size.width,
                             view_px,
                             inset,
@@ -10845,10 +12220,11 @@ impl App {
                     face,
                     &self.theme,
                 );
-                // The box stands under the strip, as the bar it follows.
-                let shift = top as f32 / self.scale;
-                spot.top += shift;
-                spot.text_top += shift;
+                // The spot is counted from the page's first row, and
+                // the canvas is the window's.
+                let top = (strip_px + top_px) as f32 / self.scale;
+                spot.top += top;
+                spot.text_top += top;
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
                 compose::draw(&mut painter, shown, spot);
                 painter.composite(&mut buffer, size.width);
@@ -10866,50 +12242,57 @@ impl App {
             side.search.composing = composing
                 .filter(|_| search_field)
                 .map(|shown| (shown.text.to_string(), shown.cursor));
-            // The outline describes the rendered page, so while the
-            // source is on screen it holds the mark it had rather than
-            // tracking a layout of a different model.
-            let current = if self.mode == edit::Mode::Read {
-                outline_current(
-                    &mut self.outline,
-                    side,
-                    lay,
-                    self.view.scroll_y,
-                    view_px as f32,
-                    pending,
-                )
-            } else {
-                self.outline.last_current()
-            };
             let fits = self
                 .sidebar_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == size.height);
+                .is_some_and(|kept| kept.fits(size.width, size.height));
             if !fits {
-                self.sidebar_canvas =
-                    tiny_skia::Pixmap::new(size.width, size.height).map(|pixmap| (pixmap, None));
+                self.sidebar_canvas = sidebar::Kept::new(size.width, size.height);
             }
-            if let Some((canvas, stale)) = self.sidebar_canvas.as_mut() {
-                let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
-                side.draw(
-                    &mut painter,
-                    &self.theme,
-                    &mut self.outline,
-                    current,
-                    owns_keys,
-                );
-                painter.composite(&mut buffer, size.width);
-                *stale = painter.dirty();
+            if let Some(kept) = self.sidebar_canvas.as_mut() {
+                let height = above_px as f32 / self.scale;
+                if side.search_active() {
+                    // A search view of the files tab is painted at each
+                    // frame on the panel's canvas: it has no scene to
+                    // keep, and the tree behind it paints again when the
+                    // view closes.
+                    kept.show_search(
+                        &mut self.fonts,
+                        self.scale,
+                        &mut buffer,
+                        size.width,
+                        |painter| {
+                            side.paint_search(
+                                painter,
+                                &self.theme,
+                                &mut self.outline,
+                                owns_keys,
+                                height,
+                                Instant::now(),
+                            )
+                        },
+                    );
+                } else {
+                    let scene = side.scene(
+                        &self.theme,
+                        &mut self.outline,
+                        outline_at,
+                        owns_keys,
+                        height,
+                        Instant::now(),
+                    );
+                    kept.show(scene, &mut self.fonts, self.scale, &mut buffer, size.width);
+                }
             }
         }
         if let Some(state) = self.search.as_mut() {
             let fits = self
                 .search_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == view_px);
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == above_px);
             if !fits {
                 self.search_canvas =
-                    tiny_skia::Pixmap::new(size.width, view_px).map(|pixmap| (pixmap, None));
+                    tiny_skia::Pixmap::new(size.width, above_px).map(|pixmap| (pixmap, None));
             }
             if let Some((canvas, stale)) = self.search_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
@@ -10922,7 +12305,7 @@ impl App {
                     composing.filter(|_| owner == KeyOwner::Search),
                 );
                 // The bars stand over the document, from under the strip.
-                painter.composite(&mut buffer[off..], size.width);
+                painter.composite(&mut buffer[doc_at..], size.width);
                 *stale = painter.dirty();
             }
         }
@@ -10932,10 +12315,10 @@ impl App {
             let fits = self
                 .search_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == view_px);
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == above_px);
             if !fits {
                 self.search_canvas =
-                    tiny_skia::Pixmap::new(size.width, view_px).map(|pixmap| (pixmap, None));
+                    tiny_skia::Pixmap::new(size.width, above_px).map(|pixmap| (pixmap, None));
             }
             if let Some((canvas, stale)) = self.search_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
@@ -10946,7 +12329,7 @@ impl App {
                     size.width as f32 / self.scale,
                     field_lit && owner == KeyOwner::GoTo,
                 );
-                painter.composite(&mut buffer[off..], size.width);
+                painter.composite(&mut buffer[doc_at..], size.width);
                 *stale = painter.dirty();
             }
         }
@@ -10955,10 +12338,10 @@ impl App {
             let fits = self
                 .search_canvas
                 .as_ref()
-                .is_some_and(|(p, _)| p.width() == size.width && p.height() == view_px);
+                .is_some_and(|(p, _)| p.width() == size.width && p.height() == above_px);
             if !fits {
                 self.search_canvas =
-                    tiny_skia::Pixmap::new(size.width, view_px).map(|pixmap| (pixmap, None));
+                    tiny_skia::Pixmap::new(size.width, above_px).map(|pixmap| (pixmap, None));
             }
             if let Some((canvas, stale)) = self.search_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
@@ -10970,17 +12353,18 @@ impl App {
                     field_lit && owner == KeyOwner::Path,
                     composing.filter(|_| owner == KeyOwner::Path),
                 );
-                painter.composite(&mut buffer[off..], size.width);
+                painter.composite(&mut buffer[doc_at..], size.width);
                 *stale = painter.dirty();
             }
         }
-        // A notice takes the same corner for its two seconds.
+        // The status bar, across the window. With the bar off the busy
+        // sign alone is in the corner, where a notice takes its place
+        // for its two seconds.
         let noticed = self
             .notice
             .as_ref()
-            .is_some_and(|notice| notice.alpha(Instant::now()).is_some());
-        let count = self.count_line.as_deref();
-        if !noticed && (count.is_some() || dot) {
+            .is_some_and(|notice| notice.shown(Instant::now()));
+        if bar_facts.is_some() || (!noticed && busy) {
             let fits = self
                 .notice_canvas
                 .as_ref()
@@ -10991,23 +12375,47 @@ impl App {
             }
             if let Some((canvas, stale)) = self.notice_canvas.as_mut() {
                 let mut painter = Painter::new(canvas, &mut self.fonts, stale.take(), self.scale);
-                wordcount::draw(
-                    &mut painter,
-                    &self.theme,
-                    count,
-                    dot,
-                    paint::paper(&self.document, &self.theme),
-                    size.width as f32 / self.scale,
-                    size.height as f32 / self.scale,
-                );
+                match bar_facts {
+                    Some(facts) => {
+                        let facts = statusbar::Facts {
+                            path: bar_path.as_deref().unwrap_or(""),
+                            count: self.count_line.as_deref(),
+                            busy,
+                            ..facts
+                        };
+                        let row = (
+                            0.0,
+                            above_px as f32 / self.scale,
+                            size.width as f32 / self.scale,
+                        );
+                        statusbar::draw(
+                            &mut painter,
+                            &self.theme,
+                            &mut self.bar,
+                            &facts,
+                            row,
+                            paint::paper(&self.document, &self.theme),
+                            self.scale,
+                        );
+                    }
+                    None => wordcount::draw(
+                        &mut painter,
+                        &self.theme,
+                        self.bar.icons(),
+                        paint::paper(&self.document, &self.theme),
+                        size.width as f32 / self.scale,
+                        size.height as f32 / self.scale,
+                        self.scale,
+                    ),
+                }
                 painter.composite(&mut buffer, size.width);
                 *stale = painter.dirty();
             }
         }
-        if let Some(alpha) = self
+        if self
             .notice
             .as_ref()
-            .and_then(|notice| notice.alpha(Instant::now()))
+            .is_some_and(|notice| notice.shown(Instant::now()))
         {
             let fits = self
                 .notice_canvas
@@ -11024,19 +12432,16 @@ impl App {
                 notice::draw(
                     &mut painter,
                     &self.theme,
+                    n.kind(),
                     n.text(),
-                    alpha,
                     size.width as f32 / self.scale,
-                    size.height as f32 / self.scale,
+                    above_px as f32 / self.scale,
                 );
                 painter.composite(&mut buffer, size.width);
                 *stale = painter.dirty();
             }
         }
-        // A panel or the confirm over the page hides the word the pill
-        // explains; the pill waits for the next hover.
-        let tip_shown = self.overlay.is_none() && self.confirm.is_none();
-        if let Some(text) = self.tooltip.as_deref().filter(|_| tip_shown) {
+        if let Some(text) = self.tooltip.as_deref() {
             let fits = self
                 .notice_canvas
                 .as_ref()
@@ -11088,6 +12493,9 @@ impl App {
             }
         }
         if let Some(overlay) = self.overlay.as_mut() {
+            if let Some(chars) = column_fits {
+                overlay.column_fits(chars);
+            }
             let fits = self
                 .overlay_canvas
                 .as_ref()
@@ -11138,13 +12546,52 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        // The frame of the batch took the note of a scroll the reader
+        // asked for. A note left is a scroll that moved nothing and
+        // asked for no frame: a later frame drawn for another change
+        // would read it and show the bar. The held steps, the fling and
+        // the edge's scroll below write notes of their own.
+        self.page_scroll_asked = None;
         self.make_held_steps();
         // The tabs moved under the pointer since it last asked: its tip
         // and its hand are read again, on the layout the frame painted.
         if std::mem::take(&mut self.tabs_tip_stale) {
-            self.update_hover();
+            self.point();
         }
         let mut wake = Wake::default();
+        // A scrollbar shown for a scroll goes `scrollbar::STAYS` after
+        // it, in a frame of its own.
+        let now = Instant::now();
+        let held = matches!(self.drag, Some(Drag::Scrollbar(_)));
+        let mut bar_went = self.page_bar.end(held, now);
+        if let Some(at) = self.page_bar.hides_at() {
+            wake.by(at);
+        }
+        if let Some(side) = self.sidebar.as_mut() {
+            bar_went |= side.end_bar_time(now);
+            if let Some(at) = side.bar_hides_at() {
+                wake.by(at);
+            }
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            bar_went |= overlay.end_bar_time(now);
+            if let Some(at) = overlay.bar_hides_at() {
+                wake.by(at);
+            }
+        }
+        if bar_went {
+            self.request_redraw();
+        }
+        // The end of a touch draws no frame, and the mouse is read again
+        // from there.
+        if let Some(until) = self.mute_mouse_until {
+            if now < until {
+                wake.by(until);
+            } else {
+                self.mute_mouse_until = None;
+                self.point();
+            }
+        }
         if !self.pending_recolor.is_empty() {
             let due = self.last_recolor + RECOLOR_WAVE;
             if Instant::now() >= due {
@@ -11200,18 +12647,11 @@ impl ApplicationHandler for App {
             wake.by(self.blink_flip);
         }
         if let Some(notice) = self.notice.as_ref() {
-            let now = Instant::now();
-            match notice.alpha(now) {
-                None => {
-                    self.notice = None;
-                    self.request_redraw();
-                }
-                Some(alpha) => {
-                    wake.by(notice.wake(now));
-                    if alpha < 1.0 {
-                        self.request_redraw();
-                    }
-                }
+            if notice.shown(Instant::now()) {
+                wake.by(notice.ends());
+            } else {
+                self.notice = None;
+                self.request_redraw();
             }
         }
         if let Some(at) = self.count_at {
@@ -11253,14 +12693,14 @@ impl ApplicationHandler for App {
         self.ask_caret_seam();
         self.step_fling(&mut wake);
         self.step_edge_scroll(&mut wake);
-        // The corner's dot: one frame when its answer changes, and a
+        // The busy sign: one frame when its answer changes, and a
         // wake while work runs, since the end of the coloring sends no
         // sure one.
         let now = Instant::now();
         self.busy.note(self.work().any(), now);
-        let dot = self.busy.shows(now);
-        if dot != self.dot_shown {
-            self.dot_shown = dot;
+        let busy = self.busy.shows(now);
+        if busy != self.busy_shown {
+            self.busy_shown = busy;
             self.request_redraw();
         }
         if let Some(at) = self.busy.wake(now) {
@@ -11292,6 +12732,7 @@ impl ApplicationHandler for App {
             }
             images::Folded::Repaint => {
                 self.band = None;
+                self.page_picture = None;
                 self.request_redraw();
             }
             images::Folded::Nothing => {}
@@ -11366,7 +12807,12 @@ impl ApplicationHandler for App {
             self.drops = wayland_drops(&window, self.waker.clone());
         }
         self.caret_point = takes_a_point(&window);
-        self.gfx = Some(Gfx { window, surface });
+        let size = window.inner_size();
+        self.gfx = Some(Gfx {
+            window,
+            surface,
+            size,
+        });
         self.input_method_on = false;
         self.caret_sent.forget();
         self.rescale(scale);
@@ -11389,7 +12835,7 @@ impl ApplicationHandler for App {
         if let Some(folder) = self.recover_at_start.take() {
             match notes::adopt(&folder) {
                 Some(leftover) => self.recover_here(leftover),
-                None => self.show_notice("The note could not be recovered"),
+                None => self.show_notice(Failed, "The note could not be recovered"),
             }
         } else if !self.second {
             self.offer_leftovers();
@@ -11621,59 +13067,66 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, lines) => -lines,
                     MouseScrollDelta::PixelDelta(p) => -p.y as f32 / self.line_step(),
                 };
-                let over_sidebar = (self.cursor.x as f32) < self.inset();
-                if let Some(overlay) = self.overlay.as_mut() {
-                    let (ux, uy) = (
-                        self.cursor.x as f32 / self.scale,
-                        self.cursor.y as f32 / self.scale,
-                    );
-                    let result = overlay.scroll_at(lines, ux, uy);
-                    self.overlay_result(result);
-                } else if let Some(side) = self.sidebar.as_mut().filter(|_| over_sidebar) {
-                    side.wheel(lines * 3.0, &mut self.outline);
-                    self.move_ownership(PaneAct::WheelSidebar);
-                    self.update_hover();
-                    self.request_redraw();
-                } else if self.on_strip() && self.tabs.wheel(lines) {
-                    // A strip that overflows scrolls sideways; one that
-                    // fits leaves the wheel to the document.
-                    self.request_redraw();
-                } else {
-                    self.scroll_by(lines * 3.0 * self.line_step());
-                    self.move_ownership(PaneAct::WheelDocument);
+                let on_sidebar = self.sidebar.is_some() && (self.cursor.x as f32) < self.inset();
+                match pan_target(self.overlay.is_some(), self.over_status_bar(), on_sidebar) {
+                    PanTarget::Overlay => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            // The wheel with the pointer's place: the
+                            // viewer zooms under it.
+                            let (ux, uy) = (
+                                self.cursor.x as f32 / self.scale,
+                                self.cursor.y as f32 / self.scale,
+                            );
+                            let result = overlay.scroll_at(lines, ux, uy);
+                            self.overlay_result(result);
+                        }
+                    }
+                    PanTarget::Nothing => {}
+                    PanTarget::Sidebar => {
+                        if let Some(side) = self.sidebar.as_mut() {
+                            side.wheel(lines * 3.0, &mut self.outline);
+                        }
+                        self.move_ownership(PaneAct::WheelSidebar);
+                        self.request_redraw();
+                    }
+                    PanTarget::Document => {
+                        // A tab strip that overflows scrolls sideways; one
+                        // that fits leaves the wheel to the document.
+                        if self.on_strip() && self.tabs.wheel(lines) {
+                            self.request_redraw();
+                        } else {
+                            self.scroll_by(lines * 3.0 * self.line_step());
+                            self.move_ownership(PaneAct::WheelDocument);
+                        }
+                    }
                 }
             }
             // A drop opens the way the dialog does, unsaved edits guarded;
             // a folder opens the sidebar on it.
             WindowEvent::DroppedFile(path) => self.drop_path(&path),
+            WindowEvent::CursorEntered { .. } => {
+                // It gives no place. On Windows no move follows when the
+                // pointer comes back where it was, from under a dialog
+                // of the system: the last place is then its place.
+                let at = self.cursor;
+                self.pointer_in = self.window_size().is_none_or(|size| inside(at, size));
+                self.point();
+            }
             WindowEvent::CursorLeft { .. } => {
-                if self.tabs.leave() {
-                    self.request_redraw();
-                }
-                if let Some(side) = self.sidebar.as_mut() {
-                    if side.clear_hover() {
-                        self.request_redraw();
-                    }
-                }
-                if self.tooltip.take().is_some() {
-                    self.request_redraw();
-                }
+                self.pointer_in = false;
+                self.point();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                // A held button reports moves outside the window too:
+                // the pointer is out there, and points at nothing.
+                self.pointer_in = self.window_size().is_none_or(|size| inside(position, size));
                 if self.mouse_muted() {
                     return;
                 }
                 self.cursor = position;
-                // The confirm holds the mouse: only its hover moves.
+                self.point();
+                // The confirm holds the mouse: only its button lights.
                 if self.confirm.is_some() {
-                    let (x, y) = self.ui_cursor();
-                    let changed = self
-                        .confirm
-                        .as_mut()
-                        .is_some_and(|confirm| confirm.hover_at(x, y));
-                    if changed {
-                        self.request_redraw();
-                    }
                     return;
                 }
                 if self.overlay.is_some() {
@@ -11707,14 +13160,14 @@ impl ApplicationHandler for App {
                     }
                     self.request_redraw();
                 } else if self.drag.is_some() {
-                    self.drag_to(position.y as f32);
+                    self.drag_to(position.y as f32 - self.page_top());
                 } else if self.selecting() {
-                    // The edges are the document area's, from under the strip.
-                    let (y, view_h) = (self.view_y(), self.viewport_h());
-                    self.edge_scroll.moved(y, view_h, Instant::now());
+                    self.edge_scroll.moved(
+                        position.y as f32 - self.page_top(),
+                        self.viewport_h(),
+                        Instant::now(),
+                    );
                     self.extend_selection();
-                } else {
-                    self.update_hover();
                 }
             }
             WindowEvent::MouseInput {
@@ -11724,8 +13177,13 @@ impl ApplicationHandler for App {
             } => {
                 // The file manager's gesture: a middle click on a file
                 // row opens it in a new window, this one untouched. A
-                // dialog owns the mouse as it does for the left button.
-                if self.mouse_muted() || self.confirm.is_some() || self.overlay.is_some() {
+                // dialog owns the mouse as it does for the left button,
+                // and the status bar covers the rows under it.
+                if self.mouse_muted()
+                    || self.confirm.is_some()
+                    || self.overlay.is_some()
+                    || self.over_status_bar()
+                {
                     return;
                 }
                 if self.on_strip() {
@@ -11738,6 +13196,24 @@ impl ApplicationHandler for App {
                     let (x, y) = self.ui_cursor();
                     if let Some(path) = self.sidebar.as_ref().and_then(|s| s.file_at(x, y)) {
                         self.open_beside(&path);
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                // The one thing the right button does: with the row
+                // "Copy on right click" on, what `Ctrl+C` does to the
+                // selection. The selection, the bars and the keys stay
+                // as they are, so a notice says that the text was
+                // copied: nothing else on the page shows it. A notice
+                // of another kind that is up stays up.
+                if self.right_press_copies() && self.copy_selection(false) {
+                    let up = notice_up(self.notice.as_ref(), Instant::now());
+                    if copied_is_told(up) {
+                        self.show_notice(Done, COPIED);
                     }
                 }
             }
@@ -11785,6 +13261,9 @@ impl ApplicationHandler for App {
                         return;
                     }
                     self.left_release();
+                    // What the button held is free, and a release can
+                    // draw no frame.
+                    self.point();
                 }
             },
             WindowEvent::Resized(size) => {
@@ -11797,7 +13276,8 @@ impl ApplicationHandler for App {
                 if self.layout.is_some() && scroll::defer_relayout(self.last_pass, SLICE) {
                     self.settle_at = Some(Instant::now() + scroll::SETTLE);
                 }
-                if let Some(gfx) = self.gfx.as_ref() {
+                if let Some(gfx) = self.gfx.as_mut() {
+                    gfx.size = size;
                     // Track only the floating geometry; a maximized or
                     // restored-maximized window must not overwrite it.
                     if !gfx.window.is_maximized() {
@@ -11819,6 +13299,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Touch(t) => self.on_touch(t),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(gfx) = self.gfx.as_mut() {
+                    gfx.size = gfx.window.inner_size();
+                }
                 self.rescale(scale_factor as f32);
             }
             WindowEvent::RedrawRequested => self.redraw(),
@@ -12037,6 +13520,61 @@ mod tests {
         assert!(
             first_flush_due(&[arrival(601, 50, false)], &key),
             "a chunk from the key's end"
+        );
+    }
+
+    /// After a key, the lines whose colors on screen are older than the
+    /// model's reach the layout or the band, whichever still has them.
+    /// The readers of Phase 42 found two ways they were lost: the lines
+    /// a key's walk recolored above it, and the recolors still owed at
+    /// a key that cleared the window and kept the band.
+    #[test]
+    fn a_key_leaves_no_line_with_colors_older_than_the_model_s() {
+        use super::{stale_after_key, StaleAfterKey};
+        let nothing = || StaleAfterKey {
+            owed: Vec::new(),
+            band: Vec::new(),
+            flush: false,
+        };
+        for window_kept in [true, false] {
+            assert_eq!(
+                stale_after_key(window_kept, Vec::new(), 7..7),
+                nothing(),
+                "a key alone"
+            );
+        }
+        assert_eq!(
+            stale_after_key(true, vec![(0, 40..60)], 7..7),
+            StaleAfterKey {
+                owed: vec![(0, 40..60)],
+                ..nothing()
+            },
+            "a window kept: the owed lines stay owed, for the wave"
+        );
+        assert_eq!(
+            stale_after_key(true, vec![(0, 40..60)], 4..7),
+            StaleAfterKey {
+                owed: vec![(0, 40..60), (0, 4..7)],
+                band: Vec::new(),
+                flush: true,
+            },
+            "a window kept: the lines the key recolored are shaped at once"
+        );
+        assert_eq!(
+            stale_after_key(false, vec![(0, 40..60)], 7..7),
+            StaleAfterKey {
+                band: vec![(0, 40..60)],
+                ..nothing()
+            },
+            "a window cleared: the owed lines are painted again in the band"
+        );
+        assert_eq!(
+            stale_after_key(false, Vec::new(), 4..7),
+            StaleAfterKey {
+                band: vec![(0, 4..7)],
+                ..nothing()
+            },
+            "a window cleared: so are the lines the key recolored"
         );
     }
 
@@ -12308,6 +13846,16 @@ mod tests {
         );
         assert_eq!(super::row_height(&code, &cfg), lines, "a code file");
         assert_eq!(super::row_height(&plain, &cfg), body, "a text file");
+        // The row follows the measures of the settings.
+        let loose = ViewConfig {
+            measures: metrics::Measures {
+                line: 2.0,
+                gap: 2.0,
+            },
+            ..cfg.clone()
+        };
+        assert_eq!(super::row_height(&page, &loose), 2.0 * 16.0 * 1.5);
+        assert_eq!(super::row_height(&code, &loose), 2.0 * 12.0 * 1.5);
     }
 
     #[test]
@@ -12481,91 +14029,126 @@ mod tests {
         use super::Kept;
         let top = a_top_place();
         assert_eq!(Kept::Top(top).under_snap(true), None);
-        assert_eq!(Kept::Distance(2000.0).under_snap(true), None);
+        assert_eq!(Kept::Distance(2000.0, None).under_snap(true), None);
         assert_eq!(
             Kept::Caret(300.0).under_snap(true),
             Some(Kept::Caret(300.0)),
             "the caret's row at its height agrees with the edit"
         );
         assert_eq!(
-            Kept::Edit(2000.0).under_snap(true),
-            Some(Kept::Edit(2000.0)),
+            Kept::Edit(2000.0, None).under_snap(true),
+            Some(Kept::Edit(2000.0, None)),
             "the view of an edit made in view agrees with the edit"
         );
         assert_eq!(Kept::Top(top).under_snap(false), Some(Kept::Top(top)));
         assert_eq!(
-            Kept::Distance(2000.0).under_snap(false),
-            Some(Kept::Distance(2000.0))
+            Kept::Distance(2000.0, None).under_snap(false),
+            Some(Kept::Distance(2000.0, None))
         );
     }
 
     #[test]
     fn an_edit_in_view_keeps_the_scroll_and_an_edit_out_of_view_keeps_nothing() {
+        use super::view::Stood;
         use super::Kept;
         let (row_h, view_h) = (20.0, 600.0);
+        let place = |below: DocY| Stood::Caret(below, None);
         assert_eq!(
-            Kept::of_edit(Some(2300.0), row_h, 2000.0, view_h),
-            Some(Kept::Edit(2000.0)),
-            "the row of the edit stands in the view"
+            Kept::of_edit(Some(2300.0), row_h, 2000.0, view_h, place),
+            Some(Kept::Edit(2000.0, Some(Stood::Caret(300.0, None)))),
+            "the row of the edit stands in the view, and its height is the place"
         );
         assert_eq!(
-            Kept::of_edit(Some(100.0), row_h, 2000.0, view_h),
+            Kept::of_edit(Some(100.0), row_h, 2000.0, view_h, place),
             None,
             "an edit above the view: the view goes to the caret"
         );
         assert_eq!(
-            Kept::of_edit(Some(9000.0), row_h, 2000.0, view_h),
+            Kept::of_edit(Some(9000.0), row_h, 2000.0, view_h, place),
             None,
             "an edit under the view"
         );
         assert_eq!(
-            Kept::of_edit(Some(1992.0), row_h, 2000.0, view_h),
+            Kept::of_edit(Some(1992.0), row_h, 2000.0, view_h, place),
             None,
             "a row the top edge cuts is brought into view"
         );
         assert_eq!(
-            Kept::of_edit(None, row_h, 2000.0, view_h),
+            Kept::of_edit(None, row_h, 2000.0, view_h, place),
             None,
             "no row to read"
         );
         assert_eq!(
-            Kept::of_edit(Some(100.0), row_h, 0.0, view_h),
+            Kept::of_edit(Some(100.0), row_h, 0.0, view_h, place),
             None,
             "at the top of the file the view stays"
         );
-        assert_eq!(Kept::Edit(2000.0).zoomed(1.5), Kept::Edit(3000.0));
+        assert_eq!(
+            Kept::Edit(2000.0, None).zoomed(1.5),
+            Kept::Edit(3000.0, None)
+        );
         let row = |y: DocY| oryx::edit::caret::CaretBox {
             x: 80.0,
             y,
             h: row_h,
         };
         assert_eq!(
-            Kept::Edit(2000.0).edit_holds(row(2300.0), view_h),
+            Kept::Edit(2000.0, None).brings_row(row(2300.0), view_h),
             Some(true)
         );
         assert_eq!(
-            Kept::Edit(2000.0).edit_holds(row(40.0), view_h),
+            Kept::Edit(2000.0, None).brings_row(row(40.0), view_h),
             Some(false),
             "the caret ended far from the edit"
         );
         assert_eq!(
-            Kept::Edit(2000.0).edit_holds(row(2590.0), view_h),
+            Kept::Edit(2000.0, None).brings_row(row(2590.0), view_h),
             Some(false),
             "a row the bottom edge cuts"
         );
-        assert_eq!(Kept::Caret(300.0).edit_holds(row(2300.0), view_h), None);
-        assert_eq!(Kept::Distance(2000.0).edit_holds(row(2300.0), view_h), None);
-        assert!(Kept::Edit(2000.0).shows_caret() && Kept::Caret(300.0).shows_caret());
-        assert!(!Kept::Distance(2000.0).shows_caret());
+        assert_eq!(
+            Kept::Caret(300.0).brings_row(row(40.0), view_h),
+            Some(true),
+            "a kept caret lands by the caret's own row, wherever it is"
+        );
+        assert_eq!(
+            Kept::Distance(2000.0, None).brings_row(row(2300.0), view_h),
+            None
+        );
+        assert!(Kept::Edit(2000.0, None).shows_caret() && Kept::Caret(300.0).shows_caret());
+        assert!(!Kept::Distance(2000.0, None).shows_caret());
     }
 
     #[test]
     fn a_zoom_step_on_a_view_that_waits_grows_a_distance_and_holds_a_place() {
+        use super::view::Stood;
         use super::Kept;
         let top = a_top_place();
-        assert_eq!(Kept::Distance(2000.0).zoomed(1.5), Kept::Distance(3000.0));
+        assert_eq!(
+            Kept::Distance(2000.0, None).zoomed(1.5),
+            Kept::Distance(3000.0, None)
+        );
         assert_eq!(Kept::Caret(300.0).zoomed(1.5), Kept::Caret(300.0));
         assert_eq!(Kept::Top(top).zoomed(1.5), Kept::Top(top));
+        // A distance a reload read a place for: the place, which the
+        // step leaves as it is.
+        assert_eq!(
+            Kept::Distance(2000.0, Some(Stood::Caret(300.0, None))).zoomed(1.5),
+            Kept::Caret(300.0)
+        );
+        assert_eq!(
+            Kept::Distance(2000.0, Some(Stood::Top(top))).zoomed(1.5),
+            Kept::Top(top)
+        );
+        // The view of an edit has its place too, and takes it.
+        assert_eq!(
+            Kept::Edit(2000.0, Some(Stood::Caret(300.0, None))).zoomed(1.5),
+            Kept::Caret(300.0)
+        );
+        assert_eq!(
+            Kept::Edit(2000.0, Some(Stood::Top(top))).zoomed(1.5),
+            Kept::Top(top)
+        );
     }
 
     #[test]
@@ -12951,18 +14534,51 @@ mod tests {
     }
 
     #[test]
+    fn a_step_of_the_dialog_that_changes_nothing_lays_nothing_out() {
+        use super::view_changes;
+        use oryx::layout::ViewConfig;
+        let cfg = ViewConfig {
+            body_family: "DejaVu Sans".into(),
+            code_family: "Courier Prime".into(),
+            body_size: 15.0,
+            code_size: 14.0,
+            ..ViewConfig::default()
+        };
+        let (fonts, sizes, scale) = (("DejaVu Sans", "Courier Prime"), (15.0, 14.0), 1.05);
+        assert!(
+            !view_changes(&cfg, scale, fonts, sizes, scale),
+            "the values in use"
+        );
+        let asks = [
+            ("the body font", ("Other", fonts.1), sizes, scale),
+            ("the code font", (fonts.0, "Other"), sizes, scale),
+            ("the body size", fonts, (16.0, sizes.1), scale),
+            ("the code size", fonts, (sizes.0, 13.0), scale),
+            ("the interface scale", fonts, sizes, 1.1),
+        ];
+        for (what, fonts, sizes, asked_scale) in asks {
+            assert!(
+                view_changes(&cfg, scale, fonts, sizes, asked_scale),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
     fn a_page_set_aside_is_measured_again_when_its_type_changes() {
         use super::same_layout;
         use oryx::layout::ViewConfig;
         let kept = ViewConfig::default();
         assert!(same_layout(&kept, &kept.clone()));
         type Change = fn(&mut ViewConfig);
-        let changes: [(&str, Change); 5] = [
+        let changes: [(&str, Change); 7] = [
             ("the body font", |cfg| cfg.body_family = "Other".into()),
             ("the code font", |cfg| cfg.code_family = "Other".into()),
             ("the body size", |cfg| cfg.body_size += 1.0),
             ("the code size", |cfg| cfg.code_size += 1.0),
             ("the zoom", |cfg| cfg.zoom *= 1.1),
+            ("the height of a row", |cfg| cfg.measures.line = 2.0),
+            ("the space between blocks", |cfg| cfg.measures.gap = 2.0),
         ];
         for (what, change) in changes {
             let mut now = kept.clone();
@@ -13282,15 +14898,15 @@ mod tests {
         use oryx::layout::DirectionMode;
         assert_eq!(
             super::direction_notice(DirectionMode::Auto),
-            "reading direction: automatic"
+            "Reading direction: automatic"
         );
         assert_eq!(
             super::direction_notice(DirectionMode::Rtl),
-            "reading direction: right to left"
+            "Reading direction: right to left"
         );
         assert_eq!(
             super::direction_notice(DirectionMode::Ltr),
-            "reading direction: left to right"
+            "Reading direction: left to right"
         );
     }
 
@@ -13486,6 +15102,192 @@ mod tests {
             Some(0.0),
             "up from the top holds the start"
         );
+    }
+
+    /// A window's rows: a margin above and under the page, as high as
+    /// the sidebar's pad at each scale, then the status bar. They add
+    /// up to the window. A comic has no margin, and neither has a
+    /// window too low for them.
+    #[test]
+    fn a_window_has_a_margin_above_and_under_the_page() {
+        use super::Rows;
+        let rows = Rows::of(false, true, 1.0, 600);
+        assert_eq!((rows.margin, rows.view, rows.bar), (10, 580, 0));
+        assert_eq!(rows.above_bar(), 600);
+        let rows = Rows::of(true, true, 1.0, 600);
+        assert_eq!((rows.margin, rows.view, rows.bar), (10, 556, 24));
+        assert_eq!(rows.above_bar(), 576, "the sidebar ends at the bar");
+        let rows = Rows::of(true, true, 1.25, 600);
+        assert_eq!(
+            (rows.margin, rows.view, rows.bar),
+            (13, 544, 30),
+            "12.5 rows of margin, rounded"
+        );
+        assert_eq!(Rows::of(false, false, 1.0, 600).view, 600, "a comic");
+        assert_eq!(Rows::of(true, false, 1.0, 600).view, 576, "a comic");
+        assert_eq!(Rows::of(false, true, 1.0, 80).margin, 10, "eight margins");
+        assert_eq!(Rows::of(false, true, 1.0, 79).margin, 0);
+        assert_eq!(Rows::of(false, true, 1.0, 79).view, 79);
+        for window_h in 0..700 {
+            for scale in [1.0, 1.1, 1.25, 1.4375, 2.0] {
+                for (bar, margins) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let rows = Rows::of(bar, margins, scale, window_h);
+                    assert_eq!(
+                        2 * rows.margin + rows.view + rows.bar,
+                        window_h,
+                        "{window_h} rows at {scale}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The pointer on the page: its height less the margin, and on the
+    /// nearest row of the page when it is in a margin.
+    #[test]
+    fn the_pointer_in_a_margin_is_on_the_nearest_row_of_the_page() {
+        assert_eq!(super::page_y(10.0, 10.0, 580.0), 0.0);
+        assert_eq!(super::page_y(110.0, 10.0, 580.0), 100.0);
+        assert_eq!(super::page_y(3.0, 10.0, 580.0), 0.0, "the margin above");
+        assert_eq!(super::page_y(589.0, 10.0, 580.0), 579.0, "the last row");
+        assert_eq!(super::page_y(597.0, 10.0, 580.0), 579.0, "the margin under");
+        assert_eq!(super::page_y(42.0, 0.0, 600.0), 42.0, "no margin");
+        assert_eq!(super::page_y(5.0, 0.0, 0.0), 0.0, "no row");
+    }
+
+    /// The help page has no line numbers and no cap. With numbers wider
+    /// than the page's margin, a return that left their room at zero
+    /// laid the whole file out again.
+    #[test]
+    fn a_return_from_the_help_page_gives_back_what_the_layout_was_made_with() {
+        use oryx::layout::{DirectionMode, ViewConfig};
+        let stashed = ViewConfig {
+            direction: DirectionMode::Rtl,
+            gutter: 96.0,
+            column: Some(600.5),
+            ..ViewConfig::default()
+        };
+        let mut cfg = ViewConfig::default();
+        assert_eq!((cfg.gutter, cfg.column), (0.0, None), "the help page's");
+        super::give_view_back(&mut cfg, &stashed);
+        assert_eq!(cfg.gutter, 96.0, "the room for line numbers");
+        assert_eq!(cfg.column, Some(600.5), "the cap on the text column");
+        assert_eq!(cfg.direction, DirectionMode::Rtl);
+    }
+
+    #[test]
+    fn the_text_width_caps_a_text_file_and_the_editor_of_a_markdown_file() {
+        // The markdown source in the editor, a text file, a notice.
+        assert!(
+            super::column_capped(false, true, false),
+            "a text file, read or edited"
+        );
+        assert!(
+            super::column_capped(true, false, false),
+            "the editor of a markdown file"
+        );
+        assert!(
+            !super::column_capped(false, false, false),
+            "a markdown page that is read and a code file keep the page's width"
+        );
+        assert!(
+            !super::column_capped(false, true, true),
+            "the notice of a file that did not open is not that file"
+        );
+    }
+
+    #[test]
+    fn a_document_takes_the_spacing_of_its_kind() {
+        use super::{line_measures, spaced_as, Spaced};
+        use oryx::doc::model::Document;
+        use oryx::layout::metrics;
+        use oryx::platform::config::Config;
+        let config = Config {
+            code_text_spacing: 150,
+            markdown_spacing: 70,
+            ..Config::default()
+        };
+        let lines = metrics::Measures::spaced(150);
+        let page = metrics::Measures::spaced(70);
+        assert_ne!(lines, page);
+        assert_eq!(line_measures(&config, Spaced::Lines), lines);
+        assert_eq!(line_measures(&config, Spaced::Page), page);
+        assert_eq!(
+            line_measures(&config, Spaced::Pictures),
+            metrics::Measures::STANDARD,
+            "a comic has no line to space"
+        );
+        // At install each document has the rows of before.
+        for kind in [Spaced::Lines, Spaced::Page, Spaced::Pictures] {
+            assert_eq!(
+                line_measures(&Config::default(), kind),
+                metrics::Measures::STANDARD
+            );
+        }
+
+        // The kind of each document.
+        let code = Document {
+            code_file: true,
+            ..Document::default()
+        };
+        let text = Document {
+            plain_file: true,
+            ..Document::default()
+        };
+        let comic = Document {
+            comic_file: true,
+            ..Document::default()
+        };
+        let markdown = Document::default();
+        assert_eq!(spaced_as(&code, false), Spaced::Lines, "a code file");
+        assert_eq!(spaced_as(&text, false), Spaced::Lines, "a text file");
+        assert_eq!(
+            spaced_as(&markdown, false),
+            Spaced::Page,
+            "a markdown page, a book, the help page"
+        );
+        assert_eq!(spaced_as(&comic, false), Spaced::Pictures, "a comic");
+        // The notice of a file that did not open is a page of Oryx,
+        // whatever the file was.
+        for document in [&code, &text, &comic, &markdown] {
+            assert_eq!(spaced_as(document, true), Spaced::Page);
+        }
+    }
+
+    /// The wheel and a swipe: an open dialog takes them wherever they
+    /// are, the status bar takes none, even over the sidebar's column,
+    /// then the sidebar or the page.
+    #[test]
+    fn the_status_bar_takes_no_wheel_and_no_swipe() {
+        use super::{pan_target, PanTarget};
+        assert!(pan_target(false, true, true) == PanTarget::Nothing);
+        assert!(pan_target(false, true, false) == PanTarget::Nothing);
+        assert!(pan_target(false, false, true) == PanTarget::Sidebar);
+        assert!(pan_target(false, false, false) == PanTarget::Document);
+        for (on_bar, on_sidebar) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(pan_target(true, on_bar, on_sidebar) == PanTarget::Overlay);
+        }
+    }
+
+    /// The status bar takes a whole number of pixels from the view, at
+    /// each scale, none while it is off, and none in a window under
+    /// three bars high.
+    #[test]
+    fn the_status_bar_takes_whole_rows_from_a_window_with_room_for_it() {
+        assert_eq!(super::bar_rows(false, 1.0, 600), 0, "off");
+        assert_eq!(super::bar_rows(true, 1.0, 600), 24);
+        assert_eq!(super::bar_rows(true, 1.25, 600), 30);
+        assert_eq!(super::bar_rows(true, 1.1, 600), 26, "26.4 rows, rounded");
+        assert_eq!(super::bar_rows(true, 2.0, 600), 48);
+        assert_eq!(super::bar_rows(true, 1.0, 72), 24, "three bars high");
+        assert_eq!(super::bar_rows(true, 1.0, 71), 0);
+        assert_eq!(super::bar_rows(true, 1.0, 0), 0);
+        for height in 0..200 {
+            assert!(
+                super::bar_rows(true, 1.25, height) < height.max(1),
+                "{height}"
+            );
+        }
     }
 
     #[test]
@@ -13906,6 +15708,95 @@ mod tests {
             super::DiskVerdict::Back,
             "back after the mark: the mark clears and the file reloads"
         );
+    }
+
+    /// A right click copies with the setting on, a selection in the
+    /// document and the pointer on the page: not on a dialog, the
+    /// status bar, the sidebar or a field's bar.
+    #[test]
+    fn a_right_click_copies_the_selection_on_the_page_alone() {
+        use super::{right_click_copies, PanTarget};
+        assert!(right_click_copies(true, true, PanTarget::Document, false));
+        assert!(
+            !right_click_copies(false, true, PanTarget::Document, false),
+            "the setting is off"
+        );
+        assert!(
+            !right_click_copies(true, false, PanTarget::Document, false),
+            "nothing is selected"
+        );
+        for target in [PanTarget::Overlay, PanTarget::Nothing, PanTarget::Sidebar] {
+            assert!(!right_click_copies(true, true, target, false));
+        }
+        assert!(
+            !right_click_copies(true, true, PanTarget::Document, true),
+            "on a field's bar"
+        );
+    }
+
+    /// A notice is up for its time. Past it, a right click that copies
+    /// shows "Copied", before the loop has taken the old notice away.
+    #[test]
+    fn a_notice_past_its_time_is_not_up() {
+        use super::{copied_is_told, notice_up};
+        use oryx::ui::notice::{Kind, Notice, HOLD};
+        let born = std::time::Instant::now();
+        let saved = Notice::new(Kind::Done, "Saved", born);
+        assert_eq!(notice_up(None, born), None);
+        assert_eq!(notice_up(Some(&saved), born), Some("Saved"));
+        let late = born + HOLD - std::time::Duration::from_millis(1);
+        assert_eq!(notice_up(Some(&saved), late), Some("Saved"));
+        assert!(!copied_is_told(notice_up(Some(&saved), late)));
+        assert_eq!(notice_up(Some(&saved), born + HOLD), None);
+        assert!(copied_is_told(notice_up(Some(&saved), born + HOLD)));
+    }
+
+    /// "Copied" is shown over nothing and over itself. A notice of
+    /// another kind stays up: the copy is made without its sign.
+    #[test]
+    fn copied_is_told_when_no_other_notice_is_up() {
+        use super::{copied_is_told, COPIED};
+        assert!(copied_is_told(None));
+        assert!(copied_is_told(Some(COPIED)), "a second copy starts it over");
+        for up in [
+            "The file changed on disk",
+            "The file changed on disk, autosave waits for your Ctrl+S",
+            "The file was deleted on disk",
+            "Saved",
+        ] {
+            assert!(!copied_is_told(Some(up)), "{up:?} stays up");
+        }
+    }
+
+    /// A move outside the window, which a held button reports, is not
+    /// in it: past the right and the bottom edges, and left of and
+    /// above the window. The last pixel row and column are in it.
+    #[test]
+    fn a_move_outside_the_window_is_not_in_it() {
+        use super::inside;
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+        let size = PhysicalSize::new(1000, 600);
+        let at = |x: f64, y: f64| inside(PhysicalPosition::new(x, y), size);
+        assert!(at(0.0, 0.0), "the top-left pixel");
+        assert!(at(999.5, 599.5), "the last pixel");
+        assert!(at(500.0, 300.0));
+        assert!(!at(1000.0, 300.0), "past the right edge");
+        assert!(!at(500.0, 600.0), "past the bottom edge");
+        assert!(!at(-1.0, 300.0), "left of the window");
+        assert!(!at(500.0, -0.5), "above the window");
+        assert!(!at(1100.0, 300.0), "a drag let go outside");
+    }
+
+    /// The status bar shows the size the disk gave at the last look,
+    /// none for a file deleted on the disk and none for the note.
+    #[test]
+    fn the_bar_s_size_is_the_one_last_seen_on_the_disk() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let seen = Some((UNIX_EPOCH + Duration::from_secs(10), 12_345));
+        assert_eq!(super::shown_size(seen, false, false), Some(12_345));
+        assert_eq!(super::shown_size(seen, true, false), None, "deleted");
+        assert_eq!(super::shown_size(seen, false, true), None, "the note");
+        assert_eq!(super::shown_size(None, false, false), None, "not saved yet");
     }
 
     /// A folder that refuses the look is not a deletion: the stat's

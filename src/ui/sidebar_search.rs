@@ -14,8 +14,9 @@ use crate::paint::painter::Painter;
 use crate::style::fonts::{BODY_FAMILY, CODE_FAMILY};
 use crate::style::theme::Theme;
 use crate::ui::overlay::{dim, soft};
+use crate::ui::parts::{self, Pill};
 use crate::ui::search::{draw_field, FieldView};
-use crate::ui::sidebar::{draw_row_ground, CAPTION_H, PAD, ROW_H};
+use crate::ui::sidebar::{CAPTION_H, PAD, ROW_H};
 use crate::ui::textfield::TextField;
 use crate::workspace_search::{ContentHit, FileHit};
 
@@ -214,13 +215,19 @@ impl SidebarSearchState {
         self.scroll = 0.0;
     }
 
+    /// The number of result rows: a file a row in the file view, a
+    /// header or a line a row in the content view.
+    pub fn row_count(&self) -> usize {
+        match self.view {
+            FilesView::FileSearch => self.files.len(),
+            FilesView::ContentSearch => self.rows.len(),
+            FilesView::Tree => 0,
+        }
+    }
+
     /// The results' full height, headers included where there are any.
     pub fn content_h(&self) -> f32 {
-        match self.view {
-            FilesView::FileSearch => self.files.len() as f32 * ROW_H,
-            FilesView::ContentSearch => self.rows.len() as f32 * ROW_H,
-            FilesView::Tree => 0.0,
-        }
+        self.row_count() as f32 * ROW_H
     }
 
     fn max_scroll(&self, list_h: f32) -> f32 {
@@ -487,15 +494,9 @@ fn draw_file_results(
         }
         slot += 1;
         let attended = owns_keys && index == state.selected;
-        draw_row_ground(
-            painter,
-            width,
-            ry,
-            false,
-            attended,
-            ui.sidebar_fg,
-            ui.sidebar_dir,
-        );
+        if attended {
+            parts::pill(painter, 0.0, ry, width, Pill::Pointed(ui.sidebar_fg));
+        }
         draw_hit_path(painter, theme, width, ry, &state.files[index], attended);
     }
     if matches!(
@@ -656,7 +657,7 @@ fn draw_content_results(
                     soft(ui.sidebar_fg),
                 );
                 let avail = width - PAD - 18.0;
-                let shown = crate::ui::sidebar::fit(&path, avail, |text| {
+                let shown = crate::ui::parts::fit(&path, avail, |text| {
                     painter.advances(text, BODY_FAMILY, TEXT_SIZE, 700)
                 });
                 painter.text(
@@ -671,15 +672,9 @@ fn draw_content_results(
             }
             ContentRow::Hit(at) => {
                 let attended = owns_keys && index == state.selected;
-                draw_row_ground(
-                    painter,
-                    width,
-                    ry,
-                    false,
-                    attended,
-                    ui.sidebar_fg,
-                    ui.sidebar_dir,
-                );
+                if attended {
+                    parts::pill(painter, 0.0, ry, width, Pill::Pointed(ui.sidebar_fg));
+                }
                 draw_hit_line(painter, theme, width, ry, &state.content[at], attended);
             }
         }
@@ -723,7 +718,7 @@ fn draw_hit_line(
     };
     let accent = ui.sidebar_dir;
     let number = hit.line_number.to_string();
-    let number = crate::ui::sidebar::fit(&number, GUTTER_W - 8.0, |text| {
+    let number = crate::ui::parts::fit(&number, GUTTER_W - 8.0, |text| {
         painter.advances(text, CODE_FAMILY, LINE_SIZE, 400)
     });
     painter.text(
@@ -813,7 +808,7 @@ fn draw_status(painter: &mut Painter, theme: &Theme, width: f32, state: &Sidebar
         _ => fg,
     };
     let avail = width - 2.0 * PAD;
-    let shown = crate::ui::sidebar::fit(&text, avail, |t| {
+    let shown = crate::ui::parts::fit(&text, avail, |t| {
         painter.advances(t, BODY_FAMILY, TEXT_SIZE, 400)
     });
     painter.text(
@@ -867,7 +862,7 @@ mod tests {
         let theme = Theme::default_dark();
         let mut file = hit("abcdefghijklmnopqrstuvwxyz.md");
         let avail = painter.measure("abc\u{2026}", BODY_FAMILY, TEXT_SIZE, 400) + 0.1;
-        let shown = crate::ui::sidebar::fit(&file.relative_path, avail, |text| {
+        let shown = crate::ui::parts::fit(&file.relative_path, avail, |text| {
             painter.advances(text, BODY_FAMILY, TEXT_SIZE, 400)
         });
         assert_eq!(shown, "abc\u{2026}");
@@ -884,7 +879,7 @@ mod tests {
         let theme = Theme::default_dark();
         let file = hit("abc/long-filename.md");
         let avail = painter.measure("abc\u{2026}", BODY_FAMILY, TEXT_SIZE, 400) + 0.1;
-        let shown = crate::ui::sidebar::fit(&file.relative_path, avail, |text| {
+        let shown = crate::ui::parts::fit(&file.relative_path, avail, |text| {
             painter.advances(text, BODY_FAMILY, TEXT_SIZE, 400)
         });
         assert_eq!(shown, "abc\u{2026}");
@@ -900,7 +895,7 @@ mod tests {
         let theme = Theme::default_dark();
         let mut content = line("a.rs", 1, "abcdefghijklmnopqrstuvwxyz");
         let avail = painter.measure("abc\u{2026}", CODE_FAMILY, LINE_SIZE, 400) + 0.1;
-        let shown = crate::ui::sidebar::fit(&content.line_text, avail, |text| {
+        let shown = crate::ui::parts::fit(&content.line_text, avail, |text| {
             painter.advances(text, CODE_FAMILY, LINE_SIZE, 400)
         });
         assert_eq!(shown, "abc\u{2026}");

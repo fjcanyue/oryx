@@ -66,6 +66,8 @@ On a non-Latin keyboard layout, such as Cyrillic or Greek, or a layout with acce
 |---|---|
 | `Ctrl+E` | Switch between reading and editing |
 | `Escape` | Back to reading |
+| `F8` | Focus mode: the text around the line you write is dimmed |
+| `F9` | Typewriter mode: the line you write stays in the middle of the window |
 | `Ctrl+X` | Cut the selection, or the line when nothing is selected |
 | `Ctrl+V` | Paste; a line cut or copied whole goes back above the current line |
 | `Ctrl+Z` | Undo |
@@ -108,7 +110,8 @@ With text selected, typing a bracket, a quote, `*`, `_` or a backtick wraps the 
 | Key | What it does |
 |---|---|
 | `Ctrl+T` | Choose a theme: arrows to preview, `Enter` to keep, `Escape` to go back |
-| `Ctrl+,` | Settings: fonts, sizes, interface scale, line numbers, word count, autosave and input method |
+| `Ctrl+,` | Settings: fonts, sizes, interface scale, line numbers, status bar, text width, line spacing, front matter, autosave, input method, copy on right click, typewriter mode, focus mode and the PDF's settings |
+| `Tab` / `Shift+Tab` | In the settings, go to the next / previous tab |
 | `Ctrl+Plus` / `Ctrl+Minus` | Zoom in / out; in a comic, switch between page width, whole page and two pages |
 | `Ctrl+0` | Reset the zoom; in a comic, show the whole page |
 | `Ctrl+J` | Justify the text on or off (markdown and books) |
@@ -129,8 +132,7 @@ With text selected, typing a bracket, a quote, `*`, `_` or a backtick wraps the 
 
 | Key | What it does |
 |---|---|
-| `Ctrl+P` | Export to PDF with your export settings |
-| `Ctrl+Shift+P` | Choose the export settings (theme, fonts, page size), then export |
+| `Ctrl+P` | Export to PDF, with the settings of the PDF tab (`Ctrl+,`) |
 
 ## Help
 
@@ -157,6 +159,7 @@ With text selected, typing a bracket, a quote, `*`, `_` or a backtick wraps the 
 | Click on a tab above the page | Show its file, where you left it |
 | Click on a tab's cross, or middle click on the tab | Close it |
 | Mouse wheel over the tabs | Scroll them, when they do not fit |
+| Right click on the page | Copy the selection, when `Copy on right click` is on in the settings |
 | `Ctrl` + mouse wheel | Zoom |
 | Back and forward mouse buttons | Same as `Alt+Left` / `Alt+Right` |
 

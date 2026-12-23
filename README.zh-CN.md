@@ -9,8 +9,8 @@
 </picture>
 </h1>
 
-**原生代码与文本编辑器，自带最快的 Markdown 渲染器**。<br>
-完整规范的 Markdown、LaTeX 数学公式，以及电子书和漫画阅读，都由自研渲染引擎呈现，<br>
+**写笔记、写文章、写代码的快速日常编辑器，自带最快的 Markdown 渲染器。**<br>
+大文件不到一秒即开，Markdown 显示成排好版的页面，还能读电子书和漫画。<br>
 支持 Linux、Windows 和 macOS。
 
 <a href="https://github.com/wmahfoudh/oryx/releases"><img alt="Release" src="https://img.shields.io/github/v/release/wmahfoudh/oryx?style=for-the-badge&label=RELEASE&color=purple"></a>
@@ -21,11 +21,15 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) · 功能、快捷键等说明文档只有英文版
 
-<img src="images/oryx.gif" alt="Oryx 演示：Markdown 与数学公式、8 MB 文件、194 MB 文件、PDF 导出、代码、主题、电子书和漫画">
+<img src="images/oryx.gif" alt="Oryx 演示：Markdown 与数学公式、专注模式和打字机模式、8 MB 文件、PDF 导出、194 MB 文件、代码、主题、电子书和漫画">
 
 </div>
 
-Oryx 是一款面向日常使用的代码与文本编辑器，为键盘优先的工作流而设计。文件打开即是阅读模式，`Ctrl+E` 在阅读与编辑之间即时切换。没有菜单，也没有工具栏，界面不挡路，你可以专心于代码、写作和阅读。它是真正的原生应用，运行在自己的渲染引擎上（不内嵌浏览器，也不用 Electron），把纯粹的速度和干净的排版结合在一起：显示一个 **8 MB** 的 Markdown 文件只需**几毫秒**（可以用 [examples](examples/) 目录里的 `markdown-challenge.md` 亲自试试）。
+Oryx 是一款可以整天使用的编辑器，凡是文字的东西都能交给它：笔记、文章、脚本、配置文件、日志。日常需要的工具它都有，同时保持简单和快速。
+
+Markdown 文件打开就是排好版的页面，标题、表格、图片和公式都在。按 `Ctrl+E` 编辑，再按一次 `Ctrl+E` 回到页面。没有菜单，也没有工具栏，一切都可以用键盘完成。
+
+如今 Markdown 无处不在。如果你和 AI 助手一起工作，就会读到很多：回答、计划、报告。Oryx 最初是一个 Markdown 阅读器，而且是[最快的一个](PERFORMANCE.md#oryx-beside-other-editors)。想亲眼看看，打开 [examples](examples/) 目录里的 `markdown-challenge.md`：8 MB 的 Markdown，不到一秒就上屏。上游作者试过的其他编辑器要 6 到 40 秒，或者根本显示不出来。
 
 ## 本 fork 新增的功能
 
@@ -68,87 +72,111 @@ Oryx 是一款面向日常使用的代码与文本编辑器，为键盘优先的
 
 ### 多大的文件都快
 
-Oryx 打开文件时只排版最先看到的几屏，其余部分交给后台，由多个 CPU 核心处理。滚动时内存占用保持平稳，因为只绘制可见区域；窗口空闲时 CPU 占用为零。为了让它在这个规模上不卡顿，我们在工程上下了很多功夫，并在最大 200 MB 的文件上做过测试，所以即使是没有独立显卡的旧笔记本，Oryx 也能流畅运行。上游在每次发布前都会检查 Oryx 的[性能](PERFORMANCE.md)。
+Oryx 显示文件的第一页用不了一秒，哪怕文件有 200 MB。它是原生应用，里面没有网页浏览器，在旧笔记本上也运行良好。上游在每次发布前都会测量：具体数字以及与其他编辑器的对比，见 [PERFORMANCE.md](PERFORMANCE.md)。
 
-### 直接使用文件系统
+### 专心写作
 
-Oryx 直接在你的磁盘上工作：没有仓库（vault），没有书库，也不需要导入。文件照旧放在普通文件夹里就好。从侧栏打开任何文件，按 `Ctrl+O`，把文件或文件夹拖进窗口，或者在终端里运行 `oryx notes.md`，都可以。侧栏一边显示当前文件夹，一边显示当前文件的大纲。
+按 `F8`，正在写的这一行周围的文字会变暗。按 `F9`，文字滚动时你写的这一行始终停在窗口中间。文字的宽度和行与行之间的间距也都可以选择。
 
-在侧栏切换到别的文件，稍后回来，滚动位置原样保留。`Alt+Left` 和 `Alt+Right` 在文件历史中后退和前进，或在同一文档的不同位置之间跳转，就像浏览器一样。中键点击侧栏里的任意文件，或按 `Ctrl+Enter`，会在另一个 Oryx 窗口里打开它。打开的文件在页面上方排成标签页，点击标签页就回到对应的文件。
+字数和阅读时间显示在窗口底部。想随手记点东西，按 `Ctrl+M` 直接开写。你打字的时候 Oryx 会留一份副本，崩溃或断电之后把笔记还给你。
 
-<p align="center"><img src="images/sidebar.png" alt="Oryx 的侧栏：显示一个笔记文件夹，并打开了一篇笔记" width="800"></p>
+文章写好后，带着格式复制进邮件或 Word 文档，或者按 `Ctrl+P` 生成 PDF。
 
-### 完整的 Markdown 与更多功能
+<p align="center"><img src="images/focus.png" alt="在 Oryx 中开着专注模式和打字机模式写文章：中间五行是全彩的，其余部分变暗" width="800"></p>
 
-Oryx 支持 CommonMark、GitHub Flavored Markdown 和 Markdown Guide 的扩展，包括表格、脚注、提示块（alert）、定义列表和缩写。它渲染 GitHub 风格的 HTML，例如徽标、居中块和可折叠区块，并把远程图片和徽标缓存到本地，离线时照样可见。
+### 代码
 
-数学公式支持 TeX、LaTeX、AMS、KaTeX 和 MediaWiki 语法，用 STIX Two Math 字体排版，在 PDF 导出中保持一致。标记为 `mermaid` 的围栏代码块会直接渲染成图表，由不含浏览器的原生渲染器绘制；点击图片或图表，可以在查看器里单独放大查看，滚轮以指针为基准缩放，`Ctrl+C` 复制图片。支持的语法见 [SYNTAX.md](SYNTAX.md)，数学语法和命令见 [MATH.md](MATH.md)。按 `F1` 打开速查页，涵盖语法、数学公式和快捷键。
+Oryx 是一个能应付日常代码的完整编辑器：脚本、配置文件、网页，或者项目里的一处修改。它为一百多种文件扩展名的代码着色，你可以：
 
-<p align="center"><img src="images/markdown.png" alt="Oryx 渲染提示块、表格和排版后的数学公式" width="800"></p>
+- 用一个快捷键移动、复制、删除整行或注释掉整行
+- 查找和替换，也支持正则表达式
+- 双击一个单词，看它在别处的用法
+- 显示行号，并用 `Ctrl+G` 跳到某一行
+- 打开 50 MB 的源码文件并在里面打字
 
-### 主题与 PDF 导出
+在终端里，`oryx main.rs:412` 打开文件并停在第 412 行，`git diff | oryx` 则把改动用颜色显示出来。
 
-Oryx 内置 34 个主题（其中 12 个是 Oryx 独有的），每个主题定义 51 个颜色变量，让每个 Markdown 元素和语法元素都有各自的样式。按 `Ctrl+T` 浏览主题，用方向键即时预览，`Enter` 应用，`Escape` 取消。另外还有一个主题编辑器，可以在实时预览下修改现有主题，或者创建自己的主题。
-
-`Ctrl+P` 用绘制屏幕的同一套渲染引擎导出当前文档，布局、字体、语法高亮和数学公式原样保留，标题则变成 PDF 书签。Oryx 的分页很干净：文字行、图片和表格行不会被拆到两页，页底也不会留下孤零零的标题。导出所用的主题、字体和页面大小通过 `Ctrl+Shift+P` 单独配置（包括用于黑白输出的 `black-and-white` 主题），所以可以用深色主题阅读，导出成浅色页面，不用来回切换。
-
-<p align="center"><img src="images/themes.png" alt="文档上方打开的 Oryx 主题浏览器" width="800"></p>
-
-<p align="center"><img src="images/pdf.png" alt="Oryx 导出的 PDF" width="800"></p>
-
-### 文本与代码的快速修改
-
-Oryx 能打开任何文本文件，为一百多种文件扩展名提供语法高亮；没有扩展名的文件也认得，比如 `.bashrc`，或者以 `#!` 开头的脚本。
-
-在终端里，`oryx main.rs:412:10` 直接跳到第 412 行第 10 列；`git diff | oryx` 则把带颜色的 diff 直接渲染出来。
-
-按 `Ctrl+E` 进入编辑模式，常用的代码编辑工具都在：移动、复制或删除整行，切换符合语言习惯的注释，纯文本或正则的查找替换，跳到指定行，显示行号。保存时保留文件原有的换行符，CRLF 和 LF 文件都不会被改动。
-
-日常的文本和代码编辑，Oryx 可以取代 Notepad、Notepad++ 这类编辑器。它的启动和渲染比 VS Code、Zed 这样的重量级编辑器[更快](PERFORMANCE.md#oryx-beside-other-editors)，但并不追求它们完整的 IDE 功能：没有内置的 Git 客户端、智能体工作流和插件生态。
+Oryx 可以取代 Notepad、Notepad++ 这类编辑器，启动也比 VS Code 或 Zed [更快](PERFORMANCE.md#oryx-beside-other-editors)。它不是 IDE：没有扩展，没有代码补全，也没有 Git 客户端。
 
 <p align="center"><img src="images/code.png" alt="在 Oryx 中编辑代码，显示行号并使用正则查找替换" width="800"></p>
 
+### Markdown
+
+Oryx 认得你在 GitHub 上用的那套 Markdown，还不止这些：表格、任务列表、脚注、提示块（alert）、定义列表、高亮文字和可折叠区块。文件顶部的 front matter（元数据）显示成一张表格。
+
+数学公式也能用，从一个简单的分数到整页的方程。[SYNTAX.md](SYNTAX.md) 说明各种写法，[MATH.md](MATH.md) 从第一个公式开始教。按 `F1` 可以在 Oryx 里打开这两份文档。
+
+标记为 `mermaid` 的围栏代码块会直接渲染成图表，由不含浏览器的原生渲染器绘制；点击图片或图表，可以在查看器里单独放大查看，滚轮以指针为基准缩放，`Ctrl+C` 复制图片。
+
+如果文件是 AI 助手写的，让它一直开在 Oryx 里：每次回到窗口，页面都是最新的。
+
+<p align="center"><img src="images/markdown.png" alt="Oryx 渲染提示块、表格和排版后的数学公式" width="800"></p>
+
+### 文件与文件夹
+
+文件留在原地：没有书库，也不需要导入。侧栏显示文件夹里的文件和文档的大纲。
+
+去了别的文件再回来，还停在原文的同一个位置。`Alt+Left` 和 `Alt+Right` 后退和前进，就像浏览器一样。中键点击侧栏里的文件，或按 `Ctrl+Enter`，会在第二个窗口里打开它。打开的文件在页面上方排成标签页，点击标签页就回到对应的文件。
+
+<p align="center"><img src="images/sidebar.png" alt="Oryx 的侧栏：显示一个笔记文件夹，并打开了一篇笔记" width="800"></p>
+
+### 主题
+
+Oryx 内置 34 个主题，其中 12 个是为 Oryx 做的。按 `Ctrl+T`，用方向键在列表里移动：文档随着每个主题变化。你也可以改一个主题的颜色，或者做一个新主题。
+
+<p align="center"><img src="images/themes.png" alt="文档上方打开的 Oryx 主题浏览器" width="800"></p>
+
+### PDF 导出
+
+`Ctrl+P` 生成一份和屏幕上的页面一模一样的 PDF，字体、颜色和数学公式都相同。PDF 有自己单独的设置，所以可以用深色主题阅读，导出成浅色的。
+
+<p align="center"><img src="images/pdf.png" alt="Oryx 导出的 PDF" width="800"></p>
+
 ### 电子书与漫画
 
-Oryx 可以打开 EPUB、MOBI、AZW3（Kindle）和 FB2 电子书，用你当前的主题和字体排版，而不是出版社的样式。文字像纸质书一样两端对齐（不喜欢可以按 `Ctrl+J` 关掉），侧栏显示目录，阅读位置自动保存。[examples](examples/) 目录里附带一本《福尔摩斯探案集》（*The Adventures of Sherlock Holmes*），可以直接拿来体验。
+Oryx 可以打开 EPUB、MOBI、AZW3（Kindle）和 FB2 电子书，用你的主题和你的字体。一本书会从你上次停下的地方重新打开。想试试的话，《福尔摩斯探案集》（*The Adventures of Sherlock Holmes*）就在 examples 目录里。
 
-对阿拉伯语和希伯来语，Oryx 逐段判断文字方向，所以同一页里混排的英文和从右到左（RTL）段落都能正确排列。内置了 Amiri（阿拉伯语）和 David Libre（希伯来语）两款字体，开箱就能干净地显示。
-
-Oryx 还能读 CBZ 和 CBR 漫画。每一话打开时是一条连续的竖向长条，适合条漫；按 `Ctrl+Minus` 切换到单页视图和双页跨页视图，`Ctrl+D` 反转页序，供日式漫画使用。
+阿拉伯语和希伯来语从右向左阅读，Oryx 随包带有专门的字体。同一页里可以把它们和英文混排。
 
 <p align="center"><img src="images/book-arabic.png" alt="Oryx 中一本从右向左两端对齐的阿拉伯语电子书" width="800"></p>
+
+Oryx 还能读 CBZ 和 CBR 漫画。可以滚动着往下看，也可以一次看一页或两页，日式漫画就从右向左排。
 
 <p align="center"><img src="images/comic.jpg" alt="Oryx 中的一本漫画，双页并排" width="800"></p>
 
 ## 键盘
 
-Oryx 没有菜单，也没有工具栏。一切都靠键盘和鼠标，用的是标准快捷键，比如 `Ctrl+F` 查找、`Ctrl+S` 保存、`Ctrl+B` 加粗。它没有模式：表现力不如 Vim，但这种无模式的操作方式对大多数人来说更容易。
+在 Oryx 里，一切都可以用键盘完成，用的还是你已经熟悉的快捷键：`Ctrl+F` 查找，`Ctrl+S` 保存，`Ctrl+B` 加粗。和 Vim 不同，不需要先学会一套命令才能打字。
 
-整个应用有几条一致的规则：`Escape` 关闭当前打开的浮层（没有打开任何东西时则退出 Oryx），格式化快捷键都起开关的作用，方向键在对话框里切换选项和调整数值。按 `F1` 打开可搜索的参考页，包含全部快捷键和支持的 Markdown 语法；完整的快捷键和命令行参数列表见 [SHORTCUTS.md](SHORTCUTS.md)。
+`Escape` 关闭打开的东西；什么都没打开时，就退出 Oryx。按 `F1` 查看全部快捷键，也可以读 [SHORTCUTS.md](SHORTCUTS.md)。
 
-<p align="center"><img src="images/editor-tricks.gif" alt="只用键盘书写 Markdown，然后阅读页面：标题、列表和任务、粗体、斜体和高亮、链接、粘贴的图片、对齐的表格列、带分组的查找替换，以及移动和隐藏行"></p>
+<p align="center"><img src="images/editor-tricks.gif" width="800" alt="Oryx 快捷键，以及每一个在页面上的效果：标题、列表和任务、粗体和斜体、链接、粘贴的图片、表格、查找和替换、移动和隐藏行、大纲，以及帮助页面"></p>
 
 | 按键 | 作用 |
 |---|---|
 | `Ctrl+E` | 在阅读和编辑之间切换 |
 | `Ctrl+O` | 打开文件 |
 | `Ctrl+Shift+B` | 显示或隐藏侧栏 |
+| `F8` | 专注模式开或关（编辑时） |
+| `F9` | 打字机模式开或关（编辑时） |
 | `Ctrl+F` | 在文档中查找 |
 | `Ctrl+G` | 跳转到 行:列 |
 | `Alt+Left` / `Alt+Right` | 后退和前进 |
 | `Ctrl+T` | 选择主题 |
-| `Ctrl+,` | 设置：字体、字号、行号、字数统计、自动保存、输入法 |
+| `Ctrl+,` | 设置：字体、字号、行距、自动保存、PDF 等 |
 | `Ctrl+P` | 导出 PDF |
-| `Ctrl+Shift+P` | PDF 导出设置 |
 | `F1` | 全部快捷键和 Markdown 语法 |
 
 在 macOS 上，把 `Ctrl` 换成 `Cmd`，并用 `Cmd+[` / `Cmd+]` 后退和前进。
 
 ## Oryx 适合我吗
 
-Oryx 为这样的人而做：想在单个窗口里用键盘快速读写 Markdown。文件一打开就是排好版、带主题的样子，哪怕文件非常大。代码编辑、电子书阅读和漫画阅读，都由同一套底层文本与排版引擎自然延伸而来。
+Oryx 为每天和文字打交道、想要一个快速编辑器的人而做：
 
-它也适合用到 LLM 和编程智能体的工作流，它们会输出大量 Markdown。窗口一重新获得焦点，Oryx 就从磁盘重新加载被修改的文件，智能体的计划或报告始终保持排版完好、内容最新；还可以用 `llm "your question" | oryx --as md` 把终端输出直接送进来。
+- **你写作**：文章、笔记或一本书，只想看见自己的文字，别的什么都不要。
+- **你写代码**，或者正在学：打开一个文件，改完关掉，不想等 IDE 启动。
+- **你用 AI 工具**，手头有很多 Markdown 文件要读、要改。
+- **你读**电子书和漫画，想用自己喜欢的颜色和字体来读。
 
 其他需求，别的工具可能更合适：
 
@@ -159,33 +187,23 @@ Oryx 为这样的人而做：想在单个窗口里用键盘快速读写 Markdown
 - 用来整理和转换电子书的书库软件：Calibre。
 - 在终端里看 Markdown：Glow 或 Neovim。
 
-## 性能
-
-上游的每个版本都在作者日常使用的那台机器上跑基准测试，那是一台 2019 年的笔记本，没有独立显卡。只有速度不低于上一个版本，或者性能退步有明确而合理的原因，才会发布。无论文件多大，第一屏都在 40 毫秒内显示出来。
-
-上游的目标是让 Oryx 成为可用的最快的 Markdown 编辑器和渲染器之一。具体数字见 [PERFORMANCE.md](PERFORMANCE.md)，其中有与上一个版本、与其他编辑器的对比。
-
-想亲自测试大文件性能，[examples](examples/) 目录里有一个 `markdown-challenge.md`，是一个 8 MB 的真实文本 Markdown 文件。
-
 ## 隐私
 
-Oryx 不需要账户，不收集任何遥测数据。它从不上报你打开了什么、怎么使用，甚至不会上报它已被安装。联网只有一个用途：获取 Markdown 文件里链接的远程图片，比如 README 里的徽标。取回的图片缓存在本地，之后再打开依然瞬间完成；`oryx --clear-cache` 清空缓存。完整说明见 [PRIVACY.md](PRIVACY.md)。
+Oryx 不需要账户，也不收集任何东西：不收集你打开了什么，不收集你怎么用，甚至不收集它已被安装。联网只做一件事：下载 Markdown 文件或电子书链接的网络图片。图片留在你的电脑上，`oryx --clear-cache` 可以清除。更多细节见 [PRIVACY.md](PRIVACY.md)。
 
 ## 已知限制
 
-- Oryx 只以 UTF-8 打开文本文件。采用更早的编码（如 Windows-1252 或 Shift JIS）的文件会被拒绝打开，而不是显示成乱码。二进制文件同样会被拒绝。
-- 不支持受 DRM 保护的电子书和固定版式的 EPUB。CBR 漫画的页面在 RAR 压缩包里以不压缩的方式存放时才能打开，不过通常都是这样。
-- Oryx 渲染 GitHub 允许在 README 里使用的 HTML，外加分页符和对齐块。它不应用 CSS，也不渲染完整的 HTML 页面。
+- 文本文件只以 UTF-8 打开。
+- 不支持受 DRM 保护的电子书和固定版式的 EPUB。
+- Markdown 文件里的 HTML 按 GitHub 的方式工作。带样式的完整网页不会显示。
+- Mac 应用没有签名，上游作者也没有 Mac 可以测试。一些热心的 Mac 用户测试过较早的版本（谢谢你们！）。
 - 中文、日文和韩文输入法在本 fork 里默认开启（上游默认关闭），在设置（`Ctrl+,`）里关掉 `Input method` 即可停用。这些输入法（暂时）没有在 Mac 上测试过。
-- 对于几 MB 的文件，其余部分在后台排版和着色，所以你翻到某些行之后，它们的颜色可能过一小会儿才变过来。PDF 导出会等着色完成。
-- 在 Linux 上，Oryx 需要 glibc 2.35 和 OpenSSL 3，较新的发行版都已具备（[列表](INSTALL.md#requirements)）。
-- Mac 版本在 GitHub 的 Mac 机器上构建，由一些热心的 Mac 用户测试（谢谢你们！）。
 
 ## 为什么做 Oryx
 
-上游作者一直在读写 Markdown，也试过大多数免费工具。它们大多打开很慢，遇到大文件就卡顿或崩溃，或者只是把浏览器引擎或 Electron 包在一层壳里，做的事却只是其中一小部分。于是想要的是一个轻量的桌面应用：渲染排版后的 Markdown，在任何硬件上都能立刻打开，不把笔记交给地球另一边的什么人，还能导出干净的 PDF。Obsidian 最接近，只是它的仓库（vault）模式挡在了上游作者的工作流面前。
+上游作者一直在读写 Markdown，也试过大多数免费工具。它们大多打开很慢，遇到大文件就卡顿或崩溃。很多只是把编辑器装在一个网页浏览器里。上游作者需要的是一个轻量的桌面应用：显示排版后的 Markdown，在任何电脑上都能立刻打开，不把笔记交给地球另一边的什么人，还能做出干净的 PDF。Obsidian 最接近，只是它的仓库（vault）模式挡在了上游作者的工作流面前。
 
-因此，Oryx 最初是一个渲染器，而不是编辑器。大多数 Markdown 工具默认先显示源码；浏览器不会把网页当作原始 HTML 打开，排好版的文档也不该这样。编辑功能顺理成章地跟了上来；等核心引擎能够胜任，电子书和漫画也加入了。有些想法被有意放弃：加入 PDF 阅读要多占 5 MB，却比不过专门的 PDF 阅读器；Git 或 AI 智能体集成也不太可能加入。未来的每个功能，都必须让 Oryx 保持“快速而美观”（`Fast and Beautiful`）。
+所以 Oryx 最初是一个阅读器。大多数 Markdown 工具先给你看源码。浏览器不会把网页当作原始 HTML 打开，排好版的文档也不该这样。编辑功能是接下来才有的，然后是电子书和漫画。有些想法被放弃了：PDF 阅读器要多占 5 MB，还比不过你已有的那些；Oryx 里也不太可能有 Git 或 AI 智能体。每个新功能都必须让 Oryx 保持“快速而美观”（`Fast and Beautiful`）。
 
 ## 反馈
 
@@ -200,12 +218,12 @@ Oryx 内置五款字体：正文用 DejaVu Sans，代码用 Courier Prime，数�
 <details>
 <summary><b>改编而来的主题配色</b>（均为 MIT 协议，感谢各位作者）</summary>
 
-- Dracula（[draculatheme.com](https://draculatheme.com)）
+- Dracula（[draculatheme.com](https://www.draculatheme.com)）
 - Nord（[nordtheme.com](https://www.nordtheme.com)）
 - Gruvbox 深色与浅色（[morhetz/gruvbox](https://github.com/morhetz/gruvbox)）
-- Catppuccin Mocha 与 Latte（[catppuccin.com](https://catppuccin.com)）
+- Catppuccin Mocha 与 Latte（[catppuccin.com](https://www.catppuccin.com)）
 - Tokyo Night（[enkia/tokyo-night-vscode-theme](https://github.com/enkia/tokyo-night-vscode-theme)）
-- Solarized 深色与浅色，作者 Ethan Schoenover（[ethanschoenover.com/solarized](https://ethanschoenover.com/solarized)）
+- Solarized 深色与浅色，作者 Ethan Schoenover（[ethanschoonover.com/solarized](https://ethanschoonover.com/solarized)）
 - One Dark（[atom](https://github.com/atom/atom)）
 - Everforest 深色与浅色（[sainnhe/everforest](https://github.com/sainnhe/everforest)）
 - Rosé Pine 与 Rosé Pine Dawn（[rosepinetheme.com](https://rosepinetheme.com)）。`oryx-hero` 主题还用到了 Rosé Pine 的强调色。
