@@ -569,9 +569,9 @@ fn serialize_subtree(node: &Handle) -> String {
 /// data URIs and remote URLs stay as they are.
 fn svg_refs(node: &Handle, out: &mut Vec<String>) {
     if let NodeData::Element { name, attrs, .. } = &node.data {
-        if name.local.as_ref().eq_ignore_ascii_case("image") {
+        if name.local.as_str().eq_ignore_ascii_case("image") {
             for a in attrs.borrow().iter() {
-                if a.name.local.as_ref() == "href" {
+                if a.name.local.as_str() == "href" {
                     let value = a.value.to_string();
                     if !value.starts_with("data:") && !value.starts_with("http") {
                         out.push(value);
@@ -835,12 +835,12 @@ impl Walker {
         match &node.data {
             NodeData::Text { contents } => self.text(&contents.borrow()),
             NodeData::Element { name, attrs, .. } => {
-                let tag = name.local.as_ref().to_ascii_lowercase();
+                let tag = name.local.as_str().to_ascii_lowercase();
                 let attr = |key: &str| -> Option<String> {
                     attrs
                         .borrow()
                         .iter()
-                        .find(|a| a.name.local.as_ref().eq_ignore_ascii_case(key))
+                        .find(|a| a.name.local.as_str().eq_ignore_ascii_case(key))
                         .map(|a| a.value.to_string())
                 };
                 self.element(&tag, &attr, node);

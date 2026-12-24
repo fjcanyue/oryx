@@ -475,7 +475,7 @@ fn read_nav(xhtml: &str, base: &str) -> Vec<TocEntry> {
     fn attr_of(node: &Handle, key: &str) -> Option<String> {
         if let NodeData::Element { attrs, .. } = &node.data {
             for a in attrs.borrow().iter() {
-                if a.name.local.as_ref().eq_ignore_ascii_case(key) {
+                if a.name.local.as_str().eq_ignore_ascii_case(key) {
                     return Some(a.value.to_string());
                 }
             }
@@ -485,7 +485,7 @@ fn read_nav(xhtml: &str, base: &str) -> Vec<TocEntry> {
 
     fn tag_of(node: &Handle) -> Option<String> {
         match &node.data {
-            NodeData::Element { name, .. } => Some(name.local.as_ref().to_ascii_lowercase()),
+            NodeData::Element { name, .. } => Some(name.local.as_str().to_ascii_lowercase()),
             _ => None,
         }
     }
