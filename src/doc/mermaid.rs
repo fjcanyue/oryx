@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use merman::svg::{SvgOutputPolicy, SvgPipelinePreset, SvgRenderOptions};
+use merman::svg::{SvgOutputPolicy, SvgOutputProfile, SvgPipelinePreset, SvgRenderOptions};
 use merman::{
     MermaidEngine, OperationControl, ParseOptions, RenderError, RenderOutput, RenderRequest,
     Renderer, SourcePresentationConfig, SvgRequest,
@@ -53,7 +53,9 @@ impl std::fmt::Display for MermaidError {
 /// diagram config merges in at the top level beside them. One JSON
 /// object, one owner: everything the host owes the renderer crosses
 /// here. The renderer wraps it in a `SourcePresentationConfig`, the
-/// type its full source engine takes since 0.10.
+/// type its full source engine takes since 0.10. Installing the engine
+/// as Oryx's own replaces the renderer's inherited site settings, so
+/// anything the renderer would have written there is Oryx's to write.
 ///
 /// The font sits at both levels: the theme variable is the one most
 /// families read, and the top-level key is the one the rest — GitGraph's
@@ -86,7 +88,16 @@ fn site_config(presentation: &MermaidPresentation) -> serde_json::Value {
 /// carrying one fails to render. The environment keeps the request's
 /// deterministic defaults — headless layout — with one exchange: text is
 /// measured at the widths Oryx's own embedded faces paint, since the
-/// resvg-safe output clips a label to the box its measurement sizes.
+/// resvg-safe output sizes a label's box — its viewport and its ground
+/// — at that measurement, and Oryx's face runs wider than the estimate.
+///
+/// The producer is named, since 0.13 asks for Auto: a plain diagram goes
+/// to the Compact producer, a different markup with no Mermaid classes or
+/// theme variables for the projection to pin. Oryx's contract is with
+/// the Mermaid 12.4.1 Parity markup, so it asks for it outright, and it
+/// asks that each family keep its own layout: the Shoal engine is not
+/// compiled, and a build that grew it would otherwise move eleven
+/// families onto it unnoticed.
 fn svg_request(presentation: &MermaidPresentation, diagram_id: &str) -> SvgRequest {
     SvgRequest {
         environment: crate::doc::mermaid_text::svg_environment(),
@@ -104,6 +115,8 @@ fn svg_request(presentation: &MermaidPresentation, diagram_id: &str) -> SvgReque
         ),
         ..SvgRequest::default()
     }
+    .with_output_profile(SvgOutputProfile::MermaidV12Parity)
+    .with_prefer_shoal_layout(false)
 }
 
 /// A rendered diagram: the svg document and its natural pixel size.
@@ -116,7 +129,7 @@ pub struct MermaidRender {
 
 /// The renderer identity: bump it when the pinned Merman version or
 /// its output behavior changes and every old entry misses.
-pub const RENDERER_VERSION: &str = "oryx-merman-0.11-v1";
+pub const RENDERER_VERSION: &str = "oryx-merman-0.13-v1";
 
 /// The theme policy identity: bump it when the palette projection or
 /// the theme-variable mapping changes, so every old entry misses. The
@@ -558,17 +571,25 @@ mod tests {
         );
     }
 
-    /// The request's diagram side: the stable svg id, and the
+    /// The request's diagram side: the stable svg id, the Parity
+    /// producer by name, each family on its own layout, and the
     /// resvg-safe pipeline carrying the canvas as the painted ground —
-    /// the editor-output contract 0.7's host profile used to pin.
+    /// the editor-output contract 0.7's host profile used to pin. The
+    /// request's own default is Auto, the thing the adapter overrides.
     #[test]
     fn the_request_carries_the_id_and_the_resvg_safe_ground() {
-        use merman::svg::SvgPipelinePreset;
+        use merman::svg::{SvgOutputProfile, SvgPipelinePreset, SvgProfilePreference};
         let dark = MermaidPresentation::from_oryx(&Theme::default_dark());
         let request = svg_request(&dark, "oryx-mermaid-test");
         assert_eq!(
             request.options.diagram_id.as_deref(),
             Some("oryx-mermaid-test")
+        );
+        assert_eq!(request.output_profile, SvgOutputProfile::MermaidV12Parity);
+        assert_eq!(request.profile_preference(), SvgProfilePreference::Parity);
+        assert!(
+            !request.prefers_shoal_layout(),
+            "no family is moved onto the Shoal layout by a preference"
         );
         let pipeline = request.pipeline.expect("the pipeline is explicit");
         assert_eq!(pipeline.preset(), SvgPipelinePreset::ResvgSafe);
@@ -582,18 +603,33 @@ mod tests {
         );
     }
 
-    /// One clipped label of the resvg-safe output: the viewport Merman
-    /// sized with its measurement, and the line of text inside it.
+    /// One label of the resvg-safe output: the viewport Merman sized
+    /// with its measurement, the line of text inside it, and the width
+    /// of the ground painted under it where it has one.
     #[derive(Debug)]
     struct LabelViewport {
         width: f64,
+        ground: Option<f64>,
         text: String,
         style: merman::svg::TextStyle,
     }
 
-    /// Reads every `overflow: hidden` label viewport out of a rendered
-    /// svg: the State, ER and Class labels, each a nested `<svg>` holding
-    /// one centered `<text>`.
+    /// The line as it paints: the output writes the five XML entities,
+    /// and a requirement's `<<satisfies>>` is a line of its own.
+    fn unescape(text: &str) -> String {
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+
+    /// Reads every label viewport out of a rendered svg: the State, ER
+    /// and Class labels, each a nested `<svg>` holding one centered
+    /// `<text>`. 0.11 wrote `overflow: hidden` on every one; 0.13 leaves
+    /// the State, ER and Class viewports open (`overflow: visible`) and
+    /// still clips Mindmap and Requirement — the width is read either
+    /// way, since it is the same measurement.
     fn label_viewports(svg: &str) -> Vec<LabelViewport> {
         let mut found = Vec::new();
         let mut rest = svg;
@@ -604,7 +640,7 @@ mod tests {
             let open = &rest[start..start + open_end];
             let after = &rest[start + open_end + 1..];
             // The document root is no label: look inside it.
-            if !open.contains("overflow:hidden") {
+            if !open.contains("overflow:") {
                 rest = after;
                 continue;
             }
@@ -638,9 +674,22 @@ mod tests {
                     .and_then(|(_, value)| value.split('"').next())
                     .and_then(|value| value.parse::<f64>().ok())
                     .expect("the viewport carries a width");
+                // The label's ground, where it paints one: the first
+                // rectangle before the text that is not left unfilled.
+                let ground = inner[..at]
+                    .split("<rect")
+                    .skip(1)
+                    .filter_map(|piece| piece.split_once('>'))
+                    .find_map(|(tag, _)| {
+                        let attribute =
+                            |name: &str| tag.split_once(&format!("{name}=\""))?.1.split('"').next();
+                        (!attribute("fill")?.starts_with("none"))
+                            .then(|| attribute("width")?.parse::<f64>().ok())?
+                    });
                 found.push(LabelViewport {
                     width,
-                    text: text.to_string(),
+                    ground,
+                    text: unescape(text),
                     style: merman::svg::TextStyle {
                         font_family: Some(BODY_STACK.to_string()),
                         font_size: css("font-size:")
@@ -658,13 +707,19 @@ mod tests {
 
     /// The regression 0.11 brought in: the resvg-safe output sizes each
     /// State, ER and Class label's viewport with the text measurement
-    /// and clips the label to it. Laid out at Merman's own estimate the
-    /// labels painted a fifth wider in DejaVu Sans and lost their first
-    /// and last glyphs; laid out at the embedded faces' advances, every
-    /// viewport holds its whole line — in the three families that clip,
-    /// at the bold weight the class title uses as at the regular one.
+    /// and, up to 0.11, clipped the label to it. Laid out at Merman's
+    /// own estimate the labels painted a fifth wider in DejaVu Sans and
+    /// lost their first and last glyphs. 0.13 opens the viewport, but
+    /// its width is still the measurement — and the label's own ground
+    /// is painted to that width — so laid out at the estimate the text
+    /// would run past its ground; laid out at the embedded faces'
+    /// advances, every viewport holds its whole line — in the three
+    /// families that size their labels this way, at the bold weight the
+    /// class title uses as at the regular one. Mindmap and Requirement
+    /// size theirs by other means and still clip, so their viewports
+    /// are held to the same bar: a line never wider than its viewport.
     #[test]
-    fn every_clipped_label_viewport_holds_its_line() {
+    fn every_label_viewport_holds_its_line() {
         for source in [
             "stateDiagram-v2\n    [*] --> Draft\n    Draft --> Review: submit\n    \
              Review --> Draft: request changes",
@@ -672,13 +727,18 @@ mod tests {
              BOOKMARK ||--o{ DOCUMENT : contains",
             "classDiagram\n    class Reader {\n        +open(path)\n    }\n    \
              Reader ..> Layout : feeds blocks",
+            "mindmap\n  root((Oryx))\n    Read\n    Edit",
+            "requirementDiagram\n    requirement req {\n        id: 1\n        \
+             text: the requirement\n        risk: high\n        verifymethod: analysis\n    \
+             }\n    element entity {\n        type: simulation\n    }\n    \
+             entity - satisfies -> req",
         ] {
             let out = render(source, &light_presentation()).expect("the diagram renders");
             let svg = std::str::from_utf8(&out.svg).unwrap();
             let labels = label_viewports(svg);
             assert!(
                 !labels.is_empty(),
-                "the family clips its labels: {svg:.120}"
+                "the family sizes its labels: {svg:.120}"
             );
             for label in &labels {
                 let line = crate::doc::mermaid_text::line_width_px(&label.text, &label.style)
@@ -712,10 +772,19 @@ mod tests {
             label.width
         );
         assert!(label.width > 100.0, "not Merman's 88.9 estimate");
+        // And the measurement is still what the label depends on: the
+        // viewport no longer clips, but the ground under the line is
+        // painted to its width.
+        let ground = label.ground.expect("an edge label paints its ground");
+        assert!(
+            (ground - label.width).abs() <= 0.01,
+            "the ground {ground:.2} is the viewport {:.2} wide",
+            label.width
+        );
     }
 
-    /// Formula labels typeset: `math` is named beside `complete-svg`
-    /// because the aggregates stopped implying it in 0.10, and the canvas
+    /// Formula labels typeset: `math` is named on its own because the
+    /// aggregates stopped implying it in 0.10, and the canvas
     /// rides the pipeline's output policy because a root background hung
     /// on the pipeline as a postprocessor of Oryx's own is an opaque edit
     /// after the formulas are sealed — the renderer then refuses the
@@ -748,7 +817,7 @@ mod tests {
     /// straight out of a debug dump.
     #[test]
     fn the_renderer_identity_names_the_pinned_line() {
-        assert_eq!(RENDERER_VERSION, "oryx-merman-0.11-v1");
+        assert_eq!(RENDERER_VERSION, "oryx-merman-0.13-v1");
     }
 
     /// Both palettes rasterize through Oryx's own decode path, and the

@@ -100,6 +100,43 @@ engine API (`MermaidEngine`, `SourcePresentationConfig`):
 The 30-node branching stress figure of `tests/mermaid_perf.rs`, which
 0.8 rejected 0.04% over its selector budget, renders again.
 
+## Merman 0.13.1 — PASS (2026-12-23)
+
+Upgraded from 0.11.0. The renderer's input semantics move to mermaid.js
+13.0.0; the SVG Oryx consumes stays the Mermaid 12.4.1 Parity markup, now
+asked for by name (`SvgOutputProfile::MermaidV12Parity`), because 0.13's
+default output profile sends a plain diagram to its Compact producer. The
+engine API the adapter uses is unchanged; the two layout engines 0.11
+built in became features (`layout-dagre`, `layout-cytoscape`), and both
+are kept, since 0.13 fails a family whose engine is missing instead of
+drawing it another way.
+
+The automated layers hold, and an A/B against 0.11 — the eleven fixtures
+under both palettes, each version dumped with `ORYX_DUMP_MERMAID=1 cargo
+test --test mermaid_fixtures` — reads:
+
+- eight of the 22 dumps are pixel-identical (`flowchart_basic`,
+  `flowchart_cjk_long`, `sequence_cjk`, `pie_basic`, under both palettes);
+- twelve keep their size to a tenth of a pixel and differ in 0.4–3.3% of
+  their pixels: antialiasing at the edges, since paths are now written
+  with `H`/`V`/`Z` and arcs, and in ER the fill of the cardinality
+  markers, whose circles now take the canvas color rather than the node
+  fill;
+- `mindmap_cjk` changes layout, 594x397 → 625x162. Under Mermaid 13
+  semantics a mindmap takes the built-in tidy tree — the root in the
+  middle, the branches alternating sides — where 0.11 drew it with Dagre
+  as a graph of boxes. Kept: it is how Mermaid draws one.
+
+The SVGs are a fifth to a third smaller for flowcharts and state diagrams.
+
+One change in the output needed a test rewritten rather than the adapter:
+the State, ER and Class label viewports are no longer clipped
+(`overflow: visible`). Their width — and the ground painted under an edge
+label — still comes from the text measurement, so labels are still
+measured with Oryx's embedded faces, and
+`every_label_viewport_holds_its_line` now also covers Mindmap and
+Requirement, whose viewports still clip.
+
 ## Throughput (2026-09-22, Windows, release, one core of the dev box)
 
 `cargo test --release --test mermaid_perf -- --ignored --nocapture`:

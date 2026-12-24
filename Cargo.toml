@@ -11,7 +11,7 @@ description = "Fast editor for markdown and code, reader for ebooks and comics"
 edition = "2021"
 license = "GPL-3.0-only"
 repository = "https://github.com/wmahfoudh/oryx"
-# Merman 0.11 (edition 2024) sets the floor; Oryx itself stays on 2021.
+# Merman 0.13 (edition 2024) sets the floor; Oryx itself stays on 2021.
 rust-version = "1.95"
 
 [dependencies]
@@ -30,14 +30,19 @@ html5ever = "0.39"
 ignore = "0.4.33"
 markup5ever_rcdom = "0.39"
 memchr = "2.8"
-# The diagram renderer: parity-oriented Mermaid, SVG out. `complete-svg`
-# keeps the SVG path on the Cytoscape layout engine, and `math` keeps the
-# formula labels: it is named on its own because the aggregate implied it
-# up to 0.9 and stopped in 0.10. The defaults would add the ELK layered
-# engine, whose translated Eclipse ELK sources are EPL-2.0 — incompatible
-# with Oryx's GPL-3.0-only binary distribution — and the binary-export
-# features would drag a second resvg/usvg stack in beside Oryx's own.
-merman = { version = "=0.11.0", default-features = false, features = ["all-diagrams", "complete-svg", "math"] }
+# The diagram renderer: parity-oriented Mermaid, SVG out. `parity-svg` is
+# the Mermaid 12.4.1 markup Oryx's theme projection pins its colors over;
+# the two layouts are the ones every family rendered with up to 0.11, when
+# Dagre was built in and `complete-svg` added Cytoscape (0.13 splits both
+# into features, and a family whose engine is missing fails instead of
+# rendering); `math` keeps the formula labels. The defaults are declined
+# for what else they bring: the Compact producer and the Shoal layout, a
+# different markup and different geometry; `layout-elk` (also through
+# `layout-mermaid-legacy`) the ELK engine, whose translated Eclipse ELK
+# sources are EPL-2.0 — incompatible with Oryx's GPL-3.0-only binary
+# distribution; and the binary-export features, which would drag a second
+# resvg/usvg stack in beside Oryx's own.
+merman = { version = "=0.13.1", default-features = false, features = ["all-diagrams", "parity-svg", "layout-dagre", "layout-cytoscape", "math"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "rayon"] }
 # The records of the file dialog library, read to tell a dialog that could
 # not appear from a cancel; already in the tree through rfd.

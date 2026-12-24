@@ -2,14 +2,15 @@
 //! Oryx's rasterizer paints it.
 //!
 //! Merman's own measurement is an estimate — deterministic and
-//! font-agnostic — and its resvg-safe output clips every State, ER and
-//! Class label to the box that estimate sizes. Oryx paints diagram text
-//! in its embedded DejaVu Sans, which runs about a fifth wider than the
-//! estimate, so under it each of those labels lost its first and last
-//! glyphs. Oryx therefore hands Merman the widths of the faces it paints
-//! with: the advance widths read straight from the embedded font tables,
-//! which is what the rasterizer sums for a run of glyphs. Merman keeps
-//! its own wrapping rules and line heights.
+//! font-agnostic — and its resvg-safe output sizes every State, ER and
+//! Class label's box at that estimate. Oryx paints diagram text in its
+//! embedded DejaVu Sans, which runs about a fifth wider than the
+//! estimate, so laid out at the estimate each of those labels overran
+//! its box — and, up to 0.11, which clipped them to it, lost its first
+//! and last glyphs. Oryx therefore hands Merman the widths of the faces
+//! it paints with: the advance widths read straight from the embedded
+//! font tables, which is what the rasterizer sums for a run of glyphs.
+//! Merman keeps its own wrapping rules and line heights.
 //!
 //! A glyph the embedded faces lack falls to a system font, which differs
 //! per machine. The fullwidth scripts — the CJK languages among them —
@@ -38,7 +39,8 @@ pub(crate) const PROFILE_NAME: &str = "oryx-embedded-faces";
 const PROFILE_VERSION: &str = "1";
 
 /// Ink that crosses its advance — an oblique's last stroke, a glyph
-/// drawn to its side bearing — still clips at the viewport edge. A
+/// drawn to its side bearing — still clips at a viewport edge that
+/// clips, and shows past a ground painted to the line's width. A
 /// pixel around a line keeps the antialiased edge of its end glyphs;
 /// a centered line splits it between its two sides.
 pub(crate) const INK_SLACK_PX: f64 = 1.0;
@@ -212,9 +214,10 @@ mod tests {
 
     /// The advances come from the embedded face itself. `request
     /// changes` at 14 px is 116.79 px of advances in DejaVu Sans — the
-    /// width its label viewport took once the measurer went in — where
-    /// Merman's estimate answers 88.9: the fifth that clipped the
-    /// label's first and last glyphs.
+    /// width its label viewport takes under the measurer — where
+    /// Merman's estimate answers 88.9: the fifth by which the line ran
+    /// past its box, and — while the viewport clipped — lost its end
+    /// glyphs.
     #[test]
     fn widths_are_the_embedded_face_s_advances() {
         let style = style(14.0);

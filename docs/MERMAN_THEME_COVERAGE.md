@@ -1,19 +1,76 @@
-# Merman 0.11 主题变量覆盖矩阵（Theme Coverage Inventory）
+# Merman 0.13.1 主题变量覆盖矩阵（Theme Coverage Inventory）
 
-本文档是 Oryx ↔ Merman 的主题契约：固定 `merman = "=0.11.0"`（`Cargo.lock` pin，
-`all-diagrams + complete-svg + math`，无 ELK）下，按 Diagram Family 记录 renderer
-实际消费的颜色变量、视觉语义、语义类别、以及 Oryx 侧的语义角色来源。升级
-Merman 后必须重新审计（重新核对本表），因为 family renderer 消费的变量可能改变。
+本文档是 Oryx ↔ Merman 的主题契约：固定 `merman = "=0.13.1"`（`Cargo.lock` pin，
+`all-diagrams + parity-svg + layout-dagre + layout-cytoscape + math`，无 ELK）下，
+按 Diagram Family 记录 renderer 实际消费的颜色变量、视觉语义、语义类别、以及
+Oryx 侧的语义角色来源。升级 Merman 后必须重新审计（重新核对本表），因为 family
+renderer 消费的变量可能改变。
 
-数据来源（0.11）：`merman-render-0.11.0/src/svg/parity/`（公共 CSS 与 state 等
+数据来源：`merman-render-0.13.1/src/svg/`（公共 CSS 与各 family 的 parity 输出）、
+按图族拆出的 `merman-render-{flow,graph,sequence,structured,charts}` 与公共层
+`merman-render-core`（0.13 起 `merman-render` 拆成这些包；themeVariables 的读取
+散在其中），以及 `merman-core-0.13.1/src/theme.rs`（Mermaid 默认主题的派生
+计算）。0.11 及以前的路径见下面的 0.11 重审计。`DiagramTheme` 编译层 Oryx 不
+挂接（不用 `RenderRequest::with_theme`），仅作对照。
+
+## 0.13.1 重审计（2026-12-23）
+
+机械核对（对 0.13.1 的 `merman-*`、`dugong*`、`manatee`、`granit-parser` 非测试
+源码提取字符串字面量，0.11.0 同法跑一遍作对照）：
+
+- **Oryx 投影的 208 个变量在 0.13.1 里全部仍被读取**，0 个失效（76 个命名变量加
+  132 个带索引的系列：`gitN`/`gitInvN`/`gitBranchLabelN`/`pieN`/`cScaleN`/
+  `cScalePeerN`/`cScaleLabelN`/`cScaleInvN`/`vennN`/`fillTypeN`/`actorN` 各 12
+  个）；0.11.0 同样是 208/208。下表的角色映射不需要改。
+- **输出契约改为显式指定**：0.13 的默认输出档是 Auto——不带设置的图走 Compact
+  生产器（另一套标记，没有 Mermaid 的类名和 themeVariables 可供投影钉住）。
+  Oryx 的契约在 Mermaid 12.4.1 Parity 标记上，所以 `svg_request` 显式
+  `with_output_profile(MermaidV12Parity)`，并 `with_prefer_shoal_layout(false)`：
+  本构建没有编入 Shoal，但特性并集让别的依赖把它带进来时，十一个图族会无声地
+  换布局。
+- **布局引擎拆成了特性**：0.11 的 Dagre 是内置的、`complete-svg` 带上 Cytoscape；
+  0.13 两者各自成特性（`layout-dagre`、`layout-cytoscape`），缺引擎的图族直接
+  报错而不是换引擎渲染。Oryx 两个都要：图族（Flowchart/Class/State/ER/
+  Requirement/Usecase）默认走 Dagre，Architecture 走 Cytoscape。
+- **A/B（0.11 对 0.13.1，`tests/fixtures/mermaid/` 的 11 个 fixture × 明暗两套，
+  两边各跑一遍 `ORYX_DUMP_MERMAID=1 cargo test --test mermaid_fixtures` 后比对
+  SVG 与 PNG）**：
+  - 除 Mindmap 外的 10 个，viewBox 尺寸一致到 0.1px，形状、位置、文字相同。
+    流程图两张、时序图、饼图逐像素相同；状态图三张、类图、ER 两张有 0.4–3.3%
+    的像素不同，通道差不超过 54，是边缘抗锯齿的微差（路径改用 `H/V/Z` 和圆弧
+    写法）加上面那条 ER 标记底色。
+  - SVG 体积：流程图、状态图小 20–37%，带内容的 ER 小 25%，类图小 8%；时序图、
+    饼图、思维导图不变。少掉的主要是冗余样式和用不到的调色板规则。
+  - **Mindmap 换了布局**：Mermaid 13 语义下 Mindmap 用内置的 tidy-tree（根居中、
+    分支左右交替、曲线枝干），0.11 是 Dagre 的图布局（方框加直线）。`mindmap_cjk`
+    从 594×397 变成 625×162。这是上游的默认值，更接近 Mermaid 自己的画法，
+    保留。要退回旧样子，在 site config 里写 `"mindmap": {"layout": "dagre"}`。
+  - **ER 基数标记的圆圈底色**从节点填充色（`mainBkg`）改成了画布色
+    （`background`），圆圈看上去是镂空的。上游的变化，保留。
+- **标签视口不再裁切**：State/ER/Class 的标签视口在 0.13 写的是
+  `overflow: visible`（0.11 是 `hidden`）。视口宽度仍然取自文本测量，标签底色
+  也画到这个宽度，所以内置字体测量照旧保留（见下）。Mindmap 与 Requirement 的
+  视口仍是 `overflow: hidden`，宽度不是 Oryx 的测量给的，按现有数据比内置字体
+  画出来的宽，不裁字；单测 `every_label_viewport_holds_its_line` 把这两个图族
+  也纳入了检查。
+- **固定 selector 与两处既有缺口不变**（0.13.1 按源码核对）：`erEdgeLabelBackground`
+  仍只在主题名为 `redux-color`/`redux-dark-color` 时读取（`merman-render-graph`
+  的 `er/binding.rs`）；Gantt 的 `critText{N}` 类照旧没有专属规则（只有
+  `gantt/task_bar.rs` 写这个类）；C4 关系标签仍是 `#444444`
+  （`c4/preparation.rs`）。
+- **fontFamily、优先级两项沿用 0.11 的结论**：Oryx 两级都写同一个字体栈；
+  图源 frontmatter / `%%{init}%%` 覆盖 site config 的单测
+  （`frontmatter_theme_variables_outrank_the_host`）在 0.13.1 上照常通过。
+
+## 0.11 重审计（2026-11-24）
+
+数据来源：`merman-render-0.11.0/src/svg/parity/`（公共 CSS 与 state 等
 family 的 parity 输出）、各 family 自己的 `<family>/theme/` 目录（ER、Class、
 Gantt、GitGraph、Pie、Architecture、Requirement、Quadrant、Treemap、TreeView、
 Usecase、Venn、Packet、Ishikawa、EventModeling）、`src/config.rs`（`fontFamily`
 等公共取值顺序），以及 `merman-core-0.11.0/src/theme.rs`（Mermaid 默认主题的
 派生计算）。`src/diagram_theme/` 是 0.10 起的 `DiagramTheme` 编译层——Oryx 不
 挂接 theme（不用 `RenderRequest::with_theme`），仅作对照。
-
-## 0.11 重审计（2026-11-24）
 
 机械核对（对 `merman-render` 非测试源码提取读取 themeVariables 的字面量）：
 
@@ -53,11 +110,12 @@ tertiary 各三项加 `mainBkg`/`nodeBorder`/`nodeTextColor`/`edgeLabelBackgroun
 - **画布底色走 `SvgOutputPolicy.root_background_color`**，不以宿主后处理器的
   形式挂在管线上：后处理器入口把任何处理器都当作公式封存之后的不透明修改，
   含数学公式的图会整张拒绝渲染。
-- **文本按 Oryx 内置字体的实际 advance 测量**：resvg-safe 输出把 State/ER/Class
-  标签裁剪到测量出的视口宽度，Merman 自己的估算比 DejaVu Sans 窄约 20%，
-  不换测量就会切掉每个标签的首尾字形。
+- **文本按 Oryx 内置字体的实际 advance 测量**：resvg-safe 输出按文本测量定
+  State/ER/Class 标签的盒子（视口宽度，以及标签底色的宽度），Merman 自己的估算
+  比 DejaVu Sans 窄约 20%；0.11 的视口带裁切，不换测量就切掉每个标签的首尾
+  字形，0.13 起视口不再裁切，但按估算排出来的字会画出底色之外。
 
-## 注入链路与优先级（0.11）
+## 注入链路与优先级（0.13.1）
 
 ```text
 Oryx site config → SourcePresentationConfig
@@ -76,7 +134,13 @@ categorical）；0.8 的 `HostTheme` 与 0.10 的 `DiagramTheme` 两套编译层
 均不使用。site config 里另有顶层 `fontFamily`（同一字体栈），供读取顶层键的
 family 使用。
 
-注意一个跨版本保持的契约细节（0.7–0.11 相同；0.11 按源码核对）：
+输出档和布局不经过 site config，定在请求上（`svg_request`）：Parity 输出档、
+关闭 Shoal 倾向；输入语义用渲染器的默认值（Mermaid 13）。0.13 起
+`with_presentation_engine` 装上的引擎会**取代**渲染器继承下来的站点设置，布局、
+兼容策略这类要写在引擎或请求上，指望渲染器默认值的写法不再生效。
+
+注意一个跨版本保持的契约细节（0.7–0.11 按源码核对；0.13.1 没有重新核对源码
+路径，Oryx 的投影两个变量都设，不受它影响）：
 `%%{init}%%` 里只写 `primaryColor` 不会派生进 flowchart 的节点填充——family
 读的是 `themeVariables.mainBkg`（`svg/parity/flowchart/render_config.rs`），而
 默认主题计算器只在 `mainBkg` 缺失时用主题默认主色兜底，不从 `primaryColor`
