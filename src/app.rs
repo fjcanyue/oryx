@@ -1634,6 +1634,13 @@ fn page_y(pointer_y: f32, margin: f32, view_h: f32) -> f32 {
     (pointer_y - margin).clamp(0.0, (view_h - 1.0).max(0.0))
 }
 
+/// The pointer's height on the page from its height in the window when
+/// a strip of `top_px` rows stands over the document: the strip's rows
+/// come off first, then the page's own margin.
+fn page_pointer_y(window_y: f32, top_px: f32, margin: f32, view_h: f32) -> f32 {
+    page_y(window_y - top_px, margin, view_h)
+}
+
 /// What the wheel or a swipe acts on, by where it is. An open dialog
 /// takes each of them. The status bar takes none, and shows nothing of
 /// the sidebar or of the page under it. Then the sidebar, or the page.
@@ -2423,10 +2430,16 @@ impl App {
         self.top_px() as f32 + self.shown_rows.margin as f32
     }
 
-    /// The pointer's height on the page of the last frame (`page_y`).
+    /// The pointer's height on the page of the last frame (`page_y`),
+    /// with the tab strip that stands over the document taken off first.
     fn pointer_y(&self) -> f32 {
         let rows = self.shown_rows;
-        page_y(self.cursor.y as f32, rows.margin as f32, rows.view as f32)
+        page_pointer_y(
+            self.cursor.y as f32,
+            self.top_px() as f32,
+            rows.margin as f32,
+            rows.view as f32,
+        )
     }
 
     /// The status bar's rows in a window `window_h` rows high.
@@ -11201,7 +11214,7 @@ impl App {
         } else {
             // Track click: jump so the thumb centers on the cursor.
             self.drag = Some(Drag::Scrollbar(thumb_h / 2.0));
-            self.drag_to(self.cursor.y as f32);
+            self.drag_to(y);
         }
     }
 
@@ -15153,6 +15166,25 @@ mod tests {
         assert_eq!(super::page_y(597.0, 10.0, 580.0), 579.0, "the margin under");
         assert_eq!(super::page_y(42.0, 0.0, 600.0), 42.0, "no margin");
         assert_eq!(super::page_y(5.0, 0.0, 0.0), 0.0, "no row");
+    }
+
+    /// A tab strip over the document comes off the pointer before the
+    /// page's margin, so a click on a row selects that row and not one
+    /// a strip's height below it.
+    #[test]
+    fn the_tab_strip_is_taken_off_the_pointer_before_the_page_margin() {
+        assert_eq!(super::page_pointer_y(110.0, 36.0, 10.0, 580.0), 64.0);
+        assert_eq!(super::page_pointer_y(110.0, 0.0, 10.0, 580.0), 100.0);
+        assert_eq!(
+            super::page_pointer_y(20.0, 36.0, 10.0, 580.0),
+            0.0,
+            "a pointer in the strip lands on the page's first row"
+        );
+        assert_eq!(
+            super::page_pointer_y(700.0, 36.0, 10.0, 580.0),
+            579.0,
+            "the last row"
+        );
     }
 
     /// The help page has no line numbers and no cap. With numbers wider
